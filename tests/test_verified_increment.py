@@ -4,7 +4,7 @@ import fedoo as fd
 import numpy as np
 import pytest
 import warp as wp
-from fedoo_warp import verified_solver
+from fedoo_warp import resident_solver, verified_solver
 
 from benchmarks.upstream import upstream
 
@@ -14,10 +14,11 @@ from benchmarks.upstream import upstream
     or not wp.is_cuda_available(),
     reason="requires the Fedoo increment proposal and CUDA",
 )
-def test_verified_plate():
+@pytest.mark.parametrize("provider", [verified_solver, resident_solver])
+def test_verified_plate(provider):
     def solve(use_warp):
         p, a = upstream(9)
-        trial = verified_solver(p) if use_warp else None
+        trial = provider(p) if use_warp else None
         frames = []
 
         def save(pb):
@@ -26,6 +27,9 @@ def test_verified_plate():
                     pb.get_disp().copy(),
                     np.array(a.sv["Stress"]),
                     a.sv["Statev"][1].copy(),
+                    np.array(a.sv["Strain"]),
+                    np.array(a.sv["Wm"]),
+                    pb.get_ext_forces().copy(),
                 )
             )
 

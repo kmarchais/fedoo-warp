@@ -28,4 +28,19 @@ problem.nlsolve(dt=0.25, tmax=1.0, tol_nr=1e-8, increment_solver=provider)
 
 Fedoo checks constraints, material state and force equilibrium on the CPU. The provider supports selected static plane strain Tri3 and solid displacement problems. Unsupported configurations warn and use Fedoo with this fallback setting. Numerical failures propagate.
 
+## Resident static increments
+
+To run the same problem with GPU material updates, install the same Fedoo proposal and select the resident provider on a fresh problem.
+
+```python
+provider = fedoo_warp.resident_solver(problem)
+problem.nlsolve(dt=0.25, tmax=1.0, tol_nr=1e-8, increment_solver=provider)
+```
+
+Fedoo applies boundary conditions, checks displacement constraints and tests force equilibrium using internal forces supplied by Warp. Use `verified_solver` to recompute the material response independently on the CPU. Both providers leave step acceptance and retries to Fedoo.
+
+The resident provider installs a custom assembly. Read fields after each accepted step through the original assembly or `problem.get_results`. Copy arrays to keep snapshots. The device holds the material history, and the assembly downloads requested fields on demand. A host stiffness matrix and displacement gradients are unavailable. Call `problem.reset()` to restore the CPU assembly and clear the solution.
+
+Use `fallback="cpu"` to warn and keep the original assembly if the provider declines an unsupported configuration before the solve. The default raises an error. Start with a static force criterion, a single stress equilibrium assembly and zero initial state. Multipoint constraints, dynamics, plane stress and general Python material callbacks require other execution paths.
+
 The experimental `attach` interface requires the separate execution fork. Its tests skip when that API is absent.

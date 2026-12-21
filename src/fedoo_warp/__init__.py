@@ -95,6 +95,7 @@ if TYPE_CHECKING:
         periodic_rve_solve,
     )
     from .point_law import PlaneStrainLaw
+    from .resident import resident_solver
 
 
 def __getattr__(name: str):
@@ -104,6 +105,8 @@ def __getattr__(name: str):
     module = ".periodic" if name.startswith("periodic_") else ".backend"
     if name == "PlaneStrainLaw":
         module = ".point_law"
+    if name == "resident_solver":
+        module = ".resident"
     try:
         value = getattr(import_module(module, __name__), name)
     except ModuleNotFoundError as exc:
@@ -127,6 +130,7 @@ __all__ = [
     "periodic_effective_stiffness",
     "periodic_mapping",
     "periodic_rve_solve",
+    "resident_solver",
     "solve",
     "verified_solver",
 ]
