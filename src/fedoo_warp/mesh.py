@@ -1,0 +1,38 @@
+"""Vectorized structured mesh construction compatible with Fedoo tri3 ordering."""
+
+import fedoo as fd
+import numpy as np
+
+
+def rectangle_tri3(
+    nx: int,
+    ny: int,
+    x_min: float = 0.0,
+    x_max: float = 1.0,
+    y_min: float = 0.0,
+    y_max: float = 1.0,
+):
+    """Build a Fedoo mesh with nx by ny nodes."""
+    if (
+        min(nx, ny) < 2
+        or nx * ny > np.iinfo(np.int32).max
+        or not x_min < x_max
+        or not y_min < y_max
+    ):
+        raise ValueError("invalid rectangle dimensions")
+    nodes = np.empty((ny, nx, 2))
+    nodes[:, :, 0] = np.linspace(x_min, x_max, nx)
+    nodes[:, :, 1] = np.linspace(y_min, y_max, ny)[:, None]
+    ids = np.arange(nx * ny, dtype=np.int32).reshape(ny, nx)
+    tri = np.empty((ny - 1, 2, nx - 1, 3), dtype=np.int32)
+    tri[:, 0, :, 0] = ids[:-1, :-1]
+    tri[:, 0, :, 1] = tri[:, 1, :, 0] = ids[:-1, 1:]
+    tri[:, 0, :, 2] = tri[:, 1, :, 2] = ids[1:, :-1]
+    tri[:, 1, :, 1] = ids[1:, 1:]
+    sets = {
+        "bottom": ids[0].tolist(),
+        "top": ids[-1].tolist(),
+        "left": ids[:, 0].tolist(),
+        "right": ids[:, -1].tolist(),
+    }
+    return fd.Mesh(nodes.reshape(-1, 2), tri.reshape(-1, 3), "tri3", node_sets=sets)
