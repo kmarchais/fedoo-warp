@@ -10,7 +10,7 @@ import warp as wp
 from simcoon_warp.plasticity import epicp_plane_point
 
 from . import plane_accel
-from ._convergence import force_error
+from ._convergence import force_error, search_direction
 from ._typing import kernel
 
 Float64 = wp.float64
@@ -1483,6 +1483,56 @@ def _scale_vec64(src: ScalarArray64, dst: ScalarArray64, scale: Float64) -> None
 
 
 @kernel
+def _set_trial_f32_to_f64(
+    base_u: ScalarArray64,
+    dx32: ScalarArray32,
+    mask64: ScalarArray64,
+    alpha: Float64,
+    trial_u: ScalarArray64,
+) -> None:
+    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    trial_u[i] = base_u[i] + alpha * mask64[i] * Float64(dx32[i])
+
+
+@kernel
+def _dot_res_x32(
+    ext_force: ScalarArray64,
+    internal_force: ScalarArray64,
+    dx32: ScalarArray32,
+    mask64: ScalarArray64,
+    buckets: ScalarArray64,
+) -> None:
+    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    val = mask64[i] * (ext_force[i] - internal_force[i]) * Float64(dx32[i])
+    wp.atomic_add(buckets, i & (_BUCKETS - 1), val)
+
+
+@kernel
+def _set_trial_f64(
+    base_u: ScalarArray64,
+    dx64: ScalarArray64,
+    mask64: ScalarArray64,
+    alpha: Float64,
+    trial_u: ScalarArray64,
+) -> None:
+    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    trial_u[i] = base_u[i] + alpha * mask64[i] * dx64[i]
+
+
+@kernel
+def _dot_res_x64(
+    ext_force: ScalarArray64,
+    internal_force: ScalarArray64,
+    dx64: ScalarArray64,
+    mask64: ScalarArray64,
+    buckets: ScalarArray64,
+) -> None:
+    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    val = mask64[i] * (ext_force[i] - internal_force[i]) * dx64[i]
+    wp.atomic_add(buckets, i & (_BUCKETS - 1), val)
+
+
+@kernel
 def _init_tol_f32(
     res_sq: ScalarArray64, tol_sq: ScalarArray32, rtol2: Float32, floor_sq: Float32
 ) -> None:
@@ -1536,6 +1586,7 @@ class StructuredWarpPlane:
         with wp.ScopedDevice(device):
             self.u = wp.zeros(self.dof_count, dtype=Float64)
             self.trial_u = wp.zeros(self.dof_count, dtype=Float64)
+            self._u_prev = wp.zeros(self.dof_count, dtype=Float64)
             self.u_bc = wp.zeros(self.dof_count, dtype=Float64)
             self.old_state = wp.zeros((5, self.element_count), dtype=Float64)
             self.trial_state = wp.zeros((5, self.element_count), dtype=Float64)
@@ -1938,6 +1989,105 @@ class StructuredWarpPlane:
                     break
         return int(self.cg_iters.numpy()[0])
 
+    def _dot_res_x32(self) -> float:
+        self.res_buckets.zero_()
+        wp.launch(
+            _dot_res_x32,
+            self.dof_count,
+            inputs=[
+                self.ext_force,
+                self.trial_fint,
+                self.x32,
+                self.mask64,
+                self.res_buckets,
+            ],
+        )
+        wp.launch(_zero_scalar64, 1, inputs=[self.res_sq])
+        wp.launch(_finish_sum64, _BUCKETS, inputs=[self.res_buckets, self.res_sq])
+        return float(self.res_sq.numpy()[0])
+
+    def _eval_trial(self, pred_mode: int) -> tuple[bool, float, float]:
+        self.bad.zero_()
+        if self.point_eval is not None and pred_mode == 0:
+            self.point_eval(self._strain6_device(self.trial_u))
+        else:
+            wp.launch(
+                _sp_eval_mat,
+                self.element_count,
+                inputs=[
+                    self.nodes_per_side,
+                    self.cells_per_side,
+                    self.node_count,
+                    Float64(self.inverse_dx),
+                    Float64(self.inverse_dy),
+                    Float64(self.shear_modulus),
+                    Float64(self.bulk_modulus),
+                    Float64(self.yield_stress),
+                    Float64(self.hardening_modulus),
+                    self.is_eliso,
+                    pred_mode,
+                    self.u,
+                    self.trial_u,
+                    self.old_stress,
+                    self.old_state,
+                    self.trial_stress,
+                    self.trial_state,
+                    self.c32,
+                    self.el_flag,
+                ],
+            )
+        wp.launch(
+            _sp_gather_fint,
+            self.node_count,
+            inputs=[
+                self.nodes_per_side,
+                self.cells_per_side,
+                self.node_count,
+                Float64(self.half_dy),
+                Float64(self.half_dx),
+                self.trial_stress,
+                self.trial_u,
+                self.ext_force,
+                self.mask64,
+                self.trial_fint,
+                self.r32,
+                self.res_buckets,
+                self.fint_buckets,
+                self.bad,
+            ],
+        )
+        wp.launch(_zero_scalar64, 1, inputs=[self.res_sq])
+        wp.launch(_zero_scalar64, 1, inputs=[self.fint_sq])
+        wp.launch(_finish_sum64, _BUCKETS, inputs=[self.res_buckets, self.res_sq])
+        wp.launch(_finish_sum64, _BUCKETS, inputs=[self.fint_buckets, self.fint_sq])
+        err, force_scale = force_error(
+            float(self.res_sq.numpy()[0]),
+            float(self.fint_sq.numpy()[0]),
+            self.force_scale,
+        )
+        if int(self.bad.numpy()[0]) or not np.isfinite(err):
+            return False, float("inf"), force_scale
+        return True, err, force_scale
+
+    def _line_search_step(
+        self, last_err: float, tol_nr: float, w0: float
+    ) -> tuple[bool, float, float]:
+        def evaluate(step: float) -> tuple[bool, float, float]:
+            wp.launch(
+                _set_trial_f32_to_f64,
+                self.dof_count,
+                inputs=[
+                    self._u_prev,
+                    self.x32,
+                    self.mask64,
+                    Float64(step),
+                    self.trial_u,
+                ],
+            )
+            return self._eval_trial(0)
+
+        return search_direction(evaluate, self._dot_res_x32, last_err, tol_nr, w0)
+
     def advance(
         self,
         *,
@@ -1989,89 +2139,19 @@ class StructuredWarpPlane:
                 )
                 used_predictor = True
             self.pending_scale = scale if has_bc == 0 else None
-            self.bad.zero_()
             total_cg = 0
-            last_err = float("inf")
             max_cg = max(64, 4 * self.nodes_per_side)
 
-            for iteration in range(max_subiter + 1):
-                # Start from elastic tangent on it==0 when no predictor moved u_trial,
-                # so unloading or nonzero Dirichlet increments stay well-posed.
-                pred_mode = (
-                    1
-                    if (iteration == 0 and self.is_eliso == 0 and not used_predictor)
-                    else 0
-                )
-                # The elastic predictor uses the committed stress and stiffness.
-                if self.point_eval is not None and pred_mode == 0:
-                    self.point_eval(self._strain6_device(self.trial_u))
-                else:
-                    wp.launch(
-                        _sp_eval_mat,
-                        self.element_count,
-                        inputs=[
-                            self.nodes_per_side,
-                            self.cells_per_side,
-                            self.node_count,
-                            Float64(self.inverse_dx),
-                            Float64(self.inverse_dy),
-                            Float64(self.shear_modulus),
-                            Float64(self.bulk_modulus),
-                            Float64(self.yield_stress),
-                            Float64(self.hardening_modulus),
-                            self.is_eliso,
-                            pred_mode,
-                            self.u,
-                            self.trial_u,
-                            self.old_stress,
-                            self.old_state,
-                            self.trial_stress,
-                            self.trial_state,
-                            self.c32,
-                            self.el_flag,
-                        ],
-                    )
-                wp.launch(
-                    _sp_gather_fint,
-                    self.node_count,
-                    inputs=[
-                        self.nodes_per_side,
-                        self.cells_per_side,
-                        self.node_count,
-                        Float64(self.half_dy),
-                        Float64(self.half_dx),
-                        self.trial_stress,
-                        self.trial_u,
-                        self.ext_force,
-                        self.mask64,
-                        self.trial_fint,
-                        self.r32,
-                        self.res_buckets,
-                        self.fint_buckets,
-                        self.bad,
-                    ],
-                )
-                wp.launch(_zero_scalar64, 1, inputs=[self.res_sq])
-                wp.launch(_zero_scalar64, 1, inputs=[self.fint_sq])
-                wp.launch(
-                    _finish_sum64, _BUCKETS, inputs=[self.res_buckets, self.res_sq]
-                )
-                wp.launch(
-                    _finish_sum64, _BUCKETS, inputs=[self.fint_buckets, self.fint_sq]
-                )
-                last_err, force_scale = force_error(
-                    float(self.res_sq.numpy()[0]),
-                    float(self.fint_sq.numpy()[0]),
-                    self.force_scale,
-                )
-                if int(self.bad.numpy()[0]) or not np.isfinite(last_err):
-                    self.has_trial = False
-                    return False, iteration, total_cg, float("inf")
-                if (pred_mode == 0 or has_bc == 0) and last_err <= tol_nr:
-                    self.has_trial = True
-                    return True, iteration, total_cg, last_err
-                if iteration == max_subiter:
-                    break
+            pred_mode = 1 if (self.is_eliso == 0 and not used_predictor) else 0
+            ok, last_err, force_scale = self._eval_trial(pred_mode)
+            if not ok:
+                self.has_trial = False
+                return False, 0, total_cg, float("inf")
+            if (pred_mode == 0 or has_bc == 0) and last_err <= tol_nr:
+                self.has_trial = True
+                return True, 0, total_cg, last_err
+
+            for iteration in range(max_subiter):
                 newton_target = tol_nr * force_scale
                 floor_sq = (0.01 * newton_target) ** 2
                 total_cg += self._solve_cg_f32(cg_rtol, max_cg, floor_sq=floor_sq)
@@ -2092,11 +2172,25 @@ class StructuredWarpPlane:
                         ],
                     )
                     self.has_predictor = True
-                wp.launch(
-                    _add_f32_to_f64,
-                    self.dof_count,
-                    inputs=[self.trial_u, self.x32, self.mask64],
-                )
+                if iteration == 0 and pred_mode != 0:
+                    wp.launch(
+                        _add_f32_to_f64,
+                        self.dof_count,
+                        inputs=[self.trial_u, self.x32, self.mask64],
+                    )
+                    ok, last_err, force_scale = self._eval_trial(0)
+                else:
+                    w0 = self._dot_res_x32()
+                    wp.copy(self._u_prev, self.trial_u)
+                    ok, last_err, force_scale = self._line_search_step(
+                        last_err, tol_nr, w0
+                    )
+                if not ok:
+                    self.has_trial = False
+                    return False, iteration + 1, total_cg, float("inf")
+                if last_err <= tol_nr:
+                    self.has_trial = True
+                    return True, iteration + 1, total_cg, last_err
 
             self.has_trial = False
             return False, max_subiter, total_cg, last_err
@@ -3245,6 +3339,7 @@ class UnstructuredWarpPlane:
             self.links = wp.array(links, dtype=Int32)
             self.u = wp.zeros(self.dof_count, dtype=Float64)
             self.trial_u = wp.zeros(self.dof_count, dtype=Float64)
+            self._u_prev = wp.zeros(self.dof_count, dtype=Float64)
             self.u_bc = wp.zeros(self.dof_count, dtype=Float64)
             self.old_state = wp.zeros((5, self.element_count), dtype=Float64)
             self.trial_state = wp.zeros((5, self.element_count), dtype=Float64)
@@ -3607,6 +3702,107 @@ class UnstructuredWarpPlane:
                 break
         return int(self.cg_iters.numpy()[0])
 
+    def _dot_res_x64(self) -> float:
+        self.res_buckets.zero_()
+        wp.launch(
+            _dot_res_x64,
+            self.dof_count,
+            inputs=[
+                self.ext_force,
+                self.trial_fint,
+                self.x64,
+                self.mask64,
+                self.res_buckets,
+            ],
+        )
+        wp.launch(_zero_scalar64, 1, inputs=[self.res_sq])
+        wp.launch(_finish_sum64, _BUCKETS, inputs=[self.res_buckets, self.res_sq])
+        return float(self.res_sq.numpy()[0])
+
+    def _eval_trial(self, pred_mode: int) -> tuple[bool, float, float]:
+        self.bad.zero_()
+        if self.point_eval is not None and pred_mode == 0:
+            self.point_eval(self._strain6_device(self.trial_u))
+        else:
+            wp.launch(
+                _up_eval_mat,
+                self.element_count,
+                inputs=[
+                    self.node_count,
+                    Float64(self.shear_modulus),
+                    Float64(self.bulk_modulus),
+                    Float64(self.yield_stress),
+                    Float64(self.hardening_modulus),
+                    self.is_eliso,
+                    pred_mode,
+                    self.tri,
+                    self.grad,
+                    self.u,
+                    self.trial_u,
+                    self.old_stress,
+                    self.old_state,
+                    self.c_comm,
+                    self.trial_stress,
+                    self.trial_state,
+                    self.c64,
+                ],
+            )
+        self.res_buckets.zero_()
+        self.fint_buckets.zero_()
+        wp.launch(
+            _up_gather_fint_diag,
+            self.node_count,
+            inputs=[
+                self.node_count,
+                self.offset,
+                self.links,
+                self.grad,
+                self.area,
+                self.trial_stress,
+                self.c64,
+                self.trial_u,
+                self.ext_force,
+                self.mask64,
+                self.trial_fint,
+                self.r64,
+                self.inv_diag,
+                self.res_buckets,
+                self.fint_buckets,
+                self.bad,
+            ],
+        )
+        wp.launch(_zero_scalar64, 1, inputs=[self.res_sq])
+        wp.launch(_zero_scalar64, 1, inputs=[self.fint_sq])
+        wp.launch(_finish_sum64, _BUCKETS, inputs=[self.res_buckets, self.res_sq])
+        wp.launch(_finish_sum64, _BUCKETS, inputs=[self.fint_buckets, self.fint_sq])
+        err, force_scale = force_error(
+            float(self.res_sq.numpy()[0]),
+            float(self.fint_sq.numpy()[0]),
+            self.force_scale,
+        )
+        if int(self.bad.numpy()[0]) or not np.isfinite(err):
+            return False, float("inf"), force_scale
+        return True, err, force_scale
+
+    def _line_search_step(
+        self, last_err: float, tol_nr: float, w0: float
+    ) -> tuple[bool, float, float]:
+        def evaluate(step: float) -> tuple[bool, float, float]:
+            wp.launch(
+                _set_trial_f64,
+                self.dof_count,
+                inputs=[
+                    self._u_prev,
+                    self.x64,
+                    self.mask64,
+                    Float64(step),
+                    self.trial_u,
+                ],
+            )
+            return self._eval_trial(0)
+
+        return search_direction(evaluate, self._dot_res_x64, last_err, tol_nr, w0)
+
     def advance(
         self,
         *,
@@ -3631,95 +3827,44 @@ class UnstructuredWarpPlane:
                 self.dof_count,
                 inputs=[self.u, self.trial_u, self.u_bc, self.mask64, has_bc],
             )
-            self.bad.zero_()
             total_cg = 0
-            last_err = float("inf")
             max_cg = max(512, 4 * self.node_count)
 
-            for iteration in range(max_subiter + 1):
-                if iteration == 0 and has_bc != 0 and self.is_eliso == 0:
-                    pred_mode = 2 if self.has_committed_tangent else 1
-                else:
-                    pred_mode = 0
-                if self.point_eval is not None and pred_mode == 0:
-                    self.point_eval(self._strain6_device(self.trial_u))
-                else:
-                    wp.launch(
-                        _up_eval_mat,
-                        self.element_count,
-                        inputs=[
-                            self.node_count,
-                            Float64(self.shear_modulus),
-                            Float64(self.bulk_modulus),
-                            Float64(self.yield_stress),
-                            Float64(self.hardening_modulus),
-                            self.is_eliso,
-                            pred_mode,
-                            self.tri,
-                            self.grad,
-                            self.u,
-                            self.trial_u,
-                            self.old_stress,
-                            self.old_state,
-                            self.c_comm,
-                            self.trial_stress,
-                            self.trial_state,
-                            self.c64,
-                        ],
-                    )
-                self.res_buckets.zero_()
-                self.fint_buckets.zero_()
-                wp.launch(
-                    _up_gather_fint_diag,
-                    self.node_count,
-                    inputs=[
-                        self.node_count,
-                        self.offset,
-                        self.links,
-                        self.grad,
-                        self.area,
-                        self.trial_stress,
-                        self.c64,
-                        self.trial_u,
-                        self.ext_force,
-                        self.mask64,
-                        self.trial_fint,
-                        self.r64,
-                        self.inv_diag,
-                        self.res_buckets,
-                        self.fint_buckets,
-                        self.bad,
-                    ],
-                )
-                wp.launch(_zero_scalar64, 1, inputs=[self.res_sq])
-                wp.launch(_zero_scalar64, 1, inputs=[self.fint_sq])
-                wp.launch(
-                    _finish_sum64, _BUCKETS, inputs=[self.res_buckets, self.res_sq]
-                )
-                wp.launch(
-                    _finish_sum64, _BUCKETS, inputs=[self.fint_buckets, self.fint_sq]
-                )
-                last_err, force_scale = force_error(
-                    float(self.res_sq.numpy()[0]),
-                    float(self.fint_sq.numpy()[0]),
-                    self.force_scale,
-                )
-                if int(self.bad.numpy()[0]) or not np.isfinite(last_err):
-                    self.has_trial = False
-                    return False, iteration, total_cg, float("inf")
-                if pred_mode == 0 and last_err <= tol_nr:
-                    self.has_trial = True
-                    return True, iteration, total_cg, last_err
-                if iteration == max_subiter:
-                    break
+            if has_bc != 0 and self.is_eliso == 0:
+                pred_mode = 2 if self.has_committed_tangent else 1
+            else:
+                pred_mode = 0
+            ok, last_err, force_scale = self._eval_trial(pred_mode)
+            if not ok:
+                self.has_trial = False
+                return False, 0, total_cg, float("inf")
+            if pred_mode == 0 and last_err <= tol_nr:
+                self.has_trial = True
+                return True, 0, total_cg, last_err
+
+            for iteration in range(max_subiter):
                 newton_target = tol_nr * force_scale
                 floor_sq = (0.01 * newton_target) ** 2
                 total_cg += self._solve_cg_f64(cg_rtol, max_cg, floor_sq=floor_sq)
-                wp.launch(
-                    _add_f64,
-                    self.dof_count,
-                    inputs=[self.trial_u, self.x64, self.mask64],
-                )
+                if iteration == 0 and pred_mode != 0:
+                    wp.launch(
+                        _add_f64,
+                        self.dof_count,
+                        inputs=[self.trial_u, self.x64, self.mask64],
+                    )
+                    ok, last_err, force_scale = self._eval_trial(0)
+                else:
+                    w0 = self._dot_res_x64()
+                    wp.copy(self._u_prev, self.trial_u)
+                    ok, last_err, force_scale = self._line_search_step(
+                        last_err, tol_nr, w0
+                    )
+                if not ok:
+                    self.has_trial = False
+                    return False, iteration + 1, total_cg, float("inf")
+                if last_err <= tol_nr:
+                    self.has_trial = True
+                    return True, iteration + 1, total_cg, last_err
 
             self.has_trial = False
             return False, max_subiter, total_cg, last_err

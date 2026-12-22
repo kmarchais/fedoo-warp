@@ -12,7 +12,7 @@ import warp as wp
 
 import fedoo_warp as fw
 from benchmarks.upstream import upstream
-from examples.plane_j2 import experiment
+from examples.plane_j2 import experiment, raised_yield
 from fedoo_warp.backend import (
     WarpPlaneExecutionBackend,
     _extract_plane_material,
@@ -115,3 +115,134 @@ def test_experimental_yield_is_used_on_every_step(*, irregular: bool) -> None:
                 np.testing.assert_allclose(
                     value, ref, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(ref)))
                 )
+
+
+@pytest.mark.skipif(
+    not HAS_BOTH or not wp.is_cuda_available(), reason="requires both hooks and CUDA"
+)
+def test_plane_from_point_matches_native_simcoon() -> None:
+    reference = _solve(250.0, custom=False, resident=False, irregular=False)
+    paired = fw.PlaneJ2.from_point(raised_yield)
+    make_law = cast(
+        "Callable[..., fd.constitutivelaw.Simcoon]", fd.constitutivelaw.Simcoon
+    )
+    for resident in (False, True):
+        fd.Assembly.delete_memory()
+        fd.ModelingSpace("2Dplane")
+        mesh = fd.mesh.rectangle_mesh(9, 9, elm_type="tri3")
+        law = make_law(
+            "EPICP",
+            [210000.0, 0.3, 0.0, 200.0, 1000.0, 1.0],
+            tangent_mode=2,
+            umat=paired,
+        )
+        assembly = fd.Assembly.create(
+            fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1
+        )
+        problem = fd.problem.NonLinear(assembly)
+        problem.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+        problem.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 0.0015)
+        problem.set_nr_criterion("Force")
+        solver = fw.resident_solver(problem) if resident else None
+        frames = []
+
+        def save(
+            pb: fd.problem.NonLinear,
+            assemb: fd.Assembly = assembly,
+            out: list[tuple[np.ndarray, ...]] = frames,
+        ) -> None:
+            out.append((
+                pb.get_disp().copy(),
+                np.array(assemb.sv["Stress"]),
+                np.array(assemb.sv["Statev"]),
+                np.array(assemb.sv["Wm"]),
+            ))
+
+        solve = cast("Callable[..., None]", problem.nlsolve)
+        solve(
+            dt=0.25,
+            tmax=1.0,
+            tol_nr=1e-8,
+            max_subiter=30,
+            update_dt=False,
+            increment_solver=solver,
+            callback=save,
+            print_info=0,
+        )
+        for actual, expected in zip(frames, reference, strict=True):
+            for value, ref in zip(actual, expected, strict=True):
+                np.testing.assert_allclose(
+                    value, ref, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(ref)))
+                )
+
+
+@pytest.mark.skipif(
+    not hasattr(fd.problem.NonLinear, "check_increment_solver")
+    or not wp.is_cuda_available(),
+    reason="requires Fedoo increment hook and CUDA",
+)
+@pytest.mark.parametrize("irregular", [False, True])
+def test_plane_linear_hardening_reversal(*, irregular: bool) -> None:
+    """Compare CPU energy search and Warp on a shear reversal."""
+
+    def run_reversal(*, resident: bool) -> list[tuple[np.ndarray, ...]]:
+        fd.Assembly.delete_memory()
+        fd.ModelingSpace("2Dplane")
+        mesh = fd.mesh.rectangle_mesh(65, 65, elm_type="tri3")
+        if irregular:
+            mesh.nodes[32 * 65 + 32, 0] += 1e-4
+        law = fd.constitutivelaw.Simcoon(
+            "EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0], tangent_mode=2
+        )
+        assembly = fd.Assembly.create(
+            fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1
+        )
+        problem = fd.problem.NonLinear(assembly)
+        problem.bc.add("Dirichlet", mesh.node_sets["bottom"], "Disp", 0.0)
+        problem.bc.add(
+            "Dirichlet",
+            mesh.node_sets["top"],
+            "Disp",
+            [0.006, 0.002],
+            time_func=lambda t: 2 * t if t <= 0.5 else 1 - 3 * (t - 0.5),
+        )
+        problem.set_nr_criterion("Force")
+        if not resident:
+            problem.add_line_search(mode="minimize", method="Energy")
+        solver = fw.resident_solver(problem) if resident else None
+        if resident:
+            assert solver is not None
+            assert isinstance(solver.trial.backend, WarpPlaneExecutionBackend)
+            assert solver.trial.backend.structured == (not irregular)
+        frames = []
+
+        def save(pb: fd.problem.NonLinear) -> None:
+            frames.append((
+                pb.get_disp().copy(),
+                np.array(assembly.sv["Stress"]),
+                np.array(assembly.sv["Statev"]),
+                np.array(assembly.sv["Wm"]),
+            ))
+
+        solve = cast("Callable[..., None]", problem.nlsolve)
+        solve(
+            dt=0.25,
+            tmax=1.0,
+            tol_nr=1e-8,
+            max_subiter=30,
+            update_dt=False,
+            increment_solver=solver,
+            callback=save,
+            print_info=0,
+        )
+        return frames
+
+    reference = run_reversal(resident=False)
+    gpu = run_reversal(resident=True)
+    assert len(gpu) == 4
+    assert gpu[-1][2][1].max() > 0.04
+    for actual, expected in zip(gpu, reference, strict=True):
+        for value, ref in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(
+                value, ref, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(ref)))
+            )
