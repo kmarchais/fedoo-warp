@@ -44,3 +44,17 @@ The resident provider installs a custom assembly. Read fields after each accepte
 Use `fallback="cpu"` to warn and keep the original assembly if the provider declines an unsupported configuration before the solve. The default raises an error. Start with a static force criterion, a single stress equilibrium assembly and zero initial state. Multipoint constraints, dynamics, plane stress and general Python material callbacks require other execution paths.
 
 The experimental `attach` interface requires the separate execution fork. Its tests skip when that API is absent.
+
+## Local checks
+
+With the package and its test dependencies installed in the active environment, run these checks from the repository root.
+
+The CPU benchmark group supplies PyPardiso on x86-64 Windows and Linux. It is optional for applications. The nonlinear tests also need the plasticity extra described above.
+
+```sh
+uv pip install --group dev --group cpu
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync ty check .
+uv run --no-sync python -m pytest -q
+```

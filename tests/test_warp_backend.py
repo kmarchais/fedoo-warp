@@ -5,12 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 import fedoo as fd
-import fedoo_warp
 import numpy as np
 import pytest
 import warp as wp
 from fedoo.core.mechanical3d import Mechanical3D
 from fedoo.util.voigt_tensors import StressTensorList
+
+import fedoo_warp
 
 pytestmark = pytest.mark.skipif(
     not hasattr(fd.problem.NonLinear, "set_execution_backend")

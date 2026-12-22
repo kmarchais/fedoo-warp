@@ -10,3 +10,12 @@ build-backend = "uv_build"
 
 [project.optional-dependencies]
 plasticity = ["simcoon-warp>=0.1.0"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff", "ty"]
+cpu = [
+    "pypardiso==0.4.7; platform_machine == 'AMD64' or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+]
+
+[tool.ruff.lint]
+extend-select = ["I"]

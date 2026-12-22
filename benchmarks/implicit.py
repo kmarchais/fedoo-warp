@@ -1,4 +1,5 @@
 import numpy as np
+
 from fedoo_warp.implicit import Implicit
 from fedoo_warp.mesh import rectangle_tri3
 

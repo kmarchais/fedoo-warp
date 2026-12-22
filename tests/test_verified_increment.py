@@ -4,9 +4,9 @@ import fedoo as fd
 import numpy as np
 import pytest
 import warp as wp
-from fedoo_warp import resident_solver, verified_solver
 
 from benchmarks.upstream import upstream
+from fedoo_warp import resident_solver, verified_solver
 
 
 @pytest.mark.skipif(
