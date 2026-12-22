@@ -12,60 +12,88 @@ from .multilevel import bpx
 
 
 @wp.kernel
-def _project(z: Vector, y: Vector, x: Vector, free: Vector, a: Any, b: Any):
-    i = wp.tid()
-    value = x.dtype(0.0)
-    if b != x.dtype(0.0):
-        value = b * y[i]
-    if free[i] == x.dtype(0.0):
-        value += a * x[i]
-    z[i] = value
+def _project(
+    output: Vector,
+    previous_output: Vector,
+    input_vector: Vector,
+    free: Vector,
+    alpha: Any,
+    beta: Any,
+):
+    dof = wp.tid()
+    value = input_vector.dtype(0.0)
+    if beta != input_vector.dtype(0.0):
+        value = beta * previous_output[dof]
+    if free[dof] == input_vector.dtype(0.0):
+        value += alpha * input_vector[dof]
+    output[dof] = value
 
 
 @wp.kernel
 def _action(
-    tri: Index,
-    grad: Field,
+    triangles: Index,
+    gradients: Field,
     area: Vector,
-    c: Field,
+    tangent: Field,
     free: Vector,
-    x: Vector,
-    z: Vector,
-    a: Any,
-    n: int,
+    displacement: Vector,
+    output: Vector,
+    alpha: Any,
+    node_count: int,
 ):
-    i = wp.tid()
-    xx = x.dtype(0.0)
-    yy = x.dtype(0.0)
-    xy = x.dtype(0.0)
-    for j in range(3):
-        k = tri[i, j]
-        ux = free[k] * x[k]
-        uy = free[n + k] * x[n + k]
-        xx += grad[j, i] * ux
-        yy += grad[j + 3, i] * uy
-        xy += grad[j + 3, i] * ux + grad[j, i] * uy
-    sx = c[0, i] * xx + c[1, i] * yy + c[2, i] * xy
-    sy = c[1, i] * xx + c[3, i] * yy + c[4, i] * xy
-    t = c[2, i] * xx + c[4, i] * yy + c[5, i] * xy
-    for j in range(3):
-        k = tri[i, j]
-        dx = a * area[i] * grad[j, i]
-        dy = a * area[i] * grad[j + 3, i]
-        wp.atomic_add(z, k, free[k] * (sx * dx + t * dy))  # ty: ignore[invalid-argument-type]
-        wp.atomic_add(z, n + k, free[n + k] * (t * dx + sy * dy))  # ty: ignore[invalid-argument-type]
+    element = wp.tid()
+    strain_xx = displacement.dtype(0.0)
+    strain_yy = displacement.dtype(0.0)
+    shear_strain = displacement.dtype(0.0)
+    for local_node in range(3):
+        node = triangles[element, local_node]
+        ux = free[node] * displacement[node]
+        uy = free[node_count + node] * displacement[node_count + node]
+        strain_xx += gradients[local_node, element] * ux
+        strain_yy += gradients[local_node + 3, element] * uy
+        shear_strain += (
+            gradients[local_node + 3, element] * ux
+            + gradients[local_node, element] * uy
+        )
+    stress_xx = (
+        tangent[0, element] * strain_xx
+        + tangent[1, element] * strain_yy
+        + tangent[2, element] * shear_strain
+    )
+    stress_yy = (
+        tangent[1, element] * strain_xx
+        + tangent[3, element] * strain_yy
+        + tangent[4, element] * shear_strain
+    )
+    shear_stress = (
+        tangent[2, element] * strain_xx
+        + tangent[4, element] * strain_yy
+        + tangent[5, element] * shear_strain
+    )
+    for local_node in range(3):
+        node = triangles[element, local_node]
+        dx = alpha * area[element] * gradients[local_node, element]
+        dy = alpha * area[element] * gradients[local_node + 3, element]
+        wp.atomic_add(output, node, free[node] * (stress_xx * dx + shear_stress * dy))  # ty: ignore[invalid-argument-type]
+        wp.atomic_add(
+            output,  # ty: ignore[invalid-argument-type]  # A Warp field supports atomic updates inside a kernel.
+            node_count + node,
+            free[node_count + node] * (shear_stress * dx + stress_yy * dy),
+        )
 
 
 @wp.kernel
-def _residual(load: Vector, internal: Vector, free: Vector, r: Vector, factor: Any):
-    i = wp.tid()
-    r[i] = free[i] * (factor * load[i] - internal[i])
+def _residual(
+    load: Vector, internal: Vector, free: Vector, residual: Vector, factor: Any
+):
+    dof = wp.tid()
+    residual[dof] = free[dof] * (factor * load[dof] - internal[dof])
 
 
 @wp.kernel
-def _add(x: Vector, d: Vector):
-    i = wp.tid()
-    x[i] += x.dtype(d[i])
+def _add(displacement: Vector, correction: Vector):
+    dof = wp.tid()
+    displacement[dof] += displacement.dtype(correction[dof])
 
 
 @wp.kernel
@@ -121,44 +149,55 @@ class Implicit(_PlaneStrain):
         )
         if preconditioner not in (None, "bpx"):
             raise ValueError("unknown preconditioner")
-        self.M = bpx(mesh, fixed, device, self.linear) if preconditioner else None
+        self.preconditioner = (
+            bpx(mesh, fixed, device, self.linear) if preconditioner else None
+        )
         self.cg_iterations = []
         self.scale = float(np.linalg.norm(force[~fixed]))
         self.factor = 0.0
         self.material.stress.zero_()
-        self.c = wp.empty_like(self.strain)
+        self.tangent = wp.empty_like(self.strain)
         self.graph_cg = graph_cg and wp.get_device(device).is_cuda
         self.mixed = precision == "mixed"
         self.linear_grad = self._linear_copy(self.grad)
         self.linear_area = self._linear_copy(self.area)
         self.linear_free = self._linear_copy(self.free)
-        self.linear_c = (
-            wp.empty(self.c.shape, dtype=self.linear, device=device)
+        self.linear_tangent = (
+            wp.empty(self.tangent.shape, dtype=self.linear, device=device)
             if self.mixed
-            else self.c
+            else self.tangent
+        )
+        # Retain the original buffer names for scripts inspecting the solver.
+        self.c, self.linear_c, self.M = (
+            self.tangent,
+            self.linear_tangent,
+            self.preconditioner,
         )
         self.operator = LinearOperator(
             (2 * self.n, 2 * self.n), self.linear, device, self._matvec
         )
 
-    def _linear_copy(self, x):
+    def _linear_copy(self, source):
         if not self.mixed:
-            return x
-        out = wp.empty(x.shape, dtype=self.linear, device=self.device)
-        self._convert(x, out)
-        return out
+            return source
+        destination = wp.empty(source.shape, dtype=self.linear, device=self.device)
+        self._convert(source, destination)
+        return destination
 
-    def _convert(self, x, out):
+    def _convert(self, source, destination):
         wp.launch(
-            _convert, x.size, inputs=[x.flatten(), out.flatten()], device=self.device
+            _convert,
+            source.size,
+            inputs=[source.flatten(), destination.flatten()],
+            device=self.device,
         )
 
     def _matvec(self, x, y, z, alpha, beta):
-        a = self.linear(alpha)
+        scale = self.linear(alpha)
         wp.launch(
             _project,
             2 * self.n,
-            inputs=[z, y, x, self.linear_free, a, self.linear(beta)],
+            inputs=[z, y, x, self.linear_free, scale, self.linear(beta)],
             device=self.device,
         )
         wp.launch(
@@ -168,11 +207,11 @@ class Implicit(_PlaneStrain):
                 self.tri,
                 self.linear_grad,
                 self.linear_area,
-                self.linear_c,
+                self.linear_tangent,
                 self.linear_free,
                 x,
                 z,
-                a,
+                scale,
                 self.n,
             ],
             device=self.device,
@@ -195,24 +234,24 @@ class Implicit(_PlaneStrain):
         ):
             raise ValueError("invalid load factor or Newton settings")
         self.cg_iterations.clear()
-        mat = self.material
-        u = wp.clone(self.u)
-        state = wp.empty_like(mat.state)
-        stress = wp.empty_like(mat.stress)
+        material = self.material
+        trial_displacement = wp.clone(self.u)
+        state = wp.empty_like(material.state)
+        stress = wp.empty_like(material.stress)
         strain = wp.zeros_like(self.strain)
         internal = wp.empty_like(self.internal)
-        r = wp.empty(2 * self.n, dtype=self.dtype, device=self.device)
+        residual = wp.empty(2 * self.n, dtype=self.dtype, device=self.device)
         rhs = (
-            wp.empty(r.shape, dtype=self.linear, device=self.device)
+            wp.empty(residual.shape, dtype=self.linear, device=self.device)
             if self.mixed
-            else r
+            else residual
         )
         delta = wp.empty_like(rhs)
         captured = None
         history = []
         threshold = max(atol, rtol * self.scale * abs(factor))
         for iteration in range(maxiter + 1):
-            wp.copy(state, mat.state)
+            wp.copy(state, material.state)
             internal.zero_()
             wp.launch(
                 _element,
@@ -220,13 +259,13 @@ class Implicit(_PlaneStrain):
                 inputs=[
                     self.tri,
                     self.grad,
-                    u,
+                    trial_displacement,
                     strain,
                     self.area,
                     state,
                     stress,
                     internal,
-                    *mat.params,
+                    *material.params,
                 ],
                 device=self.device,
             )
@@ -237,21 +276,21 @@ class Implicit(_PlaneStrain):
                     self.external.flatten(),
                     internal.flatten(),
                     self.free,
-                    r,
+                    residual,
                     self.dtype(factor),
                 ],
                 device=self.device,
             )
-            norm = float(np.sqrt(wp.utils.array_inner(r, r)))
-            history.append(norm)
-            if not np.isfinite(norm):
+            residual_norm = float(np.sqrt(wp.utils.array_inner(residual, residual)))
+            history.append(residual_norm)
+            if not np.isfinite(residual_norm):
                 raise RuntimeError("nonfinite Newton residual")
-            if norm <= threshold:
-                wp.copy(self.u, u)
+            if residual_norm <= threshold:
+                wp.copy(self.u, trial_displacement)
                 wp.copy(self.internal, internal)
                 wp.copy(self.strain, strain)
-                wp.copy(mat.state, state)
-                wp.copy(mat.stress, stress)
+                wp.copy(material.state, state)
+                wp.copy(material.stress, stress)
                 self.factor = factor
                 return history
             if iteration == maxiter:
@@ -262,17 +301,17 @@ class Implicit(_PlaneStrain):
                 # Start from the elastic predictor. Tiny roundoff at yield must
                 # not select a plastic loading tangent when unloading.
                 inputs=[
-                    state if iteration == 0 else mat.state,
+                    state if iteration == 0 else material.state,
                     state,
                     stress,
-                    self.c,
-                    *mat.params,
+                    self.tangent,
+                    *material.params,
                 ],
                 device=self.device,
             )
             if self.mixed:
-                self._convert(r, rhs)
-                self._convert(self.c, self.linear_c)
+                self._convert(residual, rhs)
+                self._convert(self.tangent, self.linear_tangent)
             delta.zero_()
             if self.graph_cg:
                 # The RHS and tangent change in place. Capture once per load so
@@ -282,20 +321,27 @@ class Implicit(_PlaneStrain):
                         metrics = self._cg(rhs, delta, threshold, 0)
                     captured = capture.graph
                 wp.capture_launch(captured)
-                it, rr, tt = cast(tuple[wp.array, wp.array, wp.array], metrics)
-                steps = int(it.numpy()[0])
-                err = float(np.sqrt(rr.numpy()[0]))
-                tol = float(np.sqrt(tt.numpy()[0]))
+                iteration_buffer, residual_squared, tolerance_squared = cast(
+                    tuple[wp.array, wp.array, wp.array], metrics
+                )
+                steps = int(iteration_buffer.numpy()[0])
+                cg_residual = float(np.sqrt(residual_squared.numpy()[0]))
+                cg_tolerance = float(np.sqrt(tolerance_squared.numpy()[0]))
             else:
-                steps, err, tol = cast(
+                steps, cg_residual, cg_tolerance = cast(
                     tuple[int, float, float], self._cg(rhs, delta, threshold, 5)
                 )
             self.cg_iterations.append(steps)
-            if not np.isfinite(err) or err > tol:
+            if not np.isfinite(cg_residual) or cg_residual > cg_tolerance:
                 raise RuntimeError(
-                    f"CG failed at Newton iteration {iteration}, residual {err}"
+                    f"CG failed at Newton iteration {iteration}, residual {cg_residual}"
                 )
-            wp.launch(_add, 2 * self.n, inputs=[u.flatten(), delta], device=self.device)
+            wp.launch(
+                _add,
+                2 * self.n,
+                inputs=[trial_displacement.flatten(), delta],
+                device=self.device,
+            )
         raise RuntimeError(f"Newton failed at load {factor}, residual {history[-1]}")
 
     def _cg(self, rhs, delta, threshold, check_every):
@@ -303,7 +349,7 @@ class Implicit(_PlaneStrain):
             self.operator,
             rhs,
             delta,
-            M=self.M,
+            M=self.preconditioner,
             tol=self.linear_rtol,
             atol=threshold * 0.01,
             maxiter=4 * self.n,
