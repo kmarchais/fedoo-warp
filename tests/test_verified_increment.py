@@ -1,5 +1,9 @@
 """Run a verified nonlinear history with the proposed upstream Fedoo hook."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import fedoo as fd
 import numpy as np
 import pytest
@@ -8,6 +12,9 @@ import warp as wp
 from benchmarks.upstream import upstream
 from fedoo_warp import resident_solver, verified_solver
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 
 @pytest.mark.skipif(
     not hasattr(fd.problem.NonLinear, "check_increment_solver")
@@ -15,13 +22,13 @@ from fedoo_warp import resident_solver, verified_solver
     reason="requires the Fedoo increment proposal and CUDA",
 )
 @pytest.mark.parametrize("provider", [verified_solver, resident_solver])
-def test_verified_plate(provider):
-    def solve(use_warp):
+def test_verified_plate(provider: Callable[..., object]) -> None:
+    def solve(*, use_warp: bool) -> list[tuple[np.ndarray, ...]]:
         p, a = upstream(9)
         trial = provider(p) if use_warp else None
         frames = []
 
-        def save(pb):
+        def save(pb: fd.problem.NonLinear) -> None:
             frames.append((
                 pb.get_disp().copy(),
                 np.array(a.sv["Stress"]),
@@ -43,8 +50,9 @@ def test_verified_plate(provider):
         )
         return frames
 
-    cpu, gpu = solve(False), solve(True)
-    assert len(cpu) == 5 and cpu[-1][2].max() > 0
+    cpu, gpu = solve(use_warp=False), solve(use_warp=True)
+    assert len(cpu) == 5
+    assert cpu[-1][2].max() > 0
     for reference, actual in zip(cpu, gpu, strict=True):
         for ref, field in zip(reference, actual, strict=True):
             np.testing.assert_allclose(

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from copy import copy
 
 import fedoo as fd
@@ -6,9 +8,10 @@ import pytest
 
 from benchmarks.implicit import plate
 from benchmarks.reference import Reference
+from benchmarks.upstream import FACTORS, run
 
 
-def test_newton(device):
+def test_newton(device: str) -> None:
     mesh, s = plate(7, device)
     fd.ModelingSpace("2Dplane")
     assembly = fd.Assembly.create(
@@ -60,7 +63,7 @@ def test_newton(device):
     assert ref.state[1].max() > 0
 
 
-def test_failed_step_preserves_state(device):
+def test_failed_step_preserves_state(device: str) -> None:
     _, s = plate(9, device)
     s.solve(0.5)
     fields = (s.u, s.material.state, s.material.stress, s.strain, s.internal)
@@ -73,8 +76,7 @@ def test_failed_step_preserves_state(device):
     s.solve(0.85)
 
 
-def test_bpx_upstream(device):
-    from benchmarks.upstream import FACTORS, run
+def test_bpx_upstream(device: str) -> None:
 
     reference, _ = run(9, "fedoo")
     _, s = plate(9, device, preconditioner="bpx")
@@ -90,12 +92,12 @@ def test_bpx_upstream(device):
         )
 
 
-def test_bpx_grid_rejected(device):
+def test_bpx_grid_rejected(device: str) -> None:
     with pytest.raises(ValueError, match="nodes per side"):
         plate(8, device, preconditioner="bpx")
 
 
-def test_bpx_reduces_iterations(device):
+def test_bpx_reduces_iterations(device: str) -> None:
     _, plain = plate(17, device)
     _, multi = plate(17, device, preconditioner="bpx")
     for solver in (plain, multi):
@@ -105,8 +107,7 @@ def test_bpx_reduces_iterations(device):
 
 
 @pytest.mark.parametrize("precision", ["float64", "mixed"])
-def test_graph_precision_history(device, precision):
-    from benchmarks.upstream import FACTORS
+def test_graph_precision_history(device: str, precision: str) -> None:
 
     _, reference = plate(9, device, "bpx")
     _, solver = plate(9, device, "bpx", precision=precision, graph_cg=True)
@@ -135,12 +136,12 @@ def test_graph_precision_history(device, precision):
         )
 
 
-def test_single_precision_opt_in(device):
+def test_single_precision_opt_in(device: str) -> None:
     _, solver = plate(9, device, "bpx", precision="float32")
     assert solver.u.numpy().dtype == np.float32
     assert solver.material.stress.numpy().dtype == np.float32
     assert solver.solve(0.5, atol=0.02)[-1] <= 0.02
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="invalid precision"):
         plate(9, device, precision="half")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="invalid inner tolerance"):
         plate(9, device, linear_rtol=0.0)

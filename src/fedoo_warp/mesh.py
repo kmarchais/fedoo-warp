@@ -1,5 +1,7 @@
 """Vectorized structured mesh construction compatible with Fedoo tri3 ordering."""
 
+from __future__ import annotations
+
 import fedoo as fd
 import numpy as np
 
@@ -11,7 +13,7 @@ def rectangle_tri3(
     x_max: float = 1.0,
     y_min: float = 0.0,
     y_max: float = 1.0,
-):
+) -> fd.Mesh:
     """Build a Fedoo mesh with nx by ny nodes."""
     if (
         min(nx, ny) < 2
@@ -19,7 +21,8 @@ def rectangle_tri3(
         or not x_min < x_max
         or not y_min < y_max
     ):
-        raise ValueError("invalid rectangle dimensions")
+        msg = "invalid rectangle dimensions"
+        raise ValueError(msg)
     nodes = np.empty((ny, nx, 2))
     nodes[:, :, 0] = np.linspace(x_min, x_max, nx)
     nodes[:, :, 1] = np.linspace(y_min, y_max, ny)[:, None]

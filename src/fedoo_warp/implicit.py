@@ -1,17 +1,25 @@
 """Load-controlled, small-strain plane strain with matrix-free Newton-CG."""
 
-from typing import Any, cast
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import warp as wp
 from simcoon_warp.plasticity import plane_tangent
 from warp.optim.linear import LinearOperator, cg
 
+from ._typing import kernel
 from .explicit import Field, Index, Vector, _element, _PlaneStrain
 from .multilevel import bpx
 
+if TYPE_CHECKING:
+    from fedoo import Mesh
 
-@wp.kernel
+CGMetrics = tuple[wp.array[wp.int32], wp.array[Any], wp.array[Any]]
+
+
+@kernel
 def _project(
     output: Vector,
     previous_output: Vector,
@@ -19,7 +27,7 @@ def _project(
     free: Vector,
     alpha: Any,
     beta: Any,
-):
+) -> None:
     dof = wp.tid()
     value = input_vector.dtype(0.0)
     if beta != input_vector.dtype(0.0):
@@ -29,7 +37,7 @@ def _project(
     output[dof] = value
 
 
-@wp.kernel
+@kernel
 def _action(
     triangles: Index,
     gradients: Field,
@@ -40,7 +48,7 @@ def _action(
     output: Vector,
     alpha: Any,
     node_count: int,
-):
+) -> None:
     element = wp.tid()
     strain_xx = displacement.dtype(0.0)
     strain_yy = displacement.dtype(0.0)
@@ -82,32 +90,32 @@ def _action(
         )
 
 
-@wp.kernel
+@kernel
 def _residual(
     load: Vector, internal: Vector, free: Vector, residual: Vector, factor: Any
-):
+) -> None:
     dof = wp.tid()
     residual[dof] = free[dof] * (factor * load[dof] - internal[dof])
 
 
-@wp.kernel
-def _add(displacement: Vector, correction: Vector):
+@kernel
+def _add(displacement: Vector, correction: Vector) -> None:
     dof = wp.tid()
     displacement[dof] += displacement.dtype(correction[dof])
 
 
-@wp.kernel
-def _convert(src: Vector, dst: Vector):
+@kernel
+def _convert(src: Vector, dst: Vector) -> None:
     i = wp.tid()
     dst[i] = dst.dtype(src[i])
 
 
 class Implicit(_PlaneStrain):
-    """Call solve with successive absolute load factors. Only converged states commit."""
+    """Advance absolute load factors and commit only converged states."""
 
     def __init__(
         self,
-        mesh,
+        mesh: Mesh,
         force: np.ndarray,
         fixed: np.ndarray,
         *,
@@ -120,9 +128,10 @@ class Implicit(_PlaneStrain):
         graph_cg: bool = False,
         linear_rtol: float | None = None,
         preconditioner: str | None = None,
-    ):
-        if precision not in ("float64", "float32", "mixed"):
-            raise ValueError("invalid precision")
+    ) -> None:
+        if precision not in {"float64", "float32", "mixed"}:
+            msg = "invalid precision"
+            raise ValueError(msg)
         self.dtype = wp.float32 if precision == "float32" else wp.float64
         self.linear = wp.float64 if precision == "float64" else wp.float32
         self.linear_rtol = (
@@ -131,7 +140,8 @@ class Implicit(_PlaneStrain):
             else (1e-10 if precision == "float64" else 1e-4)
         )
         if not 0 < self.linear_rtol < 1:
-            raise ValueError("invalid inner tolerance")
+            msg = "invalid inner tolerance"
+            raise ValueError(msg)
         self._initialize(
             mesh,
             force,
@@ -147,8 +157,9 @@ class Implicit(_PlaneStrain):
         self.free = wp.array(
             (~fixed).astype(np.float64).ravel(), dtype=self.dtype, device=device
         )
-        if preconditioner not in (None, "bpx"):
-            raise ValueError("unknown preconditioner")
+        if preconditioner not in {None, "bpx"}:
+            msg = "unknown preconditioner"
+            raise ValueError(msg)
         self.preconditioner = (
             bpx(mesh, fixed, device, self.linear) if preconditioner else None
         )
@@ -177,14 +188,16 @@ class Implicit(_PlaneStrain):
             (2 * self.n, 2 * self.n), self.linear, device, self._matvec
         )
 
-    def _linear_copy(self, source):
+    def _linear_copy(self, source: wp.array[Any, Any]) -> wp.array[Any, Any]:
         if not self.mixed:
             return source
         destination = wp.empty(source.shape, dtype=self.linear, device=self.device)
         self._convert(source, destination)
         return destination
 
-    def _convert(self, source, destination):
+    def _convert(
+        self, source: wp.array[Any, Any], destination: wp.array[Any, Any]
+    ) -> None:
         wp.launch(
             _convert,
             source.size,
@@ -192,7 +205,14 @@ class Implicit(_PlaneStrain):
             device=self.device,
         )
 
-    def _matvec(self, x, y, z, alpha, beta):
+    def _matvec(
+        self,
+        x: wp.array[Any, Any],
+        y: wp.array[Any, Any],
+        z: wp.array[Any, Any],
+        alpha: float,
+        beta: float,
+    ) -> None:
         scale = self.linear(alpha)
         wp.launch(
             _project,
@@ -224,7 +244,7 @@ class Implicit(_PlaneStrain):
         rtol: float = 1e-8,
         atol: float = 1e-11,
         maxiter: int = 25,
-    ):
+    ) -> list[float]:
         """Return free-force residual norms, including the initial residual."""
         if (
             not np.isfinite([factor, rtol, atol]).all()
@@ -232,7 +252,8 @@ class Implicit(_PlaneStrain):
             or atol < 0
             or maxiter < 0
         ):
-            raise ValueError("invalid load factor or Newton settings")
+            msg = "invalid load factor or Newton settings"
+            raise ValueError(msg)
         self.cg_iterations.clear()
         material = self.material
         trial_displacement = wp.clone(self.u)
@@ -284,7 +305,8 @@ class Implicit(_PlaneStrain):
             residual_norm = float(np.sqrt(wp.utils.array_inner(residual, residual)))
             history.append(residual_norm)
             if not np.isfinite(residual_norm):
-                raise RuntimeError("nonfinite Newton residual")
+                msg = "nonfinite Newton residual"
+                raise RuntimeError(msg)
             if residual_norm <= threshold:
                 wp.copy(self.u, trial_displacement)
                 wp.copy(self.internal, internal)
@@ -323,29 +345,38 @@ class Implicit(_PlaneStrain):
                 graph, metrics = captured
                 wp.capture_launch(graph)
                 iteration_buffer, residual_squared, tolerance_squared = cast(
-                    tuple[wp.array, wp.array, wp.array], metrics
+                    "CGMetrics",
+                    metrics,
                 )
                 steps = int(iteration_buffer.numpy()[0])
                 cg_residual = float(np.sqrt(residual_squared.numpy()[0]))
                 cg_tolerance = float(np.sqrt(tolerance_squared.numpy()[0]))
             else:
                 steps, cg_residual, cg_tolerance = cast(
-                    tuple[int, float, float], self._cg(rhs, delta, threshold, 5)
+                    "tuple[int, float, float]", self._cg(rhs, delta, threshold, 5)
                 )
             self.cg_iterations.append(steps)
             if not np.isfinite(cg_residual) or cg_residual > cg_tolerance:
-                raise RuntimeError(
+                msg = (
                     f"CG failed at Newton iteration {iteration}, residual {cg_residual}"
                 )
+                raise RuntimeError(msg)
             wp.launch(
                 _add,
                 2 * self.n,
                 inputs=[trial_displacement.flatten(), delta],
                 device=self.device,
             )
-        raise RuntimeError(f"Newton failed at load {factor}, residual {history[-1]}")
+        msg = f"Newton failed at load {factor}, residual {history[-1]}"
+        raise RuntimeError(msg)
 
-    def _cg(self, rhs, delta, threshold, check_every):
+    def _cg(
+        self,
+        rhs: wp.array[Any, Any],
+        delta: wp.array[Any, Any],
+        threshold: float,
+        check_every: int,
+    ) -> tuple[object, ...]:
         result = cg(
             self.operator,
             rhs,
@@ -357,5 +388,6 @@ class Implicit(_PlaneStrain):
             check_every=check_every,
         )
         if not isinstance(result, tuple):
-            raise TypeError("expected synchronous CG result")
+            msg = "expected synchronous CG result"
+            raise TypeError(msg)
         return result

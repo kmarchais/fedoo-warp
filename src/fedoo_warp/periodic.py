@@ -1,4 +1,4 @@
-"""Pure-Warp 3D linear & nonlinear periodic homogenization (hex8, hex20, tet4, tet10)."""
+"""Linear and nonlinear periodic homogenization on Warp."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import warp as wp
-from simcoon_warp.chaboche import _epcha_primal, epcha_consistent_tangent
-from simcoon_warp.chaboche import vec6d as VoigtVector
+from simcoon_warp.chaboche import _epcha_primal, epcha_consistent_tangent  # ruff: ignore[import-private-name]  # Shared point update.
+from simcoon_warp.chaboche import vec6d as VoigtVector  # ruff: ignore[lowercase-imported-as-non-lowercase]  # Public alias in the original material package.
 from simcoon_warp.hyperelastic import neohc_cauchy_and_pk1
 from simcoon_warp.plasticity import epicp_3d_point
 from simcoon_warp.viscoelastic import (
@@ -18,6 +18,7 @@ from simcoon_warp.viscoelastic import (
 from warp.optim.linear import LinearOperator, cg, preconditioner
 from warp.sparse import bsr_from_triplets
 
+from ._typing import kernel
 from .solid_kernels import (
     IDENTITY,
     Float64,
@@ -32,6 +33,8 @@ from .solid_kernels import (
 _IJ = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
 
 if TYPE_CHECKING:
+    from fedoo import Mesh
+
     IndexArray = IndexField = ScalarArray = ScalarField = ScalarField3D = (
         VectorArray
     ) = TensorArray = TensorField = VectorField3D = Any
@@ -47,28 +50,35 @@ else:
     VectorField3D = wp.array3d[Vector3D]
 
 
-def periodic_mapping(mesh: Any) -> tuple[np.ndarray, int]:
-    """Identify periodic node pairs on a unit cube [0, 1]^3 with matching opposite faces."""
+_FACE_TOLERANCE = 1e-12
+_FORCE_TOLERANCE = 1e-8
+
+
+def periodic_mapping(mesh: Mesh) -> tuple[np.ndarray, int]:
+    """Pair matching nodes on opposite faces of the unit cube."""
     coordinates = np.asarray(mesh.nodes, dtype=np.float64)
     if not np.isfinite(coordinates).all() or np.any(
-        (coordinates < -1e-12) | (coordinates > 1.0 + 1e-12)
+        (coordinates < -_FACE_TOLERANCE) | (coordinates > 1.0 + _FACE_TOLERANCE)
     ):
-        raise ValueError("periodic_mapping expects unit cube [0, 1]^3")
+        msg = "periodic_mapping expects unit cube [0, 1]^3"
+        raise ValueError(msg)
     if len(np.unique(np.round(coordinates, 12), axis=0)) != len(coordinates):
-        raise ValueError("duplicate periodic coordinates")
-    folded = np.where(np.abs(coordinates - 1.0) <= 1e-12, 0.0, coordinates)
+        msg = "duplicate periodic coordinates"
+        raise ValueError(msg)
+    folded = np.where(np.abs(coordinates - 1.0) <= _FACE_TOLERANCE, 0.0, coordinates)
     unique, node_ids, counts = np.unique(
         np.round(folded, 12), axis=0, return_inverse=True, return_counts=True
     )
     if not np.array_equal(
         counts, 2 ** np.sum(unique == 0.0, axis=1)
     ) or not np.array_equal(unique[0], [0.0, 0.0, 0.0]):
-        raise ValueError("opposite faces must match on [0, 1]^3")
+        msg = "opposite faces must match on [0, 1]^3"
+        raise ValueError(msg)
     return node_ids.ravel()[mesh.elements].astype(np.int32), len(unique)
 
 
-@wp.kernel
-def _pbpx_restrict(fine: VectorArray, coarse: VectorArray, coarse_side: int):
+@kernel
+def _pbpx_restrict(fine: VectorArray, coarse: VectorArray, coarse_side: int) -> None:
     node = int(wp.tid())  # ty: ignore[invalid-argument-type]
     fine_side = 2 * coarse_side
     i = 2 * (node // (coarse_side * coarse_side))
@@ -87,10 +97,10 @@ def _pbpx_restrict(fine: VectorArray, coarse: VectorArray, coarse_side: int):
     coarse[node] = total * Float64(0.125)
 
 
-@wp.kernel
+@kernel
 def _pbpx_prolong(
     coarse: VectorArray, fine: VectorArray, fine_side: int, scale: Float64
-):
+) -> None:
     node = int(wp.tid())  # ty: ignore[invalid-argument-type]
     coarse_side = fine_side // 2
     i = node // (fine_side * fine_side)
@@ -108,42 +118,45 @@ def _pbpx_prolong(
     fine[node] = fine[node] * scale + correction * Float64(0.125)
 
 
-@wp.kernel
-def _pbpx_anchor(rhs: VectorArray, total: VectorArray):
+@kernel
+def _pbpx_anchor(rhs: VectorArray, total: VectorArray) -> None:
     rhs[0] -= total[0]
 
 
-@wp.kernel
-def _pbpx_pin(corr: VectorArray, out: VectorArray):
+@kernel
+def _pbpx_pin(corr: VectorArray, out: VectorArray) -> None:
     i = wp.tid()
     out[i] = corr[i] - corr[0]
 
 
-@wp.kernel
-def _pbpx_scatter(x: VectorArray, indices: IndexArray, fine: VectorArray):
+@kernel
+def _pbpx_scatter(x: VectorArray, indices: IndexArray, fine: VectorArray) -> None:
     i = wp.tid()
     fine[indices[i]] = x[i]
 
 
-@wp.kernel
-def _pbpx_gather(fine: VectorArray, indices: IndexArray, out: VectorArray):
+@kernel
+def _pbpx_gather(fine: VectorArray, indices: IndexArray, out: VectorArray) -> None:
     i = wp.tid()
     out[i] = fine[indices[i]] - fine[0]
 
 
 def periodic_bpx(side: int, coordinates: np.ndarray | None = None) -> LinearOperator:
-    """Periodic additive geometric multigrid (BPX) preconditioner for regular nested cells."""
+    """Build a periodic BPX preconditioner for nested cells."""
     if side < 4 or side % 2:
-        raise ValueError("periodic BPX requires even nested lattice side >= 4")
+        msg = "periodic BPX requires even nested lattice side >= 4"
+        raise ValueError(msg)
     indices = None
     count = side**3
     if coordinates is not None:
         ijk = np.rint(coordinates * side).astype(int)
         if not np.allclose(ijk, coordinates * side, rtol=0.0, atol=1e-9):
-            raise ValueError("periodic BPX requires nodes on the nested lattice")
+            msg = "periodic BPX requires nodes on the nested lattice"
+            raise ValueError(msg)
         ids = np.asarray(np.ravel_multi_index(ijk.T, (side,) * 3), dtype=np.int32)
         if int(ids[0]) != 0 or len(np.unique(ids)) != len(ids):
-            raise ValueError("invalid periodic BPX lattice embedding")
+            msg = "invalid periodic BPX lattice embedding"
+            raise ValueError(msg)
         count = len(ids)
         indices = wp.array(ids, dtype=wp.int32)
     levels = [(side, wp.empty(side**3, dtype=Vector3D))]
@@ -154,9 +167,12 @@ def periodic_bpx(side: int, coordinates: np.ndarray | None = None) -> LinearOper
     total = wp.empty(1, dtype=Vector3D)
     n0, fine = levels[0]
 
-    def apply(x, y, z, alpha, beta):
+    def apply(
+        x: wp.array[Any], _y: wp.array[Any], z: wp.array[Any], alpha: float, beta: float
+    ) -> None:
         if alpha != 1 or beta != 0:
-            raise ValueError("only PCG preconditioning is supported")
+            msg = "only PCG preconditioning is supported"
+            raise ValueError(msg)
         if indices is None:
             wp.copy(fine, x)
         else:
@@ -183,7 +199,7 @@ def periodic_bpx(side: int, coordinates: np.ndarray | None = None) -> LinearOper
     return LinearOperator((3 * count, 3 * count), Float64, wp.get_device(), apply)
 
 
-@wp.kernel
+@kernel
 def _per_blocks_iso(
     cells: IndexField,
     grad: VectorField3D,
@@ -192,7 +208,7 @@ def _per_blocks_iso(
     rows: IndexArray,
     cols: IndexArray,
     blocks: TensorArray,
-):
+) -> None:
     element, local_row, local_column = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     width = cells.shape[1]
     quadrature_count = weight.shape[1]
@@ -226,7 +242,7 @@ def _per_blocks_iso(
     blocks[block_index] = block
 
 
-@wp.kernel
+@kernel
 def _per_response_iso(
     cells: IndexField,
     grad: VectorField3D,
@@ -236,7 +252,7 @@ def _per_response_iso(
     macro: Tensor3D,
     rhs: VectorArray,
     avg_stress: TensorArray,
-):
+) -> None:
     element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     width = cells.shape[1]
     strain = macro
@@ -260,7 +276,7 @@ def _per_response_iso(
             )
 
 
-@wp.kernel
+@kernel
 def _per_eval_neohc(
     cells: IndexField,
     grad: VectorField3D,
@@ -273,7 +289,7 @@ def _per_eval_neohc(
     rhs: VectorArray,
     avg_stress: ScalarField,
     failure_flag: IndexArray,
-):
+) -> None:
     element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     element_count = cells.shape[0]
     width = cells.shape[1]
@@ -314,18 +330,24 @@ def _per_eval_neohc(
             x = inverse_transpose[i, j]
             row9 = 3 * i + j
             for k in range(3):
-                for l in range(3):
-                    y = inverse_transpose[k, l]
-                    col9 = 3 * k + l
+                for tensor_column in range(3):
+                    y = inverse_transpose[k, tensor_column]
+                    col9 = 3 * k + tensor_column
                     full_tangent[point, 9 * row9 + col9] = (
-                        (scaled_shear if (i == k and j == l) else Float64(0.0))
+                        (
+                            scaled_shear
+                            if (i == k and j == tensor_column)
+                            else Float64(0.0)
+                        )
                         - (Float64(2.0) * scaled_shear / Float64(3.0))
                         * (
-                            x * deformation_gradient[k, l]
+                            x * deformation_gradient[k, tensor_column]
                             + y * deformation_gradient[i, j]
                         )
                         + c_bulk * x * y
-                        - c_iso * inverse_transpose[i, l] * inverse_transpose[k, j]
+                        - c_iso
+                        * inverse_transpose[i, tensor_column]
+                        * inverse_transpose[k, j]
                     )
     for local_node in range(width):
         if cells[element, local_node] != 0:
@@ -336,7 +358,7 @@ def _per_eval_neohc(
             )
 
 
-@wp.kernel
+@kernel
 def _per_eval_epcha(
     cells: IndexField,
     grad: VectorField3D,
@@ -353,7 +375,7 @@ def _per_eval_epcha(
     rhs: VectorArray,
     avg_stress: ScalarField,
     failure_flag: IndexArray,
-):
+) -> None:
     element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     element_count = cells.shape[0]
     width = cells.shape[1]
@@ -492,7 +514,7 @@ def _per_eval_epcha(
             )
 
 
-@wp.kernel
+@kernel
 def _per_eval_epicp(
     cells: IndexField,
     grad: VectorField3D,
@@ -508,7 +530,7 @@ def _per_eval_epicp(
     full_tangent: ScalarField,
     rhs: VectorArray,
     avg_stress: ScalarField,
-):
+) -> None:
     element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     element_count = cells.shape[0]
     width = cells.shape[1]
@@ -601,7 +623,7 @@ def _per_eval_epicp(
             )
 
 
-@wp.kernel
+@kernel
 def _per_eval_visco(
     cells: IndexField,
     grad: VectorField3D,
@@ -625,7 +647,7 @@ def _per_eval_visco(
     rhs: VectorArray,
     avg_stress: ScalarField,
     write_trial: int,
-):
+) -> None:
     element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     element_count = cells.shape[0]
     width = cells.shape[1]
@@ -675,14 +697,18 @@ def _per_eval_visco(
             )
 
 
-@wp.kernel
-def _per_add_du(displacement: VectorArray, correction: VectorArray, alpha: Float64):
+@kernel
+def _per_add_du(
+    displacement: VectorArray, correction: VectorArray, alpha: Float64
+) -> None:
     node = wp.tid()
     if node != 0:
         displacement[node] = displacement[node] + correction[node] * alpha
 
 
-def _make_periodic_preconditioner(mesh: Any, n_per: int, a: Any, multigrid: bool):
+def _make_periodic_preconditioner(
+    mesh: Mesh, n_per: int, a: Any, *, multigrid: bool
+) -> LinearOperator:
     if not multigrid:
         return preconditioner(a, "diag")
     uniq = np.unique(np.round(np.asarray(mesh.nodes) % 1.0, 12), axis=0)
@@ -694,13 +720,13 @@ def _make_periodic_preconditioner(mesh: Any, n_per: int, a: Any, multigrid: bool
 
 
 def periodic_effective_stiffness(
-    mesh: Any,
+    mesh: Mesh,
     material: np.ndarray,
     *,
     device: str = "cuda:0",
     multigrid: bool = False,
 ) -> np.ndarray:
-    """Compute the (6, 6) effective elastic stiffness of a heterogeneous periodic unit cell.
+    """Compute the effective 6 x 6 stiffness of a periodic unit cell.
 
     Parameters
     ----------
@@ -708,14 +734,20 @@ def periodic_effective_stiffness(
         Unit-cube [0, 1]^3 mesh (``hex8``, ``hex20``, ``tet4`` or ``tet10``)
         with matching opposite faces.
     material : np.ndarray, shape (n_elements, 2)
-        Bulk and shear moduli ``[K, G]`` per element.
+        Bulk and shear moduli per element.
+    device : str
+        Warp device for assembly and solves.
+    multigrid : bool
+        Use periodic BPX on a nested grid.
+
     """
     c_per, n_per = periodic_mapping(mesh)
     moduli = np.ascontiguousarray(material, dtype=np.float64)
     if moduli.shape != (len(c_per), 2) or not np.all(
         np.isfinite(moduli) & (moduli > 0.0)
     ):
-        raise ValueError("expected positive (n_elements, 2) [K, G] moduli")
+        msg = "expected positive (n_elements, 2) [K, G] moduli"
+        raise ValueError(msg)
     ref_d, ref_w = _reference_rule(mesh.elm_type)
     element_count, width = c_per.shape
     quadrature_count = len(ref_w)
@@ -744,7 +776,8 @@ def periodic_effective_stiffness(
             ],
         )
         if int(failure_flag.numpy()[0]):
-            raise ValueError("invalid 3D element orientation")
+            msg = "invalid 3D element orientation"
+            raise ValueError(msg)
 
         cells = wp.array(c_per, dtype=wp.int32)
         mat_d = wp.array(moduli, dtype=Float64)
@@ -758,7 +791,7 @@ def periodic_effective_stiffness(
         )
         stiffness = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
         preconditioner_op = _make_periodic_preconditioner(
-            mesh, n_per, stiffness, multigrid
+            mesh, n_per, stiffness, multigrid=multigrid
         )
         rhs = wp.zeros(n_per, dtype=Vector3D)
         solution = wp.zeros(n_per, dtype=Vector3D)
@@ -785,26 +818,26 @@ def periodic_effective_stiffness(
                 maxiter=max(1000, 4 * n_per),
                 check_every=10,
             )
-            _, residual_error, target = cast(tuple[int, float, float], cg_result)
+            _, residual_error, target = cast("tuple[int, float, float]", cg_result)
             if not np.isfinite(residual_error) or residual_error > max(target, 1e-8):
-                raise RuntimeError(
-                    f"periodic linear CG failed: {residual_error} > {target}"
-                )
+                msg = f"periodic linear CG failed: {residual_error} > {target}"
+                raise RuntimeError(msg)
             rhs.zero_()
             wp.launch(
                 _per_response_iso,
                 (element_count, quadrature_count),
                 inputs=[cells, grad, weight, mat_d, solution, macro, rhs, point_stress],
             )
-            if float(np.linalg.norm(rhs.numpy())) > 1e-8:
-                raise RuntimeError("unbalanced periodic linear forces")
+            if float(np.linalg.norm(rhs.numpy())) > _FORCE_TOLERANCE:
+                msg = "unbalanced periodic linear forces"
+                raise RuntimeError(msg)
             average_stress = point_stress.numpy().sum(axis=0)
             cols_out.append([average_stress[r, k] for r, k in _IJ])
         return np.array(cols_out, dtype=np.float64).T
 
 
 def periodic_rve_solve(
-    mesh: Any,
+    mesh: Mesh,
     law_name: str,
     phase_props: np.ndarray,
     phases: np.ndarray,
@@ -816,19 +849,39 @@ def periodic_rve_solve(
     multigrid: bool = False,
     device: str = "cuda:0",
 ) -> dict[str, Any]:
-    """Solve a multi-phase nonlinear periodic unit cell under a macroscopic gradient history.
+    """Solve a nonlinear periodic cell for a history of macroscopic gradients.
 
     Supports ``NEOHC`` (finite strain), ``EPCHA`` (Chaboche plasticity), ``EPICP``
     (J2 plasticity), ``ZENER_closed`` and ``PRONK_closed`` on ``hex8``, ``hex20``,
-    ``tet4`` and ``tet10`` meshes in pure Warp FP64 with optional periodic BPX multigrid.
+    ``tet4`` and ``tet10`` meshes in pure Warp FP64 with optional BPX.
 
     Parameters
     ----------
+    mesh : fedoo.Mesh
+        Unit cell with matching nodes on opposite faces.
+    law_name : str
+        Material model shared by all phases.
+    phase_props : np.ndarray
+        Simcoon properties for each phase.
+    phases : np.ndarray
+        Zero-based phase index of each element.
+    dt : float, optional
+        Time increment for viscoelastic models.
+    tol_nr : float
+        Newton convergence tolerance.
+    max_subiter : int
+        Maximum Newton corrections per increment.
+    multigrid : bool
+        Use the periodic BPX preconditioner.
+    device : str
+        Warp device for assembly and solves.
     macro_history : np.ndarray, shape (n_steps, 3, 3)
         Macroscopic displacement gradient ``H_bar(t)`` at each step.
+
     """
-    if law_name not in ("NEOHC", "EPCHA", "EPICP", "ZENER_closed", "PRONK_closed"):
-        raise ValueError(f"unsupported periodic law {law_name!r}")
+    if law_name not in {"NEOHC", "EPCHA", "EPICP", "ZENER_closed", "PRONK_closed"}:
+        msg = f"unsupported periodic law {law_name!r}"
+        raise ValueError(msg)
     c_per, n_per = periodic_mapping(mesh)
     phase_ids = np.ascontiguousarray(phases, dtype=np.int32)
     props_arr = np.ascontiguousarray(phase_props, dtype=np.float64)
@@ -846,10 +899,12 @@ def periodic_rve_solve(
         or np.any(props_arr[:, 3] <= 0)
         or np.any(props_arr[:, 4] < 0)
     ):
-        raise ValueError("invalid isothermal EPICP properties or hardening exponent")
+        msg = "invalid isothermal EPICP properties or hardening exponent"
+        raise ValueError(msg)
     strain_history = np.ascontiguousarray(macro_history, dtype=np.float64)
     if strain_history.ndim != 3 or strain_history.shape[1:] != (3, 3):
-        raise ValueError("macro_history must have shape (n_steps, 3, 3)")
+        msg = "macro_history must have shape (n_steps, 3, 3)"
+        raise ValueError(msg)
     n_steps = len(strain_history)
     step_dt = (1.0 / n_steps) if dt is None else float(dt)
 
@@ -882,7 +937,8 @@ def periodic_rve_solve(
             ],
         )
         if int(failure_flag.numpy()[0]):
-            raise ValueError("invalid 3D element orientation")
+            msg = "invalid 3D element orientation"
+            raise ValueError(msg)
 
         cells = wp.array(c_per, dtype=wp.int32)
         device_phases = wp.array(phase_ids, dtype=wp.int32)
@@ -900,7 +956,7 @@ def periodic_rve_solve(
         stress_history: list[np.ndarray] = []
         cg_iters_total = 0
 
-        if law_name in ("ZENER_closed", "PRONK_closed"):
+        if law_name in {"ZENER_closed", "PRONK_closed"}:
             zener = 1 if law_name == "ZENER_closed" else 0
             materials, tangents = zip(
                 *(visco_coefficients(law_name, step_dt, row) for row in props_arr),
@@ -929,7 +985,7 @@ def periodic_rve_solve(
             )
             stiffness = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
             preconditioner_op = _make_periodic_preconditioner(
-                mesh, n_per, stiffness, multigrid
+                mesh, n_per, stiffness, multigrid=multigrid
             )
             ev_old = wp.zeros((n_gp, branch_count), dtype=Tensor3D)
             ev_new = wp.zeros((n_gp, branch_count), dtype=Tensor3D)
@@ -984,14 +1040,13 @@ def periodic_rve_solve(
                     maxiter=max(1000, 4 * n_per),
                     check_every=10,
                 )
-                it_cg, residual_error, target = cast(tuple[int, float, float], res)
+                it_cg, residual_error, target = cast("tuple[int, float, float]", res)
                 cg_iters_total += it_cg
                 if not np.isfinite(residual_error) or residual_error > max(
                     target, 1e-8
                 ):
-                    raise RuntimeError(
-                        f"periodic visco CG failed: {residual_error} > {target}"
-                    )
+                    msg = f"periodic visco CG failed: {residual_error} > {target}"
+                    raise RuntimeError(msg)
                 rhs.zero_()
                 wp.launch(
                     _per_eval_visco,
@@ -1022,7 +1077,8 @@ def periodic_rve_solve(
                     ],
                 )
                 if float(np.linalg.norm(rhs.numpy())) > max(tol_nr, 1e-7):
-                    raise RuntimeError("unbalanced periodic visco forces")
+                    msg = "unbalanced periodic visco forces"
+                    raise RuntimeError(msg)
                 wp.copy(ev_old, ev_new)
                 wp.copy(acc_old, acc_new)
                 wp.copy(prev_e, trial_e)
@@ -1045,7 +1101,7 @@ def periodic_rve_solve(
         trial_state = wp.zeros((n_state, n_gp), dtype=Float64)
 
         pre_mg = (
-            _make_periodic_preconditioner(mesh, n_per, None, True)
+            _make_periodic_preconditioner(mesh, n_per, None, multigrid=True)
             if multigrid
             else None
         )
@@ -1124,9 +1180,8 @@ def periodic_rve_solve(
                 is_bad = int(failure_flag.numpy()[0]) != 0 or not np.isfinite(norm)
                 if is_bad or (has_step and norm > best * 1.05):
                     if not has_step or alpha <= 2**-10:
-                        raise RuntimeError(
-                            f"periodic Newton failed to converge: norm={norm}"
-                        )
+                        msg = f"periodic Newton failed to converge: norm={norm}"
+                        raise RuntimeError(msg)
                     alpha *= 0.5
                     wp.copy(displacement, candidate)
                     wp.launch(
@@ -1171,14 +1226,13 @@ def periodic_rve_solve(
                     maxiter=max(1000, 4 * n_per),
                     check_every=10,
                 )
-                it_cg, residual_error, target = cast(tuple[int, float, float], res)
+                it_cg, residual_error, target = cast("tuple[int, float, float]", res)
                 cg_iters_total += it_cg
                 if not np.isfinite(residual_error) or residual_error > max(
                     target, 1e-7
                 ):
-                    raise RuntimeError(
-                        f"periodic nonlinear CG failed: {residual_error} > {target}"
-                    )
+                    msg = f"periodic nonlinear CG failed: {residual_error} > {target}"
+                    raise RuntimeError(msg)
                 wp.copy(candidate, displacement)
                 alpha = 1.0
                 has_step = True
@@ -1186,8 +1240,9 @@ def periodic_rve_solve(
                     _per_add_du, n_per, inputs=[displacement, correction, Float64(1.0)]
                 )
             if not converged:
-                raise RuntimeError(f"periodic Newton exceeded {max_subiter} iterations")
-            if law_name in ("EPCHA", "EPICP"):
+                msg = f"periodic Newton exceeded {max_subiter} iterations"
+                raise RuntimeError(msg)
+            if law_name in {"EPCHA", "EPICP"}:
                 wp.copy(old_strain, trial_strain)
                 wp.copy(old_state, trial_state)
             stress_history.append(avg_s.numpy().sum(axis=1))

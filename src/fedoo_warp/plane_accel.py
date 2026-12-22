@@ -1,9 +1,13 @@
 """FP64 block ELL operator and an auxiliary grid for irregular plane meshes."""
 
+from __future__ import annotations
+
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
+
+from ._typing import kernel
 
 Float64 = wp.float64
 Vector2D: Any = wp.vec2d
@@ -19,7 +23,7 @@ else:
     VectorArray = wp.array[wp.vec2d]
 
 
-@wp.kernel
+@kernel
 def assemble(
     offset: IndexArray,
     links: IndexArray,
@@ -29,7 +33,8 @@ def assemble(
     tangent: ScalarField,
     cols: IndexField,
     blocks: BlockField,
-):
+) -> None:
+    """Accumulate element tangent entries into the nodal sparse stencil."""
     # One thread owns a row, accumulating B_i^T C B_j once per Newton solve.
     row = int(wp.tid())  # ty: ignore[invalid-argument-type]
     count = wp.int32(0)
@@ -69,7 +74,7 @@ def assemble(
     cols[count, row] = -1
 
 
-@wp.kernel
+@kernel
 def action(
     node_count: int,
     cols: IndexField,
@@ -79,7 +84,8 @@ def action(
     matrix_product: ScalarArray,
     partial: ScalarArray,
     done: IndexArray,
-):
+) -> None:
+    """Apply the assembled stencil while preserving constrained components."""
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment,not-iterable]
@@ -104,7 +110,7 @@ def action(
     wp.tile_store(partial, wp.tile_sum(wp.tile(dot)), offset=bid)  # ty: ignore[no-matching-overload]
 
 
-@wp.kernel
+@kernel
 def scatter(
     node_count: int,
     grid_side: int,
@@ -113,7 +119,8 @@ def scatter(
     residual: ScalarArray,
     coarse: VectorArray,
     done: IndexArray,
-):
+) -> None:
+    """Distribute the fine-grid residual to nearby grid nodes."""
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -126,10 +133,11 @@ def scatter(
         )
 
 
-@wp.kernel
+@kernel
 def restrict(
     coarse_side: int, fine: VectorArray, coarse: VectorArray, done: IndexArray
-):
+) -> None:
+    """Restrict the residual to the next coarser grid."""
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -147,14 +155,15 @@ def restrict(
     coarse[i] = weighted_sum
 
 
-@wp.kernel
+@kernel
 def add_level(
     fine_side: int,
     mask: VectorArray,
     level: VectorArray,
     coarse: VectorArray,
     done: IndexArray,
-):
+) -> None:
+    """Accumulate the masked correction from one multigrid level."""
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -172,7 +181,7 @@ def add_level(
     level[i] = correction
 
 
-@wp.kernel
+@kernel
 def prolong(
     node_count: int,
     grid_side: int,
@@ -185,7 +194,8 @@ def prolong(
     preconditioned: ScalarArray,
     partial: ScalarArray,
     done: IndexArray,
-):
+) -> None:
+    """Interpolate the grid correction back to the original nodes."""
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment,not-iterable]
@@ -218,7 +228,7 @@ def prolong(
 class PlaneGrid:
     """Additive BPX on a Cartesian background grid. No remeshing of the FE model."""
 
-    def __init__(self, nodes, young):
+    def __init__(self, nodes: np.ndarray, young: float) -> None:
         self.young = young
         xy = nodes[:, :2]
         self.coords = (xy - xy.min(axis=0)) / np.ptp(xy, axis=0)
@@ -243,7 +253,8 @@ class PlaneGrid:
             ))
             side = (side + 1) // 2
 
-    def set_mask(self, fixed):
+    def set_mask(self, fixed: np.ndarray) -> None:
+        """Exclude coarse basis functions centered on constrained nodes."""
         # Drop coarse basis functions centred on constrained nodes. The
         # exact constraint projection still acts on every fine-grid update.
         indices, component = np.nonzero(np.asarray(fixed).reshape(2, -1).T)
@@ -253,7 +264,8 @@ class PlaneGrid:
             weights[x + y * side, component] = 0.0
             mask.assign(weights)
 
-    def apply(self, engine):
+    def apply(self, engine: Any) -> None:
+        """Apply the multilevel preconditioner to the current residual."""
         levels = self.levels
         first = levels[0][1]
         first.zero_()

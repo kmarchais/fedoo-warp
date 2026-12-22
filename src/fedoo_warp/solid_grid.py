@@ -1,10 +1,14 @@
 """Additive multilevel preconditioner on nested Cartesian Hex8 grids."""
 
+from __future__ import annotations
+
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
 from warp.optim.linear import LinearOperator
+
+from ._typing import kernel
 
 Float64 = wp.float64
 
@@ -14,8 +18,8 @@ else:
     VectorArray = wp.array[wp.vec3d]
 
 
-@wp.kernel
-def _restrict(coarse_side: int, fine: VectorArray, coarse: VectorArray):
+@kernel
+def _restrict(coarse_side: int, fine: VectorArray, coarse: VectorArray) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     fine_side = 2 * coarse_side - 1
     x = 2 * (i % coarse_side)
@@ -43,7 +47,7 @@ def _restrict(coarse_side: int, fine: VectorArray, coarse: VectorArray):
     coarse[i] = weighted_sum
 
 
-@wp.kernel
+@kernel
 def _add(
     fine_side: int,
     mask: VectorArray,
@@ -51,7 +55,7 @@ def _add(
     coarse: VectorArray,
     dst: VectorArray,
     last: int,
-):
+) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     correction = wp.cw_mul(rhs[i], mask[i])
     if not last:
@@ -81,15 +85,19 @@ def _add(
     dst[i] = correction
 
 
-@wp.kernel
-def _project(z: VectorArray, free: VectorArray):
+@kernel
+def _project(z: VectorArray, free: VectorArray) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     z[i] = wp.cw_mul(z[i], free[i])
 
 
-def grid_side(nodes):
-    side = round(len(nodes) ** (1 / 3))
-    if side < 9 or side % 2 == 0 or side**3 != len(nodes):
+_MIN_GRID_SIDE = 9
+
+
+def grid_side(nodes: np.ndarray) -> int:
+    """Return the regular cube side length or zero for unsupported meshes."""
+    side = round(float(len(nodes) ** (1 / 3)))
+    if side < _MIN_GRID_SIDE or side % 2 == 0 or side**3 != len(nodes):
         return 0
     span = np.ptp(nodes, axis=0)
     if span.min() <= 0 or span.max() > 2 * span.min():
@@ -110,7 +118,8 @@ def grid_side(nodes):
     return side
 
 
-def solid_bpx(n, free, free_host):
+def solid_bpx(n: int, free: wp.array[Any], free_host: np.ndarray) -> LinearOperator:
+    """Build a BPX preconditioner for a structured hexahedral mesh."""
     levels = []
     level_side = n
     while True:
@@ -126,9 +135,12 @@ def solid_bpx(n, free, free_host):
             break
         level_side = (level_side + 1) // 2
 
-    def apply(x, y, z, alpha, beta):
+    def apply(
+        x: wp.array[Any], _y: wp.array[Any], z: wp.array[Any], alpha: float, beta: float
+    ) -> None:
         if alpha != 1 or beta != 0:
-            raise ValueError("BPX is a PCG preconditioner")
+            msg = "BPX is a PCG preconditioner"
+            raise ValueError(msg)
         fine = x
         for level_side, level_vector, _ in levels[1:]:
             wp.launch(_restrict, level_side**3, inputs=[level_side, fine, level_vector])

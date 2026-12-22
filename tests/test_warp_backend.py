@@ -1,8 +1,8 @@
-"""End-to-end tests for pure-Warp fedoo_warp.attach across 2D, 3D, custom laws & adaptive dt."""
+"""Check 2D and 3D Warp solves, custom laws and adaptive increments."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import fedoo as fd
 import numpy as np
@@ -12,6 +12,7 @@ from fedoo.core.mechanical3d import Mechanical3D
 from fedoo.util.voigt_tensors import StressTensorList
 
 import fedoo_warp
+from fedoo_warp._typing import override
 
 pytestmark = pytest.mark.skipif(
     not hasattr(fd.problem.NonLinear, "set_execution_backend")
@@ -21,7 +22,9 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("mode", ["resident", "hybrid"])
-def test_reduced_quadrature_is_not_silently_replaced(mode):
+def test_reduced_quadrature_is_not_silently_replaced(
+    mode: Literal["resident", "hybrid", "auto"],
+) -> None:
     fd.ModelingSpace("3D")
     mesh = fd.mesh.box_mesh(nx=3, ny=3, nz=3, elm_type="hex8")
     law = fd.constitutivelaw.ElasticIsotrop(1000.0, 0.3)
@@ -34,7 +37,9 @@ def test_reduced_quadrature_is_not_silently_replaced(mode):
 class _PythonNonlinearElastic2D(Mechanical3D):
     """Pure-Python cubic hardening law for 2D prototyping tests."""
 
-    def __init__(self, young=1000.0, nu=0.3, beta=5000.0):
+    def __init__(
+        self, young: float = 1000.0, nu: float = 0.3, beta: float = 5000.0
+    ) -> None:
         super().__init__(name="PyNL2D")
         self.young = float(young)
         self.nu = float(nu)
@@ -53,12 +58,14 @@ class _PythonNonlinearElastic2D(Mechanical3D):
             dtype=np.float64,
         )
 
-    def initialize(self, assembly, pb):
+    @override
+    def initialize(self, assembly: fd.Assembly, pb: object) -> None:
         assembly.sv["TangentMatrix"] = np.broadcast_to(
             self.c0[:, :, None], (6, 6, assembly.n_gauss_points)
         )
 
-    def update(self, assembly, pb):
+    @override
+    def update(self, assembly: fd.Assembly, pb: object) -> None:
         e = np.asarray(assembly.sv["Strain"], dtype=np.float64)
         n = e.shape[1]
         s = self.c0 @ e
@@ -70,7 +77,12 @@ class _PythonNonlinearElastic2D(Mechanical3D):
         assembly.sv["TangentMatrix"] = c
 
 
-def _compare_histories(ref_hist, act_hist, rtol=1e-6, atol_scale=1e-7):
+def _compare_histories(
+    ref_hist: list[np.ndarray],
+    act_hist: list[np.ndarray],
+    rtol: float = 1e-6,
+    atol_scale: float = 1e-7,
+) -> None:
     assert len(ref_hist) == len(act_hist)
     for r, a in zip(ref_hist, act_hist, strict=True):
         peak = max(float(np.max(np.abs(r))), 1e-10)
@@ -78,10 +90,12 @@ def _compare_histories(ref_hist, act_hist, rtol=1e-6, atol_scale=1e-7):
 
 
 @pytest.mark.parametrize(
-    "mode,verify", [("auto", "backend"), ("auto", "cpu"), ("hybrid", "backend")]
+    ("mode", "verify"), [("auto", "backend"), ("auto", "cpu"), ("hybrid", "backend")]
 )
-def test_structured_plate_epicp_matches_fedoo(mode, verify):
-    def run(use_warp):
+def test_structured_plate_epicp_matches_fedoo(
+    mode: Literal["resident", "hybrid", "auto"], verify: Literal["backend", "cpu"]
+) -> None:
+    def run(*, use_warp: bool) -> list[np.ndarray]:
         fd.ModelingSpace("2Dplane")
         mesh = fd.mesh.rectangle_mesh(9, 9, x_max=2.0, y_max=1.5, elm_type="tri3")
         law = fd.constitutivelaw.Simcoon(
@@ -98,7 +112,7 @@ def test_structured_plate_epicp_matches_fedoo(mode, verify):
             p.set_solver("direct_scipy")
         out = []
 
-        def cb(pb):
+        def cb(pb: fd.problem.NonLinear) -> None:
             out.extend([
                 pb.get_disp().copy(),
                 np.asarray(a.sv["Stress"]).copy(),
@@ -112,13 +126,13 @@ def test_structured_plate_epicp_matches_fedoo(mode, verify):
         )
         return out
 
-    ref = run(False)
-    act = run(True)
+    ref = run(use_warp=False)
+    act = run(use_warp=True)
     _compare_histories(ref, act, rtol=1e-6, atol_scale=1e-6)
 
 
-def test_adaptive_dt_max_increment_rollback():
-    def run(use_warp):
+def test_adaptive_dt_max_increment_rollback() -> None:
+    def run(*, use_warp: bool) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
         fd.ModelingSpace("2Dplane")
         mesh = fd.mesh.rectangle_mesh(9, 9, elm_type="tri3")
         law = fd.constitutivelaw.Simcoon(
@@ -151,15 +165,16 @@ def test_adaptive_dt_max_increment_rollback():
             a.sv["Statev"][1].copy(),
         )
 
-    n_ref, u_ref, s_ref, p_ref = run(False)
-    n_act, u_act, s_act, p_act = run(True)
-    assert n_ref > 2 and n_act == n_ref
+    n_ref, u_ref, s_ref, p_ref = run(use_warp=False)
+    n_act, u_act, s_act, p_act = run(use_warp=True)
+    assert n_ref > 2
+    assert n_act == n_ref
     _compare_histories([u_ref, s_ref, p_ref], [u_act, s_act, p_act])
 
 
 @pytest.mark.parametrize("side", [9, 17])
-def test_unstructured_hole_plate_epicp(side):
-    def run(use_warp):
+def test_unstructured_hole_plate_epicp(side: int) -> None:
+    def run(*, use_warp: bool) -> list[np.ndarray]:
         fd.ModelingSpace("2Dplane")
         mesh = fd.mesh.hole_plate_mesh(
             nr=side, nt=side, length=1.0, height=1.0, radius=0.2, elm_type="tri3"
@@ -174,6 +189,7 @@ def test_unstructured_hole_plate_epicp(side):
         p.set_nr_criterion("Force")
         if use_warp:
             be = fedoo_warp.attach(p)
+            assert isinstance(be, fedoo_warp.WarpPlaneExecutionBackend)
             assert (be.engine.grid is not None) == (side == 17)
         else:
             p.set_solver("direct_scipy")
@@ -184,12 +200,12 @@ def test_unstructured_hole_plate_epicp(side):
             a.sv["Statev"][1].copy(),
         ]
 
-    _compare_histories(run(False), run(True))
+    _compare_histories(run(use_warp=False), run(use_warp=True))
 
 
 @pytest.mark.parametrize("structured", [True, False])
-def test_custom_python_law_2d_hybrid(structured):
-    def run(use_warp):
+def test_custom_python_law_2d_hybrid(*, structured: bool) -> None:
+    def run(*, use_warp: bool) -> list[np.ndarray]:
         fd.ModelingSpace("2Dplane")
         mesh = (
             fd.mesh.rectangle_mesh(9, 9, elm_type="tri3")
@@ -212,7 +228,9 @@ def test_custom_python_law_2d_hybrid(structured):
         assert np.max(np.abs(a.sv["Stress"])) > 1.0
         return [p.get_disp().copy(), np.asarray(a.sv["Stress"]).copy()]
 
-    _compare_histories(run(False), run(True), rtol=1e-8, atol_scale=1e-8)
+    _compare_histories(
+        run(use_warp=False), run(use_warp=True), rtol=1e-8, atol_scale=1e-8
+    )
 
 
 @pytest.mark.parametrize(
@@ -282,8 +300,15 @@ def test_custom_python_law_2d_hybrid(structured):
         ),
     ],
 )
-def test_3d_solids_all_laws_and_elements(law_name, props, elm_type, nlgeom, disp):
-    def run(use_warp):
+def test_3d_solids_all_laws_and_elements(
+    law_name: str,
+    props: np.ndarray,
+    elm_type: str,
+    *,
+    nlgeom: bool | str,
+    disp: np.ndarray,
+) -> None:
+    def run(*, use_warp: bool) -> list[np.ndarray]:
         fd.ModelingSpace("3D")
         if elm_type == "tet4":
             box = fd.mesh.box_mesh(nx=4, ny=4, nz=4, elm_type="hex8")
@@ -311,21 +336,25 @@ def test_3d_solids_all_laws_and_elements(law_name, props, elm_type, nlgeom, disp
         fields = [p.get_disp().copy(), np.asarray(a.sv["Stress"]).copy(), pb_ext(p)]
         if law_name != "ELISO":
             fields.append(np.asarray(a.sv["Wm"]).copy())
-        if law_name in ("EPICP", "EPCHA", "ZENER_closed", "PRONK_closed"):
+        if law_name in {"EPICP", "EPCHA", "ZENER_closed", "PRONK_closed"}:
             fields.append(np.asarray(a.sv["Statev"]).copy())
         if law_name == "NEOHC":
-            fields.append(np.asarray(a.sv["F"]).copy())
-            fields.append(np.asarray(a.sv["PK2"]).copy())
+            fields.extend((
+                np.asarray(a.sv["F"]).copy(),
+                np.asarray(a.sv["PK2"]).copy(),
+            ))
         return fields
 
-    def pb_ext(p):
+    def pb_ext(p: fd.problem.NonLinear) -> np.ndarray:
         return p.get_ext_forces().copy()
 
-    _compare_histories(run(False), run(True), rtol=1e-5, atol_scale=1e-5)
+    _compare_histories(
+        run(use_warp=False), run(use_warp=True), rtol=1e-5, atol_scale=1e-5
+    )
 
 
-def test_3d_custom_python_law_hybrid():
-    def run(use_warp):
+def test_3d_custom_python_law_hybrid() -> None:
+    def run(*, use_warp: bool) -> list[np.ndarray]:
         fd.ModelingSpace("3D")
         mesh = fd.mesh.box_mesh(nx=4, ny=4, nz=4, elm_type="hex8")
         law = _PythonNonlinearElastic2D(young=1000.0, nu=0.3, beta=2000.0)
@@ -342,10 +371,12 @@ def test_3d_custom_python_law_hybrid():
         assert np.max(np.abs(a.sv["Stress"])) > 1.0
         return [p.get_disp().copy(), np.asarray(a.sv["Stress"]).copy()]
 
-    _compare_histories(run(False), run(True), rtol=1e-7, atol_scale=1e-7)
+    _compare_histories(
+        run(use_warp=False), run(use_warp=True), rtol=1e-7, atol_scale=1e-7
+    )
 
 
-def test_lazy_statev_row1_and_user_proxy_auto_detach():
+def test_lazy_statev_row1_and_user_proxy_auto_detach() -> None:
     fd.ModelingSpace("2Dplane")
     mesh = fd.mesh.rectangle_mesh(9, 9, elm_type="tri3")
     law = fd.constitutivelaw.Simcoon(
@@ -360,7 +391,7 @@ def test_lazy_statev_row1_and_user_proxy_auto_detach():
     held = []
     p_snaps = []
 
-    def cb(pb):
+    def cb(_pb: object) -> None:
         sv = a.sv["Statev"]
         assert isinstance(sv, fedoo_warp.DeviceStatev)
         p_val = sv[1].copy()
@@ -372,13 +403,14 @@ def test_lazy_statev_row1_and_user_proxy_auto_detach():
         dt=0.25, tmax=1.0, update_dt=False, tol_nr=1e-8, print_info=0, callback=cb
     )
     assert len(held) == 4
-    assert np.max(p_snaps[0]) == 0.0 and np.max(p_snaps[-1]) > 0.0
+    assert np.max(p_snaps[0]) == 0.0
+    assert np.max(p_snaps[-1]) > 0.0
     for proxy, exp_p in zip(held, p_snaps, strict=True):
         np.testing.assert_allclose(np.asarray(proxy)[1], exp_p, atol=1e-15)
 
 
-def test_cyclic_unloading_reloading_2d():
-    def run(use_warp):
+def test_cyclic_unloading_reloading_2d() -> None:
+    def run(*, use_warp: bool) -> list[np.ndarray]:
         fd.ModelingSpace("2Dplane")
         mesh = fd.mesh.rectangle_mesh(9, 9, elm_type="tri3")
         law = fd.constitutivelaw.Simcoon(
@@ -414,16 +446,18 @@ def test_cyclic_unloading_reloading_2d():
         )
         return snaps
 
-    _compare_histories(run(False), run(True), rtol=1e-6, atol_scale=1e-6)
+    _compare_histories(
+        run(use_warp=False), run(use_warp=True), rtol=1e-6, atol_scale=1e-6
+    )
 
 
-def _make_tet10_box(n: int = 3):
+def _make_tet10_box(n: int = 3) -> fd.Mesh:
     box = fd.mesh.box_mesh(nx=n, ny=n, nz=n, elm_type="hex8")
     ring = np.array([1, 2, 3, 7, 4, 5])
     tet4 = box.elements[
         :, [[i, j, 0, 6] for i, j in zip(ring, np.roll(ring, -1), strict=True)]
     ].reshape(-1, 4)
-    # Insert mid-edge nodes in Fedoo Tet10 order: (0,1), (1,2), (2,0), (0,3), (1,3), (2,3)
+    # Fedoo Tet10 edge order (0,1), (1,2), (2,0), (0,3), (1,3), (2,3)
     pairs = ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))
     edges = np.stack([tet4[:, list(p)] for p in pairs], axis=1)
     sorted_e = np.sort(edges, axis=-1).reshape(-1, 2)
@@ -438,8 +472,8 @@ def _make_tet10_box(n: int = 3):
     return fd.Mesh(nodes, tet10.astype(int), "tet10", node_sets=nsets)
 
 
-def test_3d_tet10_neohc_matches_fedoo():
-    def run(use_warp):
+def test_3d_tet10_neohc_matches_fedoo() -> None:
+    def run(*, use_warp: bool) -> list[np.ndarray]:
         fd.ModelingSpace("3D")
         mesh = _make_tet10_box(3)
         law = fd.constitutivelaw.Simcoon(
@@ -462,11 +496,13 @@ def test_3d_tet10_neohc_matches_fedoo():
             np.asarray(a.sv["F"]).copy(),
         ]
 
-    _compare_histories(run(False), run(True), rtol=1e-6, atol_scale=1e-6)
+    _compare_histories(
+        run(use_warp=False), run(use_warp=True), rtol=1e-6, atol_scale=1e-6
+    )
 
 
-def test_mpc_problem_falls_back_cleanly_to_hybrid():
-    def run(use_warp):
+def test_mpc_problem_falls_back_cleanly_to_hybrid() -> None:
+    def run(*, use_warp: bool) -> list[np.ndarray]:
         fd.ModelingSpace("2Dplane")
         mesh = fd.mesh.rectangle_mesh(9, 9, elm_type="tri3")
         law = fd.constitutivelaw.ElasticIsotrop(210000.0, 0.3)
@@ -476,7 +512,7 @@ def test_mpc_problem_falls_back_cleanly_to_hybrid():
         right = mesh.node_sets["right"]
         p.bc.add("Dirichlet", left, "Disp", 0.0)
         p.bc.add("Dirichlet", [int(right[0])], "DispX", 0.01)
-        # Tie all other right-edge DispX DOFs to right[0] via MPC (1*u_slave - 1*u_master = 0)
+        # Tie horizontal motion on the right edge to the first node.
         slaves = [int(nd) for nd in right[1:]]
         masters = [int(right[0])] * len(slaves)
         ones = np.ones(len(slaves))
@@ -490,17 +526,19 @@ def test_mpc_problem_falls_back_cleanly_to_hybrid():
         p.nlsolve(dt=0.5, tmax=1.0, update_dt=False, tol_nr=1e-8, print_info=0)
         return [p.get_disp().copy(), np.asarray(a.sv["Stress"]).copy()]
 
-    _compare_histories(run(False), run(True), rtol=1e-8, atol_scale=1e-8)
+    _compare_histories(
+        run(use_warp=False), run(use_warp=True), rtol=1e-8, atol_scale=1e-8
+    )
 
 
-def test_periodic_linear_laminate_matches_analytical():
+def test_periodic_linear_laminate_matches_analytical() -> None:
     fd.ModelingSpace("3D")
     mesh = fd.mesh.box_mesh(nx=5, ny=5, nz=5, elm_type="hex8")
     phases_mat = np.array([[100.0, 40.0], [250.0, 120.0]])
     z_mid = mesh.nodes[mesh.elements, 2].mean(axis=1)
     mat = phases_mat[(z_mid > 0.5).astype(int)]
 
-    def iso_c(k, g):
+    def iso_c(k: float, g: float) -> np.ndarray:
         c = np.diag([2.0 * g] * 3 + [g] * 3)
         c[:3, :3] += k - 2.0 * g / 3.0
         return c
@@ -517,7 +555,7 @@ def test_periodic_linear_laminate_matches_analytical():
 
 
 @pytest.mark.parametrize("law_name", ["NEOHC", "EPCHA", "PRONK_closed"])
-def test_periodic_nonlinear_rve_multigrid_matches_diag(law_name):
+def test_periodic_nonlinear_rve_multigrid_matches_diag(law_name: str) -> None:
     fd.ModelingSpace("3D")
     mesh = fd.mesh.box_mesh(nx=5, ny=5, nz=5, elm_type="hex8")
     centers = mesh.nodes[mesh.elements].mean(axis=1)
@@ -576,7 +614,7 @@ def test_periodic_nonlinear_rve_multigrid_matches_diag(law_name):
 
 
 @pytest.mark.parametrize("p", [2e-7, 1e-6, 3e-4])
-def test_periodic_root_j2_matches_prescribed_plastic_strain(p):
+def test_periodic_root_j2_matches_prescribed_plastic_strain(p: float) -> None:
     """Choose a pure shear so the scalar return equation has a known solution."""
     fd.ModelingSpace("3D")
     mesh = fd.mesh.box_mesh(nx=3, ny=3, nz=3, elm_type="hex8")

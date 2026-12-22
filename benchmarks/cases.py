@@ -1,6 +1,12 @@
-def plate(n):
-    import fedoo as fd
+"""Reference problems for solver tests."""
 
+from __future__ import annotations
+
+import fedoo as fd
+
+
+def plate(n: int) -> fd.problem.Linear:
+    """Build the clamped plate with the requested mesh resolution."""
     fd.ModelingSpace("2Dstress")
     mesh = fd.mesh.rectangle_mesh(n, n)
     law = fd.constitutivelaw.ElasticIsotrop(210000.0, 0.3)

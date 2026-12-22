@@ -1,17 +1,22 @@
-"""MKL PARDISO with SPD or general factorization and reuse on identical CSR structure."""
+"""Reuse MKL PARDISO factorizations for matching CSR structures."""
+
+from __future__ import annotations
+
+from itertools import starmap
 
 import numpy as np
-from scipy.sparse import triu
+from scipy.sparse import csr_matrix, triu
 
 
 class PardisoSPD:
-    def __init__(self, *, general=False, numeric=False):
+    """Reuse symbolic factorization when CSR sparsity is unchanged."""
+
+    def __init__(self, *, general: bool = False, numeric: bool = False) -> None:
         try:
             from pypardiso import PyPardisoSolver
         except ImportError as exc:
-            raise RuntimeError(
-                "Install the cpu dependency group on x86-64 Windows or Linux"
-            ) from exc
+            msg = "Install the cpu dependency group on x86-64 Windows or Linux"
+            raise RuntimeError(msg) from exc
 
         self.general = general
         self.solver = PyPardisoSolver(mtype=11 if general else 2)
@@ -20,7 +25,8 @@ class PardisoSPD:
         self.values = None
         self.hits = 0
 
-    def __call__(self, a, b):
+    def __call__(self, a: csr_matrix, b: np.ndarray) -> np.ndarray:
+        """Solve one right-hand side and reuse matching sparsity patterns."""
         matrix = a.tocsr() if self.general else triu(a, format="csr")
         solver = self.solver
         # PyPardiso.solve resets the phase to 13. Phase 23 retains symbolic analysis.
@@ -28,7 +34,7 @@ class PardisoSPD:
         rhs = solver._check_b(matrix, b)
         pattern = matrix.indptr, matrix.indices
         reuse = self.pattern is not None and all(
-            np.array_equal(x, y) for x, y in zip(pattern, self.pattern, strict=True)
+            starmap(np.array_equal, zip(pattern, self.pattern, strict=True))
         )
         same = (
             self.numeric
@@ -46,5 +52,6 @@ class PardisoSPD:
             self.pattern = pattern
         return solver._call_pardiso(matrix, rhs)
 
-    def close(self):
+    def close(self) -> None:
+        """Release the PARDISO factorization."""
         self.solver.free_memory(everything=True)

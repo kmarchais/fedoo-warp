@@ -1,14 +1,22 @@
 """Additive multilevel preconditioning on nested Cartesian grids."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import warp as wp
 from warp.optim.linear import LinearOperator
 
+from ._typing import kernel
 from .explicit import Vector
 
+if TYPE_CHECKING:
+    from fedoo import Mesh
 
-@wp.kernel
-def _restrict(fine: Vector, coarse: Vector, mask: Vector, coarse_side: int):
+
+@kernel
+def _restrict(fine: Vector, coarse: Vector, mask: Vector, coarse_side: int) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     fine_side = 2 * coarse_side - 1
     row = (i // coarse_side) % coarse_side
@@ -32,10 +40,10 @@ def _restrict(fine: Vector, coarse: Vector, mask: Vector, coarse_side: int):
     coarse[i] = total * mask[i]
 
 
-@wp.kernel
+@kernel
 def _prolong(
     coarse: Vector, source: Vector, destination: Vector, mask: Vector, fine_side: int
-):
+) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     coarse_side = (fine_side + 1) // 2
     row = (i // fine_side) % fine_side
@@ -53,7 +61,9 @@ def _prolong(
     destination[i] = source[i] + source.dtype(0.25) * mask[i] * coarse_sum
 
 
-def bpx(mesh, fixed, device, dtype=wp.float64):
+def bpx(
+    mesh: Mesh, fixed: np.ndarray, device: str, dtype: type = wp.float64
+) -> LinearOperator:
     """Sum P P^T over bilinearly nested grids. Pin constrained coarse nodes."""
     grid_side = int(np.sqrt(len(mesh.nodes)))
     if (
@@ -61,7 +71,8 @@ def bpx(mesh, fixed, device, dtype=wp.float64):
         or grid_side * grid_side != len(mesh.nodes)
         or (grid_side - 1) & (grid_side - 2)
     ):
-        raise ValueError("BPX requires (2**k + 1) nodes per side")
+        msg = "BPX requires (2**k + 1) nodes per side"
+        raise ValueError(msg)
     coords = mesh.nodes.reshape(grid_side, grid_side, 2)
     if not (
         np.allclose(
@@ -72,7 +83,8 @@ def bpx(mesh, fixed, device, dtype=wp.float64):
             np.linspace(coords[0, 0, 1], coords[-1, 0, 1], grid_side)[:, None],
         )
     ):
-        raise ValueError("BPX requires a row-major rectangular grid")
+        msg = "BPX requires a row-major rectangular grid"
+        raise ValueError(msg)
     levels = []
     mask = (~fixed).reshape(2, grid_side, grid_side)
     while True:
@@ -83,9 +95,12 @@ def bpx(mesh, fixed, device, dtype=wp.float64):
             break
         mask = mask[:, ::2, ::2]
 
-    def apply(x, y, z, alpha, beta):
+    def apply(
+        x: wp.array[Any], _y: wp.array[Any], z: wp.array[Any], alpha: float, beta: float
+    ) -> None:
         if alpha != 1 or beta != 0:
-            raise ValueError("BPX only supports CG preconditioner application")
+            msg = "BPX only supports CG preconditioner application"
+            raise ValueError(msg)
         fine = x
         for side, free, rhs in levels[1:]:
             wp.launch(

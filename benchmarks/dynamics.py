@@ -1,10 +1,17 @@
+"""Prepare a cantilever for explicit time integration."""
+
+from __future__ import annotations
+
+from typing import Any
+
 import numpy as np
 
 from fedoo_warp.explicit import Explicit
 from fedoo_warp.mesh import rectangle_tri3
 
 
-def case(n, device, load=500.0):
+def case(n: int, device: str, load: float = 500.0) -> tuple[Any, Explicit]:
+    """Return a mesh and an explicit solver for the prescribed load."""
     mesh = rectangle_tri3(n, n)
     force = np.zeros((2, len(mesh.nodes)))
     fixed = np.zeros_like(force, dtype=bool)

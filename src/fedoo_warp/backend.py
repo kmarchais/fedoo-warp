@@ -17,10 +17,17 @@ import warnings
 import weakref
 from dataclasses import dataclass
 from math import isqrt
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
+
+from ._typing import override
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from fedoo.util.voigt_tensors import StrainTensorList, StressTensorList
 
 try:
     from fedoo.core.execution import StepResult  # ty: ignore[import-not-found]
@@ -28,6 +35,8 @@ except ImportError:
 
     @dataclass(frozen=True)
     class StepResult:  # type: ignore[no-redef]
+        """Increment result when the optional Fedoo execution API is absent."""
+
         displacement: np.ndarray | None
         n_iter: int
         converged: bool
@@ -44,10 +53,11 @@ from .solid_kernels import WarpSolidEngine, _reference_rule
 def _check_solid_quadrature(assembly: Any) -> None:
     _, weights = _reference_rule(assembly.mesh.elm_type)
     if assembly.n_elm_gp != len(weights):
-        raise ValueError(
+        msg = (
             f"Warp requires {len(weights)} Gauss points per {assembly.mesh.elm_type} "
             f"element, got {assembly.n_elm_gp}"
         )
+        raise ValueError(msg)
 
 
 class DeviceStatev:
@@ -58,7 +68,12 @@ class DeviceStatev:
     ``(8, n_elem)`` array once and caches it.
     """
 
-    def __init__(self, n_elem: int, load_p, load_state5):
+    def __init__(
+        self,
+        n_elem: int,
+        load_p: Callable[[], np.ndarray],
+        load_state5: Callable[[], np.ndarray],
+    ) -> None:
         self.shape = (8, n_elem)
         self.ndim = 2
         self.dtype = np.dtype(np.float64)
@@ -79,9 +94,12 @@ class DeviceStatev:
         return self._full
 
     def detach(self) -> None:
+        """Keep a host copy before the device reuses its history buffers."""
         self._materialize()
 
-    def __getitem__(self, key):
+    def __getitem__(
+        self, key: int | slice | tuple[int | slice, ...]
+    ) -> np.ndarray | np.float64:
         if self._full is not None:
             return self._full[key]
         if key == 1 or (isinstance(key, tuple) and len(key) == 1 and key[0] == 1):
@@ -90,17 +108,22 @@ class DeviceStatev:
             return self._p
         return self._materialize()[key]
 
-    def __array__(self, dtype=None, copy=None):
+    def __array__(  # ruff: ignore[bad-dunder-method-name]  # NumPy array protocol.
+        self,
+        dtype: np.dtype | type | None = None,
+        copy: bool | None = None,  # ruff: ignore[boolean-annotated-positional-parameter]  # NumPy signature.
+    ) -> np.ndarray:
         arr = self._materialize()
         if dtype is not None:
             return arr.astype(dtype, copy=bool(copy))
-        return arr.copy() if copy else arr
+        return arr.copy() if copy is True else arr
 
     def copy(self) -> np.ndarray:
+        """Return an independent copy of the complete state array."""
         return self._materialize().copy()
 
 
-def _detect_regular_tri3_grid(mesh) -> tuple[int, float, float] | None:
+def _detect_regular_tri3_grid(mesh: Any) -> tuple[int, float, float] | None:
     """Detect a regular row-major (2^k + 1) x (2^k + 1) rectangle tri3 grid."""
     if mesh.elm_type != "tri3":
         return None
@@ -144,7 +167,7 @@ def _detect_regular_tri3_grid(mesh) -> tuple[int, float, float] | None:
 
 
 def _extract_plane_material(
-    law,
+    law: Any,
 ) -> tuple[bool, float, float, float, float] | None:
     """Return (is_eliso, E, nu, sigma_y, H) for supported 2D plane laws, else None."""
     import fedoo as fd
@@ -195,7 +218,7 @@ def _extract_plane_material(
     return False, young, poisson, yield_stress, hardening_modulus
 
 
-def _extract_solid_material(law, nlgeom: Any) -> tuple[str, np.ndarray] | None:
+def _extract_solid_material(law: Any, nlgeom: Any) -> tuple[str, np.ndarray] | None:
     """Return (law_name, props_1d) for supported 3D Warp resident laws, else None."""
     import fedoo as fd
 
@@ -209,7 +232,7 @@ def _extract_solid_material(law, nlgeom: Any) -> tuple[str, np.ndarray] | None:
         return None
 
     name = getattr(law, "umat_name", None)
-    if name not in ("ELISO", "EPICP", "EPCHA", "NEOHC", "ZENER_closed", "PRONK_closed"):
+    if name not in {"ELISO", "EPICP", "EPCHA", "NEOHC", "ZENER_closed", "PRONK_closed"}:
         return None
     props = np.asarray(law.props, dtype=np.float64)
     if props.ndim == 2 and props.shape[1] == 1:
@@ -230,7 +253,7 @@ def _extract_solid_material(law, nlgeom: Any) -> tuple[str, np.ndarray] | None:
         if (
             len(props) != 6
             or props[2] != 0.0
-            or props[5] not in (0.5, 1.0)
+            or props[5] not in {0.5, 1.0}
             or props[0] <= 0
             or not -1 < props[1] < 0.5
             or props[3] <= 0
@@ -242,7 +265,7 @@ def _extract_solid_material(law, nlgeom: Any) -> tuple[str, np.ndarray] | None:
         if len(props) != 10 or props[2] != 0.0:
             return None
         return "EPCHA", props.copy()
-    if name in ("ZENER_closed", "PRONK_closed"):
+    if name in {"ZENER_closed", "PRONK_closed"}:
         if len(props) < 7 or props[2] != 0.0:
             return None
         return name, props.copy()
@@ -290,7 +313,7 @@ class WarpPlaneExecutionBackend:
         device: str = "cuda:0",
         verify: Literal["backend", "cpu"] = "backend",
         cg_rtol: float = 1e-4,
-    ):
+    ) -> None:
         self.problem = problem
         self.assembly = problem.assembly
         self.mesh = self.assembly.mesh
@@ -303,30 +326,28 @@ class WarpPlaneExecutionBackend:
             self.assembly.space.ndim != 2
             or self.assembly.space.get_dimension() != "2Dplane"
         ):
-            raise ValueError("WarpPlaneExecutionBackend requires 2Dplane space")
+            msg = "WarpPlaneExecutionBackend requires 2Dplane space"
+            raise ValueError(msg)
         if _effective_nlgeom(problem, self.assembly):
-            raise ValueError(
-                "WarpPlaneExecutionBackend requires small-strain (nlgeom=False)"
-            )
+            msg = "WarpPlaneExecutionBackend requires small-strain (nlgeom=False)"
+            raise ValueError(msg)
         if not _is_standard_stress_eq(self.assembly):
-            raise ValueError(
-                "WarpPlaneExecutionBackend requires standard StressEquilibrium"
-            )
+            msg = "WarpPlaneExecutionBackend requires standard StressEquilibrium"
+            raise ValueError(msg)
         if self.mesh.elm_type != "tri3" or self.assembly.n_elm_gp != 1:
-            raise ValueError("WarpPlaneExecutionBackend requires tri3 with n_elm_gp=1")
+            msg = "WarpPlaneExecutionBackend requires tri3 with n_elm_gp=1"
+            raise ValueError(msg)
         law = self.assembly.weakform.constitutivelaw
         if (
             hasattr(law, "get_local_frame")
             and law.get_local_frame(self.assembly) is not None
         ):
-            raise ValueError(
-                "WarpPlaneExecutionBackend does not support rotated local frames"
-            )
+            msg = "WarpPlaneExecutionBackend does not support rotated local frames"
+            raise ValueError(msg)
         material_data = _extract_plane_material(law)
         if material_data is None:
-            raise ValueError(
-                "Unsupported 2D plane constitutive law for resident Warp backend"
-            )
+            msg = "Unsupported 2D plane constitutive law for resident Warp backend"
+            raise ValueError(msg)
         self.is_eliso, young, poisson, yield_stress, hardening_modulus = material_data
 
         self.n_nodes = self.mesh.n_nodes
@@ -365,7 +386,7 @@ class WarpPlaneExecutionBackend:
             )
 
         if isinstance(law, PlaneStrainLaw):
-            self.engine.point_eval = law.bind(self.engine, self.structured)
+            self.engine.point_eval = law.bind(self.engine, structured=self.structured)
 
         self._last_dof_slave: np.ndarray | None = None
         self._fixed_mask = np.zeros(self.n_dof, dtype=bool)
@@ -381,9 +402,7 @@ class WarpPlaneExecutionBackend:
             return
         # Drop Fedoo's own container references first so only user-held proxies detach.
         for container in (self.assembly.sv, self.assembly.sv_start):
-            if dict.__contains__(container, "Statev") and isinstance(
-                dict.__getitem__(container, "Statev"), DeviceStatev
-            ):
+            if isinstance(dict.get(container, "Statev"), DeviceStatev):
                 dict.pop(container, "Statev", None)
         for ref in self._live_statevs:
             sv = ref()
@@ -402,7 +421,7 @@ class WarpPlaneExecutionBackend:
         ):
             self._last_dof_slave = slave
             return
-        self._fixed_mask.fill(False)
+        self._fixed_mask[:] = False
         if len(slave):
             self._fixed_mask[slave] = True
         self.engine.set_mask(self._fixed_mask)
@@ -441,6 +460,7 @@ class WarpPlaneExecutionBackend:
         return None
 
     def initialize(self, pb: Any) -> None:
+        """Clear the load history and constraints for a new solve."""
         self._last_dof_slave = None
         self._base_force = None
 
@@ -451,25 +471,25 @@ class WarpPlaneExecutionBackend:
         engine = self.engine
         element_count = self.n_elem
 
-        def load_stress():
+        def load_stress() -> StressTensorList:
             result = np.empty((6, element_count), dtype=np.float64)
             engine.download_stress6_into(result)
             return StressTensorList(result)
 
-        def load_strain():
+        def load_strain() -> StrainTensorList:
             return StrainTensorList(engine.download_strain6())
 
-        def load_wm():
+        def load_wm() -> np.ndarray:
             return engine.download_wm()
 
-        def load_d():
+        def load_d() -> np.ndarray:
             return -engine.download_fint()
 
         assembly.sv.set_lazy("Stress", load_stress)
         assembly.sv.set_lazy("Strain", load_strain)
         if not self.is_eliso:
 
-            def load_statev():
+            def load_statev() -> DeviceStatev:
                 device_state = DeviceStatev(
                     element_count, engine.download_p, engine.download_state5
                 )
@@ -481,8 +501,10 @@ class WarpPlaneExecutionBackend:
         pb._set_lazy_D(load_d)
 
     def solve_increment(self, pb: Any, max_subiter: int, tol_nr: float) -> StepResult:
+        """Compute one trial increment and report convergence to Fedoo."""
         if pb._MFext is not None:
-            raise ValueError("WarpPlaneExecutionBackend does not support MPCs")
+            msg = "WarpPlaneExecutionBackend does not support MPCs"
+            raise ValueError(msg)
         self._detach_live_statevs()
         self._sync_mask(pb)
         f_ext = np.asarray(pb.get_B(), dtype=np.float64)
@@ -515,17 +537,39 @@ class WarpPlaneExecutionBackend:
             )
         self.total_cg_iterations += cg_it
         if not converged:
-            return StepResult(None, n_iter, False, residual_error, False, False)
+            return StepResult(
+                None,
+                n_iter,
+                converged=False,
+                nr_error=residual_error,
+                state_published=False,
+                constraints_verified=False,
+            )
 
         if self.verify_cpu:
             total_u = self.engine.download_u()
-            return StepResult(total_u, n_iter, True, residual_error, False, False)
+            return StepResult(
+                total_u,
+                n_iter,
+                converged=True,
+                nr_error=residual_error,
+                state_published=False,
+                constraints_verified=False,
+            )
 
         self._publish_lazy_state(pb)
         pb._set_lazy_displacement(self.engine.download_u)
-        return StepResult(None, n_iter, True, residual_error, True, True)
+        return StepResult(
+            None,
+            n_iter,
+            converged=True,
+            nr_error=residual_error,
+            state_published=True,
+            constraints_verified=True,
+        )
 
     def commit(self, pb: Any) -> None:
+        """Accept the current trial as the starting state for the next increment."""
         self._detach_live_statevs()
         self.engine.commit()
         self._u_committed_host = None
@@ -534,6 +578,7 @@ class WarpPlaneExecutionBackend:
             pb._set_lazy_displacement(self.engine.download_u)
 
     def rollback(self, pb: Any) -> None:
+        """Discard the trial and retain the last converged state."""
         self._detach_live_statevs()
         self.engine.rollback()
         if not self.verify_cpu:
@@ -542,7 +587,7 @@ class WarpPlaneExecutionBackend:
 
 
 class WarpHybridPlaneBackend:
-    """Keep Fedoo Newton & any Python/Simcoon material law; run 2D tri3 kinematics/forces/solve on Warp."""
+    """Run Tri3 assembly and linear solves on Warp under Fedoo Newton control."""
 
     def __init__(
         self,
@@ -551,7 +596,7 @@ class WarpHybridPlaneBackend:
         device: str = "cuda:0",
         rtol: float = 1e-10,
         reuse_elastic: bool = False,
-    ):
+    ) -> None:
         self.problem = problem
         self.assembly = problem.assembly
         self.mesh = self.assembly.mesh
@@ -590,15 +635,15 @@ class WarpHybridPlaneBackend:
         self.problem.set_solver(self._solve)
 
     @staticmethod
-    def _elastic_key(assembly):
+    def _elastic_key(assembly: Any) -> tuple[str, int] | None:
         sv = assembly.sv
         if "Statev" in sv:
             st = sv["Statev"]
             if isinstance(st, np.ndarray) and st.shape[0] > 1 and not np.any(st[1]):
-                return ("elastic", assembly.n_gauss_points)
+                return ("elastic", int(assembly.n_gauss_points))
         return None
 
-    def _extract_c6(self, tangent) -> np.ndarray:
+    def _extract_c6(self, tangent: np.ndarray) -> np.ndarray:
         tangent_array = np.asarray(tangent, dtype=np.float64)
         if tangent_array.shape == (6, 6):
             entries = tangent_array[[0, 0, 0, 1, 1, 3], [0, 1, 3, 1, 3, 3]]
@@ -610,7 +655,8 @@ class WarpHybridPlaneBackend:
             tangent_array[[0, 0, 0, 1, 1, 3], [0, 1, 3, 1, 3, 3]], dtype=np.float64
         )
 
-    def gradient(self, assembly, displacement):
+    def gradient(self, assembly: Any, displacement: np.ndarray) -> np.ndarray | None:
+        """Compute displacement gradients or defer unsupported cases to Fedoo."""
         if assembly._nlgeom or assembly.mesh_change:
             return None
         u = np.asarray(displacement, dtype=np.float64)
@@ -618,7 +664,8 @@ class WarpHybridPlaneBackend:
             return None
         return self.engine.hybrid_grad(u)
 
-    def vector(self, assembly):
+    def vector(self, assembly: Any) -> np.ndarray | None:
+        """Integrate the current stress into the signed internal load vector."""
         if assembly._nlgeom or assembly.mesh_change or assembly.mat_lumping:
             return None
         stress = np.asarray(assembly.sv["Stress"], dtype=np.float64)
@@ -627,7 +674,8 @@ class WarpHybridPlaneBackend:
         plane_stress = np.ascontiguousarray(stress[[0, 1, 3]], dtype=np.float64)
         return -self.engine.hybrid_vector(plane_stress)
 
-    def operator(self, assembly):
+    def operator(self, assembly: Any) -> LinearOperator | None:
+        """Build a matrix-free tangent for the current Fedoo assembly."""
         if assembly._nlgeom or assembly.mesh_change or assembly.mat_lumping:
             return None
         if self.problem._MFext is not None or _problem_has_mpc(self.problem):
@@ -637,7 +685,7 @@ class WarpHybridPlaneBackend:
         engine = self.engine
         n_dof = self.n_dof
 
-        def apply(u):
+        def apply(u: np.ndarray) -> np.ndarray:
             if not np.any(u):
                 return np.zeros(n_dof, dtype=np.float64)
             gradient = engine.hybrid_grad(np.asarray(u, dtype=np.float64))
@@ -665,19 +713,21 @@ class WarpHybridPlaneBackend:
             return engine.hybrid_vector(plane_stress)
 
         class _WarpPlaneOp(LinearOperator):
-            def __init__(self):
+            def __init__(self) -> None:
                 super().__init__(dtype=np.dtype(np.float64), shape=(n_dof, n_dof))
                 self._warp_c6 = packed_tangent
 
-            def _matvec(self, x):
+            @override
+            def _matvec(self, x: np.ndarray) -> np.ndarray:
                 return apply(x)
 
-            def _rmatvec(self, x):
+            @override
+            def _rmatvec(self, x: np.ndarray) -> np.ndarray:
                 return apply(x)
 
         return _WarpPlaneOp()
 
-    def _solve(self, matrix, rhs):
+    def _solve(self, matrix: Any, rhs: np.ndarray) -> np.ndarray:
         if self.problem._MFext is not None:
             from scipy.sparse.linalg import spsolve
 
@@ -690,7 +740,7 @@ class WarpHybridPlaneBackend:
         problem = self.problem
         slave = problem._dof_slave
         if self._last_slave is not slave:
-            self._fixed_mask.fill(False)
+            self._fixed_mask[:] = False
             if len(slave):
                 self._fixed_mask[slave] = True
             self.engine.set_mask(self._fixed_mask)
@@ -712,7 +762,7 @@ class WarpSolidExecutionBackend:
         *,
         device: str = "cuda:0",
         verify: Literal["backend", "cpu"] = "backend",
-    ):
+    ) -> None:
         self.problem = problem
         self.assembly = problem.assembly
         self.mesh = self.assembly.mesh
@@ -721,28 +771,27 @@ class WarpSolidExecutionBackend:
         self.verify_cpu = verify == "cpu"
 
         if self.assembly.space.ndim != 3:
-            raise ValueError("WarpSolidExecutionBackend requires 3D space")
+            msg = "WarpSolidExecutionBackend requires 3D space"
+            raise ValueError(msg)
         if not _is_standard_stress_eq(self.assembly):
-            raise ValueError(
-                "WarpSolidExecutionBackend requires standard StressEquilibrium"
-            )
-        if self.mesh.elm_type not in ("hex8", "hex20", "tet4", "tet10"):
-            raise ValueError(f"Unsupported 3D element type {self.mesh.elm_type!r}")
+            msg = "WarpSolidExecutionBackend requires standard StressEquilibrium"
+            raise ValueError(msg)
+        if self.mesh.elm_type not in {"hex8", "hex20", "tet4", "tet10"}:
+            msg = f"Unsupported 3D element type {self.mesh.elm_type!r}"
+            raise ValueError(msg)
         law = self.assembly.weakform.constitutivelaw
         if (
             hasattr(law, "get_local_frame")
             and law.get_local_frame(self.assembly) is not None
         ):
-            raise ValueError(
-                "WarpSolidExecutionBackend does not support rotated local frames"
-            )
+            msg = "WarpSolidExecutionBackend does not support rotated local frames"
+            raise ValueError(msg)
         material_data = _extract_solid_material(
             law, _effective_nlgeom(problem, self.assembly)
         )
         if material_data is None:
-            raise ValueError(
-                "Unsupported 3D constitutive law for resident Warp backend"
-            )
+            msg = "Unsupported 3D constitutive law for resident Warp backend"
+            raise ValueError(msg)
         self.law_name, props = material_data
         _check_solid_quadrature(self.assembly)
         self.n_nodes = self.mesh.n_nodes
@@ -759,6 +808,7 @@ class WarpSolidExecutionBackend:
         self._u_committed_host: np.ndarray | None = None
 
     def initialize(self, pb: Any) -> None:
+        """Reset the solid backend before advancing the load history."""
         self._u_committed_host = None
 
     def _publish_lazy_state(self, pb: Any) -> None:
@@ -779,7 +829,7 @@ class WarpSolidExecutionBackend:
         if self.law_name == "NEOHC":
             assembly.sv.set_lazy("F", engine.download_F)
 
-            def load_pk2():
+            def load_pk2() -> StressTensorList:
                 cauchy_stress = engine.download_stress()
                 deformation_gradient = engine.download_F()  # (3, 3, n_gp)
                 n_gp = deformation_gradient.shape[2]
@@ -811,9 +861,11 @@ class WarpSolidExecutionBackend:
         pb._set_lazy_D(lambda: -engine.download_fint_flat())
 
     def solve_increment(self, pb: Any, max_subiter: int, tol_nr: float) -> StepResult:
+        """Compute one trial increment and report convergence to Fedoo."""
         if pb._MFext is not None:
-            raise ValueError("WarpSolidExecutionBackend does not support MPCs")
-        self._fixed_mask.fill(False)
+            msg = "WarpSolidExecutionBackend does not support MPCs"
+            raise ValueError(msg)
+        self._fixed_mask[:] = False
         slave = pb._dof_slave
         if len(slave):
             self._fixed_mask[slave] = True
@@ -836,21 +888,36 @@ class WarpSolidExecutionBackend:
             max_subiter=max_subiter,
         )
         if not converged:
-            return StepResult(None, n_iter, False, residual_error, False, False)
+            return StepResult(
+                None,
+                n_iter,
+                converged=False,
+                nr_error=residual_error,
+                state_published=False,
+                constraints_verified=False,
+            )
         if self.verify_cpu:
             return StepResult(
                 self.engine.download_u_flat(),
                 n_iter,
-                True,
-                residual_error,
-                False,
-                False,
+                converged=True,
+                nr_error=residual_error,
+                state_published=False,
+                constraints_verified=False,
             )
         self._publish_lazy_state(pb)
         pb._set_lazy_displacement(self.engine.download_u_flat)
-        return StepResult(None, n_iter, True, residual_error, True, True)
+        return StepResult(
+            None,
+            n_iter,
+            converged=True,
+            nr_error=residual_error,
+            state_published=True,
+            constraints_verified=True,
+        )
 
     def commit(self, pb: Any) -> None:
+        """Accept the current trial as the starting state for the next increment."""
         self.engine.commit()
         self._u_committed_host = None
         if not self.verify_cpu:
@@ -858,6 +925,7 @@ class WarpSolidExecutionBackend:
             pb._set_lazy_displacement(self.engine.download_u_flat)
 
     def rollback(self, pb: Any) -> None:
+        """Discard the trial and retain the last converged state."""
         self.engine.rollback()
         if not self.verify_cpu:
             self._publish_lazy_state(pb)
@@ -865,7 +933,7 @@ class WarpSolidExecutionBackend:
 
 
 class WarpHybridSolidBackend:
-    """Keep Fedoo Newton & any 3D Python/Simcoon law; run 3D gradients, forces and BSR-PCG on Warp."""
+    """Run 3D assembly and BSR-PCG on Warp under Fedoo Newton control."""
 
     def __init__(
         self,
@@ -873,7 +941,7 @@ class WarpHybridSolidBackend:
         *,
         device: str = "cuda:0",
         rtol: float = 1e-10,
-    ):
+    ) -> None:
         self.problem = problem
         self.assembly = problem.assembly
         self.mesh = self.assembly.mesh
@@ -894,7 +962,8 @@ class WarpHybridSolidBackend:
         self.assembly.set_backend(self)
         self.problem.set_solver(self._solve)
 
-    def gradient(self, assembly, displacement):
+    def gradient(self, assembly: Any, displacement: np.ndarray) -> np.ndarray | None:
+        """Compute displacement gradients or defer unsupported cases to Fedoo."""
         if assembly._nlgeom or assembly.mesh_change:
             return None
         u = np.asarray(displacement, dtype=np.float64)
@@ -902,7 +971,8 @@ class WarpHybridSolidBackend:
             return None
         return self.engine.hybrid_grad(u)
 
-    def vector(self, assembly):
+    def vector(self, assembly: Any) -> np.ndarray | None:
+        """Integrate the current stress into the signed internal load vector."""
         if assembly._nlgeom or assembly.mesh_change or assembly.mat_lumping:
             return None
         stress = np.asarray(assembly.sv["Stress"], dtype=np.float64)
@@ -910,7 +980,8 @@ class WarpHybridSolidBackend:
             return None
         return -self.engine.hybrid_vector(stress)
 
-    def operator(self, assembly):
+    def operator(self, assembly: Any) -> LinearOperator | None:
+        """Build a matrix-free tangent for the current Fedoo assembly."""
         if assembly._nlgeom or assembly.mesh_change or assembly.mat_lumping:
             return None
         if self.problem._MFext is not None or _problem_has_mpc(self.problem):
@@ -919,7 +990,7 @@ class WarpHybridSolidBackend:
         n_dof = self.n_dof
         engine = self.engine
 
-        def apply(u):
+        def apply(u: np.ndarray) -> np.ndarray:
             if not np.any(u):
                 return np.zeros(n_dof, dtype=np.float64)
             gradient = engine.hybrid_grad(np.asarray(u, dtype=np.float64))
@@ -939,19 +1010,21 @@ class WarpHybridSolidBackend:
             return engine.hybrid_vector(stress)
 
         class _WarpSolidOp(LinearOperator):
-            def __init__(self):
+            def __init__(self) -> None:
                 super().__init__(dtype=np.dtype(np.float64), shape=(n_dof, n_dof))
                 self._warp_t6 = material_tangent
 
-            def _matvec(self, x):
+            @override
+            def _matvec(self, x: np.ndarray) -> np.ndarray:
                 return apply(x)
 
-            def _rmatvec(self, x):
+            @override
+            def _rmatvec(self, x: np.ndarray) -> np.ndarray:
                 return apply(x)
 
         return _WarpSolidOp()
 
-    def _solve(self, matrix, rhs):
+    def _solve(self, matrix: Any, rhs: np.ndarray) -> np.ndarray:
         if self.problem._MFext is not None:
             from scipy.sparse.linalg import spsolve
 
@@ -962,7 +1035,7 @@ class WarpHybridSolidBackend:
 
             return spsolve(matrix, rhs)
         problem = self.problem
-        self._fixed_mask.fill(False)
+        self._fixed_mask[:] = False
         if len(problem._dof_slave):
             self._fixed_mask[problem._dof_slave] = True
         rhs_full = np.zeros(self.n_dof, dtype=np.float64)
@@ -976,7 +1049,9 @@ class WarpHybridSolidBackend:
 class _VerifiedTrial:
     """Keep the device history transactional while Fedoo verifies every field."""
 
-    def __init__(self, backend):
+    def __init__(
+        self, backend: WarpPlaneExecutionBackend | WarpSolidExecutionBackend
+    ) -> None:
         self.backend = backend
         parameters = backend.problem.nr_parameters
 
@@ -987,47 +1062,58 @@ class _VerifiedTrial:
 
         backend.engine.force_scale = reference_force
 
-    def __call__(self, problem, limit, tolerance):
+    def __call__(
+        self, problem: Any, limit: int, tolerance: float
+    ) -> tuple[np.ndarray | None, int]:
         if self.backend.problem is not problem:
-            raise ValueError("increment solver belongs to a different problem")
+            msg = "increment solver belongs to a different problem"
+            raise ValueError(msg)
         step = self.backend.solve_increment(problem, limit, tolerance)
         return step.displacement if step.converged else None, step.n_iter
 
-    def commit(self, problem):
+    def commit(self, problem: Any) -> None:
+        """Accept the current trial as the starting state for the next increment."""
         self.backend.commit(problem)
 
-    def rollback(self, problem):
+    def rollback(self, problem: Any) -> None:
+        """Discard the trial and retain the last converged state."""
         if self.backend.problem is problem:
             self.backend.rollback(problem)
 
 
-def _verified_engine(problem):
+def _verified_engine(
+    problem: Any,
+) -> type[WarpPlaneExecutionBackend | WarpSolidExecutionBackend]:
     problem.check_increment_solver()
     if problem.nr_parameters["norm_type"] != 2:
-        raise ValueError("the Warp force check needs the Euclidean norm")
+        msg = "the Warp force check needs the Euclidean norm"
+        raise ValueError(msg)
     assembly = problem.assembly
     if not _is_standard_stress_eq(assembly):
-        raise ValueError("requires a single standard StressEquilibrium assembly")
+        msg = "requires a single standard StressEquilibrium assembly"
+        raise ValueError(msg)
     if (
         problem._initialized
         or np.any(problem.get_dof_solution())
         or getattr(assembly, "_initial_statev_components", None)
         or assembly.sv
     ):
-        raise ValueError("requires a fresh problem with zero initial state")
+        msg = "requires a fresh problem with zero initial state"
+        raise ValueError(msg)
     dimension = assembly.space.ndim
     if problem.n_dof != dimension * assembly.mesh.n_nodes or _problem_has_mpc(problem):
-        raise ValueError("requires displacement DOFs without multipoint constraints")
+        msg = "requires displacement DOFs without multipoint constraints"
+        raise ValueError(msg)
     material = assembly.weakform.constitutivelaw
     if getattr(material, "umat_name", None) == "PRONK_closed":
-        raise ValueError(
-            "the original Fedoo Maxwell branch count requires a separate fix"
-        )
+        msg = "the original Fedoo Maxwell branch count requires a separate fix"
+        raise ValueError(msg)
     if (
         hasattr(material, "get_local_frame")
         and material.get_local_frame(assembly) is not None
     ):
-        raise ValueError("rotated material frames require Fedoo")
+        msg = "rotated material frames require Fedoo"
+        raise ValueError(msg)
     nlgeom = _effective_nlgeom(problem, assembly)
     if (
         dimension == 2
@@ -1040,12 +1126,13 @@ def _verified_engine(problem):
         return WarpPlaneExecutionBackend
     if (
         dimension == 3
-        and assembly.mesh.elm_type in ("hex8", "hex20", "tet4", "tet10")
+        and assembly.mesh.elm_type in {"hex8", "hex20", "tet4", "tet10"}
         and _extract_solid_material(material, nlgeom) is not None
     ):
         _check_solid_quadrature(assembly)
         return WarpSolidExecutionBackend
-    raise ValueError("unsupported element, quadrature, kinematics or material")
+    msg = "unsupported element, quadrature, kinematics or material"
+    raise ValueError(msg)
 
 
 def verified_solver(
@@ -1053,17 +1140,19 @@ def verified_solver(
     *,
     device: str = "cuda:0",
     fallback: Literal["raise", "cpu"] = "raise",
-):
+) -> _VerifiedTrial | None:
     """Build a trial solver for the small Fedoo increment API.
 
     Pass the result as nlsolve(increment_solver=...). With fallback="cpu",
     unsupported models produce a warning and None before any device setup.
     Numerical and runtime failures always propagate.
     """
-    if fallback not in ("raise", "cpu"):
-        raise ValueError("fallback must be 'raise' or 'cpu'")
+    if fallback not in {"raise", "cpu"}:
+        msg = "fallback must be 'raise' or 'cpu'"
+        raise ValueError(msg)
     if not hasattr(problem, "check_increment_solver"):
-        raise TypeError("requires Fedoo's verified increment solver API")
+        msg = "requires Fedoo's verified increment solver API"
+        raise TypeError(msg)
     try:
         engine = _verified_engine(problem)
     except ValueError as exc:
@@ -1082,6 +1171,11 @@ def attach(
     verify: Literal["backend", "cpu"] = "backend",
     rtol: float = 1e-10,
     reuse_elastic: bool = False,
+) -> (
+    WarpPlaneExecutionBackend
+    | WarpSolidExecutionBackend
+    | WarpHybridPlaneBackend
+    | WarpHybridSolidBackend
 ):
     """Attach the fastest compatible pure-Warp backend to a Fedoo NonLinear problem.
 
@@ -1103,16 +1197,20 @@ def attach(
         Relative linear-solver tolerance for hybrid mode.
     reuse_elastic : bool, default=False
         Cache elastic operators across purely elastic iterations in hybrid mode.
+
     """
-    if mode not in ("auto", "resident", "hybrid"):
-        raise ValueError(f"unknown mode {mode!r}")
-    if verify not in ("backend", "cpu"):
-        raise ValueError(f"unknown verify {verify!r}")
+    if mode not in {"auto", "resident", "hybrid"}:
+        msg = f"unknown mode {mode!r}"
+        raise ValueError(msg)
+    if verify not in {"backend", "cpu"}:
+        msg = f"unknown verify {verify!r}"
+        raise ValueError(msg)
     if not hasattr(problem, "set_execution_backend"):
-        raise TypeError(
+        msg = (
             "attach requires the Fedoo execution backend API. "
             "For stock Fedoo, use problem.set_solver(fedoo_warp.solve) for SPD systems."
         )
+        raise TypeError(msg)
 
     assembly = problem.assembly
     mesh = assembly.mesh
@@ -1146,7 +1244,7 @@ def attach(
             problem, device=device, rtol=rtol, reuse_elastic=reuse_elastic
         )
 
-    if std_eq and ndim == 3 and mesh.elm_type in ("hex8", "hex20", "tet4", "tet10"):
+    if std_eq and ndim == 3 and mesh.elm_type in {"hex8", "hex20", "tet4", "tet10"}:
         can_resident = (
             not has_mpc
             and not has_frame
@@ -1159,7 +1257,8 @@ def attach(
         if not nlgeom:
             return WarpHybridSolidBackend(problem, device=device, rtol=rtol)
 
-    raise ValueError(
+    msg = (
         f"No Warp backend available for ndim={ndim}, elm_type={mesh.elm_type!r}, "
         f"nlgeom={nlgeom!r}, mode={mode!r}"
     )
+    raise ValueError(msg)

@@ -11,12 +11,16 @@ from simcoon_warp.plasticity import epicp_plane_point
 
 from . import plane_accel
 from ._convergence import force_error
+from ._typing import kernel
 
 Float64 = wp.float64
 Float32 = wp.float32
 Int32 = wp.int32
 UInt8 = wp.uint8
 _BUCKETS = 256
+_PACKED_MIN_NODES = 512
+_PACKED_MAX_DEGREE = 32
+_GRID_MIN_NODES = 1024
 _WARMED_STRUCTURED: set[str] = set()
 
 if TYPE_CHECKING:
@@ -38,14 +42,14 @@ else:
 # ---------------------------------------------------------------------------
 
 
-@wp.kernel
+@kernel
 def _sp_apply_bc(
     displacement: ScalarArray64,
     trial_displacement: ScalarArray64,
     prescribed_displacement: ScalarArray64,
     mask64: ScalarArray64,
     has_bc: int,
-):
+) -> None:
     dof = int(wp.tid())  # ty: ignore[invalid-argument-type]
     if has_bc != 0 and mask64[dof] == Float64(0.0):
         trial_displacement[dof] = prescribed_displacement[dof]
@@ -53,7 +57,7 @@ def _sp_apply_bc(
         trial_displacement[dof] = displacement[dof]
 
 
-@wp.kernel
+@kernel
 def _sp_eval_mat(
     nodes_per_side: int,
     cells_per_side: int,
@@ -74,7 +78,7 @@ def _sp_eval_mat(
     trial_state: Field64,
     tangent32: Field32,
     elastic_flag: FlagArray,
-):
+) -> None:
     element = int(wp.tid())  # ty: ignore[invalid-argument-type]
     row_pair = element // cells_per_side
     column = element - row_pair * cells_per_side
@@ -217,7 +221,7 @@ def _sp_eval_mat(
         tangent32[5, element] = Float32(c66)
 
 
-@wp.kernel
+@kernel
 def _sp_gather_fint(
     nodes_per_side: int,
     cells_per_side: int,
@@ -233,7 +237,7 @@ def _sp_gather_fint(
     res_buckets: ScalarArray64,
     fint_buckets: ScalarArray64,
     bad: IndexArray,
-):
+) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     row = i // nodes_per_side
     column = i - row * nodes_per_side
@@ -280,41 +284,41 @@ def _sp_gather_fint(
     wp.atomic_add(fint_buckets, b, force_x * force_x + force_y * force_y)
 
 
-@wp.kernel
-def _finish_sum64(buckets: ScalarArray64, out: ScalarArray64):
+@kernel
+def _finish_sum64(buckets: ScalarArray64, out: ScalarArray64) -> None:
     k = int(wp.tid())  # ty: ignore[invalid-argument-type]
     v = buckets[k]
     buckets[k] = Float64(0.0)
     wp.atomic_add(out, 0, v)
 
 
-@wp.kernel
-def _finish_sum32(buckets: ScalarArray32, out: ScalarArray32):
+@kernel
+def _finish_sum32(buckets: ScalarArray32, out: ScalarArray32) -> None:
     k = int(wp.tid())  # ty: ignore[invalid-argument-type]
     v = buckets[k]
     buckets[k] = Float32(0.0)
     wp.atomic_add(out, 0, v)
 
 
-@wp.kernel
-def _zero_scalar32(out: ScalarArray32, done: IndexArray):
+@kernel
+def _zero_scalar32(out: ScalarArray32, done: IndexArray) -> None:
     if done[0] != 0:
         return
     out[0] = Float32(0.0)
 
 
-@wp.kernel
-def _zero_scalar64(out: ScalarArray64):
+@kernel
+def _zero_scalar64(out: ScalarArray64) -> None:
     out[0] = Float64(0.0)
 
 
 _TILE_DIM = 256
 
 
-@wp.kernel
+@kernel
 def _tile_finish_f32(
     partial: ScalarArray32, n_blocks: int, out: ScalarArray32, done: IndexArray
-):
+) -> None:
     if done[0] != 0:
         return
     _bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
@@ -327,7 +331,7 @@ def _tile_finish_f32(
     wp.tile_store(out, tile_sum, offset=0)  # ty: ignore[no-matching-overload]
 
 
-@wp.kernel
+@kernel
 def _sp_action_dot_tiled_f32(
     nodes_per_side: int,
     cells_per_side: int,
@@ -346,7 +350,7 @@ def _sp_action_dot_tiled_f32(
     matrix_product: ScalarArray32,
     pap_partial: ScalarArray32,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
@@ -359,7 +363,7 @@ def _sp_action_dot_tiled_f32(
         cy = direction[node_count + i]
         mask_x = mask32[i]
         mask_y = mask32[node_count + i]
-        # Preload at most 6 unique neighbors into registers (p is already 0 on fixed DOFs)
+        # Preload six neighbors. Fixed DOFs already have zero direction.
         ex_p = direction[i + 1] if column < cells_per_side else Float32(0.0)
         ey_p = (
             direction[node_count + i + 1] if column < cells_per_side else Float32(0.0)
@@ -558,7 +562,7 @@ def _sp_action_dot_tiled_f32(
     wp.tile_store(pap_partial, s_blk, offset=bid)  # ty: ignore[no-matching-overload]
 
 
-@wp.kernel
+@kernel
 def _bpx_prolong_dot_tiled_f32(
     dof_count: int,
     coarse: ScalarArray32,
@@ -568,7 +572,7 @@ def _bpx_prolong_dot_tiled_f32(
     fine_side: int,
     rho_partial: ScalarArray32,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
@@ -604,7 +608,7 @@ def _bpx_prolong_dot_tiled_f32(
     wp.tile_store(rho_partial, s_blk, offset=bid)  # ty: ignore[no-matching-overload]
 
 
-@wp.kernel
+@kernel
 def _cg_step_tiled_f32(
     dof_count: int,
     residual: ScalarArray32,
@@ -614,7 +618,7 @@ def _cg_step_tiled_f32(
     err_partial: ScalarArray32,
     compute_err: int,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
@@ -633,7 +637,7 @@ def _cg_step_tiled_f32(
         wp.tile_store(err_partial, s_blk, offset=bid)  # ty: ignore[no-matching-overload]
 
 
-@wp.kernel
+@kernel
 def _cg_dir_x_f32(
     solution: ScalarArray32,
     direction: ScalarArray32,
@@ -642,7 +646,7 @@ def _cg_dir_x_f32(
     rho: ScalarArray32,
     curvature: ScalarArray32,
     done: IndexArray,
-):
+) -> None:
     """Fused x += alpha * p and p = z + beta * p (loads p once)."""
     if done[0] != 0:
         return
@@ -657,7 +661,7 @@ def _cg_dir_x_f32(
     direction[i] = preconditioned[i] + beta * direction_entry
 
 
-@wp.kernel
+@kernel
 def _sp_action_dot_f32(
     nodes_per_side: int,
     cells_per_side: int,
@@ -672,7 +676,7 @@ def _sp_action_dot_f32(
     matrix_product: ScalarArray32,
     pap_buckets: ScalarArray32,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -854,14 +858,14 @@ def _sp_action_dot_f32(
     wp.atomic_add(pap_buckets, i & (_BUCKETS - 1), px * ax_out + py * ay_out)
 
 
-@wp.kernel
+@kernel
 def _bpx_restrict_f32(
     fine: ScalarArray32,
     coarse: ScalarArray32,
     mask: ScalarArray32,
     coarse_side: int,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -887,7 +891,7 @@ def _bpx_restrict_f32(
     coarse[i] = total * mask[i] * scale
 
 
-@wp.kernel
+@kernel
 def _bpx_prolong_f32(
     coarse: ScalarArray32,
     src: ScalarArray32,
@@ -895,7 +899,7 @@ def _bpx_prolong_f32(
     mask: ScalarArray32,
     fine_side: int,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -917,7 +921,7 @@ def _bpx_prolong_f32(
     dst[i] = edge_weight * src[i] + Float32(0.25) * mask[i] * coarse_sum
 
 
-@wp.kernel
+@kernel
 def _bpx_prolong_dot_f32(
     coarse: ScalarArray32,
     r_vec: ScalarArray32,
@@ -926,7 +930,7 @@ def _bpx_prolong_dot_f32(
     fine_side: int,
     rho_buckets: ScalarArray32,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -953,7 +957,7 @@ def _bpx_prolong_dot_f32(
     wp.atomic_add(rho_buckets, i & (_BUCKETS - 1), residual_entry * correction_entry)
 
 
-@wp.kernel
+@kernel
 def _cg_step_f32(
     solution: ScalarArray32,
     residual: ScalarArray32,
@@ -964,7 +968,7 @@ def _cg_step_f32(
     err_buckets: ScalarArray32,
     compute_err: int,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -979,14 +983,14 @@ def _cg_step_f32(
         wp.atomic_add(err_buckets, i & (_BUCKETS - 1), residual_entry * residual_entry)
 
 
-@wp.kernel
+@kernel
 def _cg_dir_f32(
     direction: ScalarArray32,
     preconditioned: ScalarArray32,
     next_rho: ScalarArray32,
     rho: ScalarArray32,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -995,7 +999,7 @@ def _cg_dir_f32(
     direction[i] = preconditioned[i] + beta * direction[i]
 
 
-@wp.kernel
+@kernel
 def _cg_check_f32(
     err_sq: ScalarArray32,
     tol_sq: ScalarArray32,
@@ -1003,7 +1007,7 @@ def _cg_check_f32(
     done: IndexArray,
     iters: IndexArray,
     stride: int,
-):
+) -> None:
     if done[0] != 0:
         return
     iters[0] = iters[0] + stride
@@ -1015,29 +1019,29 @@ def _cg_check_f32(
         done[0] = 1
 
 
-@wp.kernel
-def _add_f32_to_f64(u: ScalarArray64, dx: ScalarArray32, mask64: ScalarArray64):
+@kernel
+def _add_f32_to_f64(u: ScalarArray64, dx: ScalarArray32, mask64: ScalarArray64) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     u[i] = u[i] + mask64[i] * Float64(dx[i])
 
 
-@wp.kernel
+@kernel
 def _add_scaled_f32_to_f64(
     u: ScalarArray64, pred: ScalarArray32, scale: Float64, mask64: ScalarArray64
-):
+) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     u[i] = u[i] + mask64[i] * (Float64(pred[i]) * scale)
 
 
-@wp.kernel
+@kernel
 def _save_predictor_from_x32(
     x32: ScalarArray32, inv_scale: Float32, pred: ScalarArray32
-):
+) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     pred[i] = x32[i] * inv_scale
 
 
-@wp.kernel
+@kernel
 def _sp_update_work(
     nodes_per_side: int,
     cells_per_side: int,
@@ -1052,7 +1056,7 @@ def _sp_update_work(
     old_state: Field64,
     trial_state: Field64,
     work: Field64,
-):
+) -> None:
     element = int(wp.tid())  # ty: ignore[invalid-argument-type]
     row_pair = element // cells_per_side
     column = element - row_pair * cells_per_side
@@ -1148,7 +1152,7 @@ def _sp_update_work(
     work[3, element] = work[3, element] + plastic - stored
 
 
-@wp.kernel
+@kernel
 def _sp_strain6(
     nodes_per_side: int,
     cells_per_side: int,
@@ -1157,7 +1161,7 @@ def _sp_strain6(
     inverse_dy: Float64,
     displacement: ScalarArray64,
     strain6: Field64,
-):
+) -> None:
     element = int(wp.tid())  # ty: ignore[invalid-argument-type]
     row_pair = element // cells_per_side
     column = element - row_pair * cells_per_side
@@ -1197,7 +1201,7 @@ def _sp_strain6(
     strain6[5, element] = Float64(0.0)
 
 
-@wp.kernel
+@kernel
 def _sp_grad4(
     nodes_per_side: int,
     cells_per_side: int,
@@ -1206,7 +1210,7 @@ def _sp_grad4(
     inverse_dy: Float64,
     displacement: ScalarArray64,
     out4: Field64,
-):
+) -> None:
     element = int(wp.tid())  # ty: ignore[invalid-argument-type]
     row_pair = element // cells_per_side
     column = element - row_pair * cells_per_side
@@ -1246,7 +1250,7 @@ def _sp_grad4(
         )
 
 
-@wp.kernel
+@kernel
 def _sp_vec_from_s3(
     nodes_per_side: int,
     cells_per_side: int,
@@ -1255,7 +1259,7 @@ def _sp_vec_from_s3(
     half_dx: Float64,
     plane_stress: Field64,
     out: ScalarArray64,
-):
+) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     row = i // nodes_per_side
     column = i - row * nodes_per_side
@@ -1295,7 +1299,7 @@ def _sp_vec_from_s3(
     out[node_count + i] = force_y
 
 
-@wp.kernel
+@kernel
 def _sp_action_f64(
     nodes_per_side: int,
     cells_per_side: int,
@@ -1310,7 +1314,7 @@ def _sp_action_f64(
     rhs: ScalarArray64,
     residual32: ScalarArray32,
     res_buckets: ScalarArray64,
-):
+) -> None:
     """Compute FP64 residual r = rhs - K_free * x for iterative refinement."""
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     row = i // nodes_per_side
@@ -1498,28 +1502,28 @@ def _sp_action_f64(
     wp.atomic_add(res_buckets, i & (_BUCKETS - 1), rx * rx + ry * ry)
 
 
-@wp.kernel
-def _convert_c64_to_c32(tangent64: Field64, tangent32: Field32):
+@kernel
+def _convert_c64_to_c32(tangent64: Field64, tangent32: Field32) -> None:
     component, element = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     tangent32[component, element] = Float32(tangent64[component, element])
 
 
-@wp.kernel
-def _scale_vec64(src: ScalarArray64, dst: ScalarArray64, scale: Float64):
+@kernel
+def _scale_vec64(src: ScalarArray64, dst: ScalarArray64, scale: Float64) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     dst[i] = src[i] * scale
 
 
-@wp.kernel
+@kernel
 def _init_tol_f32(
     res_sq: ScalarArray64, tol_sq: ScalarArray32, rtol2: Float32, floor_sq: Float32
-):
+) -> None:
     val = Float32(res_sq[0]) * rtol2
     tol_sq[0] = max(floor_sq, val)
 
 
 class StructuredWarpPlane:
-    """Pure-Warp structured 2D tri3 engine with zero-atomic node gather and graph BPX-CG."""
+    """Use node gathers and captured BPX-CG for a structured Tri3 grid."""
 
     def __init__(
         self,
@@ -1534,7 +1538,7 @@ class StructuredWarpPlane:
         *,
         is_eliso: bool = False,
         device: str = "cuda:0",
-    ):
+    ) -> None:
         self.device = device
         self.force_scale = lambda norm: max(norm, 1.0)
         self.nodes_per_side = int(side)
@@ -1638,6 +1642,7 @@ class StructuredWarpPlane:
             self._build_graphs()
 
     def set_mask(self, fixed_mask: np.ndarray) -> None:
+        """Update constrained degrees of freedom for the next solve."""
         free = (~np.asarray(fixed_mask, dtype=bool).ravel()).astype(np.float64)
         self.mask64.assign(free)
         f32 = free.astype(np.float32)
@@ -1650,6 +1655,7 @@ class StructuredWarpPlane:
         self.accepted_scale = 0.0
 
     def set_base_force(self, force: np.ndarray) -> None:
+        """Upload the reference vector for proportional loading."""
         self.base_force.assign(np.ascontiguousarray(force, dtype=np.float64))
         self.has_predictor = False
         self.accepted_scale = 0.0
@@ -1713,7 +1719,7 @@ class StructuredWarpPlane:
                 if was_gc:
                     gc.enable()
 
-    def _run_bpx_levels(self, rho_dst) -> None:
+    def _run_bpx_levels(self, rho_dst: wp.array[Any]) -> None:
         fine = self.r32
         for lvl in range(1, len(self.bpx_sides)):
             ms = self.bpx_sides[lvl]
@@ -1968,6 +1974,7 @@ class StructuredWarpPlane:
         max_subiter: int,
         cg_rtol: float = 1e-4,
     ) -> tuple[bool, int, int, float]:
+        """Run Newton corrections without committing the trial history."""
         with wp.ScopedDevice(self.device):
             if scale is not None:
                 wp.launch(
@@ -2120,6 +2127,7 @@ class StructuredWarpPlane:
             return False, max_subiter, total_cg, last_err
 
     def commit(self) -> None:
+        """Accept the current trial as the starting state for the next increment."""
         if not self.has_trial:
             return
         with wp.ScopedDevice(self.device):
@@ -2151,15 +2159,19 @@ class StructuredWarpPlane:
         self.has_trial = False
 
     def rollback(self) -> None:
+        """Discard the trial and retain the last converged state."""
         self.has_trial = False
 
     def download_u(self) -> np.ndarray:
+        """Return nodal displacements in Fedoo order."""
         return (self.trial_u if self.has_trial else self.u).numpy()
 
     def download_stress4(self) -> np.ndarray:
+        """Return the four plane-strain stress components."""
         return (self.trial_stress if self.has_trial else self.old_stress).numpy()
 
     def download_stress6_into(self, dst: np.ndarray) -> np.ndarray:
+        """Fill a six-component host stress array in Voigt order."""
         src = self.trial_stress if self.has_trial else self.old_stress
         wp.copy(wp.array(dst[:4], copy=False, device="cpu"), src)
         dst[4:] = 0.0
@@ -2167,22 +2179,27 @@ class StructuredWarpPlane:
         return dst
 
     def download_p(self) -> np.ndarray:
+        """Return the accumulated plastic strain at every integration point."""
         src = self.trial_state if self.has_trial else self.old_state
         return src[0].numpy()
 
     def download_state5(self) -> np.ndarray:
+        """Copy the compact plane plasticity history to the host."""
         return (self.trial_state if self.has_trial else self.old_state).numpy()
 
     def download_wm(self) -> np.ndarray:
+        """Return the mechanical work history for each integration point."""
         return self.wm.numpy()
 
     def download_fint(self) -> np.ndarray:
+        """Return the internal force vector in Fedoo order."""
         return (self.trial_fint if self.has_trial else self.fint).numpy()
 
     def download_strain6(self) -> np.ndarray:
+        """Return engineering strains in six-component Voigt order."""
         return self._strain6_device(self.trial_u if self.has_trial else self.u).numpy()
 
-    def _strain6_device(self, src):
+    def _strain6_device(self, src: wp.array[Any]) -> wp.array[Any]:
         with wp.ScopedDevice(self.device):
             if self._scratch6 is None:
                 self._scratch6 = wp.empty((6, self.element_count), dtype=Float64)
@@ -2203,6 +2220,7 @@ class StructuredWarpPlane:
 
     # Hybrid prototyping helpers (Fedoo Newton + Warp kinematics/forces/solve)
     def hybrid_grad(self, u_host: np.ndarray) -> np.ndarray:
+        """Evaluate gradients for a displacement vector supplied by Fedoo."""
         with wp.ScopedDevice(self.device):
             if self._x64 is None:
                 self._x64 = wp.empty(self.dof_count, dtype=Float64)
@@ -2231,6 +2249,7 @@ class StructuredWarpPlane:
             return grad
 
     def hybrid_vector(self, s3_host: np.ndarray) -> np.ndarray:
+        """Integrate a host stress field into nodal internal forces."""
         with wp.ScopedDevice(self.device):
             if self._s3 is None:
                 self._s3 = wp.empty((3, self.element_count), dtype=Float64)
@@ -2253,6 +2272,7 @@ class StructuredWarpPlane:
     def hybrid_solve(
         self, c6_host: np.ndarray, rhs_host: np.ndarray, rtol: float = 1e-10
     ) -> np.ndarray:
+        """Solve a linear correction using the supplied material tangent."""
         with wp.ScopedDevice(self.device):
             if self._c64 is None:
                 self._c64 = wp.empty((6, self.element_count), dtype=Float64)
@@ -2321,7 +2341,7 @@ class StructuredWarpPlane:
 # ---------------------------------------------------------------------------
 
 
-@wp.kernel
+@kernel
 def _up_eval_mat(
     node_count: int,
     shear_modulus: Float64,
@@ -2340,7 +2360,7 @@ def _up_eval_mat(
     trial_stress: Field64,
     trial_state: Field64,
     tangent64: Field64,
-):
+) -> None:
     element = int(wp.tid())  # ty: ignore[invalid-argument-type]
     n0 = triangles[element, 0]
     n1 = triangles[element, 1]
@@ -2365,6 +2385,8 @@ def _up_eval_mat(
         + dx1 * trial_displacement[node_count + n1]
         + dx2 * trial_displacement[node_count + n2]
     )
+    # Warp cannot lower set membership in device code.
+    # ruff: ignore[repeated-equality-comparison]
     if predictor_mode == 1 or predictor_mode == 2:
         previous_xx = (
             dx0 * previous_displacement[n0]
@@ -2483,7 +2505,7 @@ def _up_eval_mat(
     tangent64[5, element] = c66
 
 
-@wp.kernel
+@kernel
 def _up_gather_fint_diag(
     node_count: int,
     offset: IndexArray,
@@ -2501,7 +2523,7 @@ def _up_gather_fint_diag(
     res_buckets: ScalarArray64,
     fint_buckets: ScalarArray64,
     bad: IndexArray,
-):
+) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     force_x = Float64(0.0)
     force_y = Float64(0.0)
@@ -2586,7 +2608,7 @@ def _up_gather_fint_diag(
             )
 
 
-@wp.kernel
+@kernel
 def _up_build_diag_only(
     node_count: int,
     offset: IndexArray,
@@ -2596,7 +2618,7 @@ def _up_build_diag_only(
     tangent64: Field64,
     mask64: ScalarArray64,
     inv_diag: Field64,
-):
+) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     dxx = Float64(0.0)
     dxy = Float64(0.0)
@@ -2658,10 +2680,10 @@ def _up_build_diag_only(
             )
 
 
-@wp.kernel
+@kernel
 def _tile_finish_f64(
     partial: ScalarArray64, n_blocks: int, out: ScalarArray64, done: IndexArray
-):
+) -> None:
     if done[0] != 0:
         return
     _bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
@@ -2674,7 +2696,7 @@ def _tile_finish_f64(
     wp.tile_store(out, tile_sum, offset=0)  # ty: ignore[no-matching-overload]
 
 
-@wp.kernel
+@kernel
 def _up_action_dot_tiled_f64(
     node_count: int,
     offset: IndexArray,
@@ -2688,7 +2710,7 @@ def _up_action_dot_tiled_f64(
     matrix_product: ScalarArray64,
     pap_partial: ScalarArray64,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
@@ -2757,7 +2779,7 @@ def _up_action_dot_tiled_f64(
     wp.tile_store(pap_partial, s_blk, offset=bid)  # ty: ignore[no-matching-overload]
 
 
-@wp.kernel
+@kernel
 def _up_precond_dot_tiled_f64(
     node_count: int,
     residual: ScalarArray64,
@@ -2765,7 +2787,7 @@ def _up_precond_dot_tiled_f64(
     preconditioned: ScalarArray64,
     rho_partial: ScalarArray64,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
@@ -2783,7 +2805,7 @@ def _up_precond_dot_tiled_f64(
     wp.tile_store(rho_partial, s_blk, offset=bid)  # ty: ignore[no-matching-overload]
 
 
-@wp.kernel
+@kernel
 def _cg_step_tiled_f64(
     dof_count: int,
     residual: ScalarArray64,
@@ -2793,7 +2815,7 @@ def _cg_step_tiled_f64(
     err_partial: ScalarArray64,
     compute_err: int,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
@@ -2812,7 +2834,7 @@ def _cg_step_tiled_f64(
         wp.tile_store(err_partial, s_blk, offset=bid)  # ty: ignore[no-matching-overload]
 
 
-@wp.kernel
+@kernel
 def _cg_dir_x_f64(
     solution: ScalarArray64,
     direction: ScalarArray64,
@@ -2821,7 +2843,7 @@ def _cg_dir_x_f64(
     rho: ScalarArray64,
     curvature: ScalarArray64,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -2835,7 +2857,7 @@ def _cg_dir_x_f64(
     direction[i] = preconditioned[i] + beta * direction_entry
 
 
-@wp.kernel
+@kernel
 def _up_action_dot_f64(
     node_count: int,
     offset: IndexArray,
@@ -2849,7 +2871,7 @@ def _up_action_dot_f64(
     matrix_product: ScalarArray64,
     pap_buckets: ScalarArray64,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -2912,7 +2934,7 @@ def _up_action_dot_f64(
     wp.atomic_add(pap_buckets, i & (_BUCKETS - 1), px * ax_out + py * ay_out)
 
 
-@wp.kernel
+@kernel
 def _up_precond_dot_f64(
     node_count: int,
     residual: ScalarArray64,
@@ -2920,7 +2942,7 @@ def _up_precond_dot_f64(
     preconditioned: ScalarArray64,
     rho_buckets: ScalarArray64,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -2933,7 +2955,7 @@ def _up_precond_dot_f64(
     wp.atomic_add(rho_buckets, i & (_BUCKETS - 1), rx * zx + ry * zy)
 
 
-@wp.kernel
+@kernel
 def _cg_step_f64(
     solution: ScalarArray64,
     residual: ScalarArray64,
@@ -2944,7 +2966,7 @@ def _cg_step_f64(
     err_buckets: ScalarArray64,
     compute_err: int,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -2959,14 +2981,14 @@ def _cg_step_f64(
         wp.atomic_add(err_buckets, i & (_BUCKETS - 1), residual_entry * residual_entry)
 
 
-@wp.kernel
+@kernel
 def _cg_dir_f64(
     direction: ScalarArray64,
     preconditioned: ScalarArray64,
     next_rho: ScalarArray64,
     rho: ScalarArray64,
     done: IndexArray,
-):
+) -> None:
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
@@ -2975,7 +2997,7 @@ def _cg_dir_f64(
     direction[i] = preconditioned[i] + beta * direction[i]
 
 
-@wp.kernel
+@kernel
 def _cg_check_f64(
     err_sq: ScalarArray64,
     tol_sq: ScalarArray64,
@@ -2983,7 +3005,7 @@ def _cg_check_f64(
     done: IndexArray,
     iters: IndexArray,
     stride: int,
-):
+) -> None:
     if done[0] != 0:
         return
     iters[0] = iters[0] + stride
@@ -2995,13 +3017,13 @@ def _cg_check_f64(
         done[0] = 1
 
 
-@wp.kernel
-def _add_f64(u: ScalarArray64, dx: ScalarArray64, mask64: ScalarArray64):
+@kernel
+def _add_f64(u: ScalarArray64, dx: ScalarArray64, mask64: ScalarArray64) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     u[i] = u[i] + mask64[i] * dx[i]
 
 
-@wp.kernel
+@kernel
 def _up_update_work(
     node_count: int,
     hardening_modulus: Float64,
@@ -3014,7 +3036,7 @@ def _up_update_work(
     old_state: Field64,
     trial_state: Field64,
     work: Field64,
-):
+) -> None:
     element = int(wp.tid())  # ty: ignore[invalid-argument-type]
     n0, n1, n2 = triangles[element, 0], triangles[element, 1], triangles[element, 2]
     dx0, dx1, dx2 = grad[0, element], grad[1, element], grad[2, element]
@@ -3071,14 +3093,14 @@ def _up_update_work(
     work[3, element] = work[3, element] + plastic - stored
 
 
-@wp.kernel
+@kernel
 def _up_strain6(
     node_count: int,
     triangles: IndexField,
     grad: Field64,
     displacement: ScalarArray64,
     out6: Field64,
-):
+) -> None:
     element = int(wp.tid())  # ty: ignore[invalid-argument-type]
     n0, n1, n2 = triangles[element, 0], triangles[element, 1], triangles[element, 2]
     dx0, dx1, dx2 = grad[0, element], grad[1, element], grad[2, element]
@@ -3104,14 +3126,14 @@ def _up_strain6(
     out6[5, element] = Float64(0.0)
 
 
-@wp.kernel
+@kernel
 def _up_grad4(
     node_count: int,
     triangles: IndexField,
     grad: Field64,
     displacement: ScalarArray64,
     out4: Field64,
-):
+) -> None:
     element = int(wp.tid())  # ty: ignore[invalid-argument-type]
     n0, n1, n2 = triangles[element, 0], triangles[element, 1], triangles[element, 2]
     out4[0, element] = (
@@ -3136,7 +3158,7 @@ def _up_grad4(
     )
 
 
-@wp.kernel
+@kernel
 def _up_vec_from_s3(
     node_count: int,
     offset: IndexArray,
@@ -3145,7 +3167,7 @@ def _up_vec_from_s3(
     area: ScalarArray64,
     plane_stress: Field64,
     out: ScalarArray64,
-):
+) -> None:
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     force_x = Float64(0.0)
     force_y = Float64(0.0)
@@ -3166,10 +3188,10 @@ def _up_vec_from_s3(
     out[node_count + i] = force_y
 
 
-@wp.kernel
+@kernel
 def _init_tol_f64(
     res_sq: ScalarArray64, tol_sq: ScalarArray64, rtol2: Float64, floor_sq: Float64
-):
+) -> None:
     val = res_sq[0] * rtol2
     tol_sq[0] = max(floor_sq, val)
 
@@ -3191,7 +3213,8 @@ def _tri3_geometry(
         x1[:, 1] - x0[:, 1]
     ) * (x2[:, 0] - x0[:, 0])
     if np.any(determinant == 0.0) or not np.isfinite(determinant).all():
-        raise ValueError("degenerate tri3 element")
+        msg = "degenerate tri3 element"
+        raise ValueError(msg)
     area = np.abs(determinant) * 0.5
     gradients = np.empty((6, n_elem), dtype=np.float64)
     gradients[0] = (x1[:, 1] - x2[:, 1]) / determinant
@@ -3226,7 +3249,7 @@ class UnstructuredWarpPlane:
         *,
         is_eliso: bool = False,
         device: str = "cuda:0",
-    ):
+    ) -> None:
         self.device = device
         self.force_scale = lambda norm: max(norm, 1.0)
         self.node_count = len(nodes)
@@ -3295,7 +3318,11 @@ class UnstructuredWarpPlane:
             self._s3: Any = None
             self.cg_graph: Any = None
             degree = int(np.diff(offset).max())
-            self.packed = self._use_tiled and self.node_count >= 512 and degree <= 32
+            self.packed = (
+                self._use_tiled
+                and self.node_count >= _PACKED_MIN_NODES
+                and degree <= _PACKED_MAX_DEGREE
+            )
             if self.packed:
                 shape = (2 * degree + 2, self.node_count)
                 self.packed_cols = wp.zeros(shape, dtype=Int32)
@@ -3303,13 +3330,14 @@ class UnstructuredWarpPlane:
             self._hybrid_scaled = False
             self.grid = (
                 plane_accel.PlaneGrid(nodes, young)
-                if self._use_tiled and self.node_count >= 1024
+                if self._use_tiled and self.node_count >= _GRID_MIN_NODES
                 else None
             )
             self.set_mask(fixed_mask)
             self._build_graph()
 
     def set_mask(self, fixed_mask: np.ndarray) -> None:
+        """Update constrained degrees of freedom for the next solve."""
         free = (~np.asarray(fixed_mask, dtype=bool).ravel()).astype(np.float64)
         self.mask64.assign(free)
         if self.grid is not None:
@@ -3617,6 +3645,7 @@ class UnstructuredWarpPlane:
         max_subiter: int,
         cg_rtol: float = 1e-10,
     ) -> tuple[bool, int, int, float]:
+        """Run Newton corrections without committing the trial history."""
         with wp.ScopedDevice(self.device):
             if ext_force is not None:
                 self.ext_force.assign(np.ascontiguousarray(ext_force, dtype=np.float64))
@@ -3725,6 +3754,7 @@ class UnstructuredWarpPlane:
             return False, max_subiter, total_cg, last_err
 
     def commit(self) -> None:
+        """Accept the current trial as the starting state for the next increment."""
         if not self.has_trial:
             return
         with wp.ScopedDevice(self.device):
@@ -3754,15 +3784,19 @@ class UnstructuredWarpPlane:
         self.has_trial = False
 
     def rollback(self) -> None:
+        """Discard the trial and retain the last converged state."""
         self.has_trial = False
 
     def download_u(self) -> np.ndarray:
+        """Return nodal displacements in Fedoo order."""
         return (self.trial_u if self.has_trial else self.u).numpy()
 
     def download_stress4(self) -> np.ndarray:
+        """Return the four plane-strain stress components."""
         return (self.trial_stress if self.has_trial else self.old_stress).numpy()
 
     def download_stress6_into(self, dst: np.ndarray) -> np.ndarray:
+        """Fill a six-component host stress array in Voigt order."""
         src = self.trial_stress if self.has_trial else self.old_stress
         wp.copy(wp.array(dst[:4], copy=False, device="cpu"), src)
         dst[4:] = 0.0
@@ -3770,22 +3804,27 @@ class UnstructuredWarpPlane:
         return dst
 
     def download_p(self) -> np.ndarray:
+        """Return the accumulated plastic strain at every integration point."""
         src = self.trial_state if self.has_trial else self.old_state
         return src[0].numpy()
 
     def download_state5(self) -> np.ndarray:
+        """Copy the compact plane plasticity history to the host."""
         return (self.trial_state if self.has_trial else self.old_state).numpy()
 
     def download_wm(self) -> np.ndarray:
+        """Return the mechanical work history for each integration point."""
         return self.wm.numpy()
 
     def download_fint(self) -> np.ndarray:
+        """Return the internal force vector in Fedoo order."""
         return (self.trial_fint if self.has_trial else self.fint).numpy()
 
     def download_strain6(self) -> np.ndarray:
+        """Return engineering strains in six-component Voigt order."""
         return self._strain6_device(self.trial_u if self.has_trial else self.u).numpy()
 
-    def _strain6_device(self, src):
+    def _strain6_device(self, src: wp.array[Any]) -> wp.array[Any]:
         with wp.ScopedDevice(self.device):
             if self._scratch6 is None:
                 self._scratch6 = wp.empty((6, self.element_count), dtype=Float64)
@@ -3797,6 +3836,7 @@ class UnstructuredWarpPlane:
             return self._scratch6
 
     def hybrid_grad(self, u_host: np.ndarray) -> np.ndarray:
+        """Evaluate gradients for a displacement vector supplied by Fedoo."""
         with wp.ScopedDevice(self.device):
             if self._scratch6 is None:
                 self._scratch6 = wp.empty((6, self.element_count), dtype=Float64)
@@ -3815,6 +3855,7 @@ class UnstructuredWarpPlane:
             return grad
 
     def hybrid_vector(self, s3_host: np.ndarray) -> np.ndarray:
+        """Integrate a host stress field into nodal internal forces."""
         with wp.ScopedDevice(self.device):
             if self._s3 is None:
                 self._s3 = wp.empty((3, self.element_count), dtype=Float64)
@@ -3837,6 +3878,7 @@ class UnstructuredWarpPlane:
     def hybrid_solve(
         self, c6_host: np.ndarray, rhs_host: np.ndarray, rtol: float = 1e-10
     ) -> np.ndarray:
+        """Solve a linear correction using the supplied material tangent."""
         rhs_norm = float(np.linalg.norm(rhs_host))
         if not np.isfinite(rhs_norm):
             message = "Nonfinite right-hand side norm in the plane solve"
@@ -3849,7 +3891,8 @@ class UnstructuredWarpPlane:
             if self.grid is not None and not self._hybrid_scaled:
                 scale = float(np.mean(c6_host[0]))
                 if not np.isfinite(scale) or scale <= 0:
-                    raise ValueError("PCG requires a positive finite axial stiffness")
+                    msg = "PCG requires a positive finite axial stiffness"
+                    raise ValueError(msg)
                 self.grid.young = scale
                 self.grid.set_mask(self._grid_fixed)
                 self._hybrid_scaled = True

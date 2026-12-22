@@ -100,3 +100,11 @@ def test_invalid_force_reductions_cannot_converge(invalid: float) -> None:
     assert force_error(invalid, 1.0, scale) == (np.inf, np.inf)
     assert force_error(0.0, invalid, scale) == (np.inf, np.inf)
     assert force_error(0.0, 1.0, lambda _: invalid) == (np.inf, np.inf)
+
+
+@pytest.mark.parametrize(
+    "law", ["NEOHC", "EPCHA", "EPICP", "ELISO", "ZENER_closed", "PRONK_closed"]
+)
+def test_missing_solid_properties_fail_before_device_setup(law: str) -> None:
+    with pytest.raises(ValueError, match="requires material properties"):
+        WarpSolidEngine(np.eye(3), np.array([[0, 1, 2, 3]]), "tet4", law, None)
