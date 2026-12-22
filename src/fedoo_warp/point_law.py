@@ -1,4 +1,4 @@
-"""Plane strain laws for Fedoo batches and resident Warp solves."""
+"""Plane strain and solid laws for Fedoo batches and resident Warp solves."""
 
 # Warp needs the local tangent type when the nested kernel is defined.
 from collections.abc import Callable
@@ -278,7 +278,34 @@ def _j2_kernel(point: Any, *, structured: bool) -> wp.Kernel:
 
 
 @dataclass(frozen=True)
-class PlaneJ2:
+class _PairedJ2:
+    """Keep the Simcoon callable and its corresponding Warp update together."""
+
+    batch: Callable[..., Any]
+    point: Any
+
+    def __post_init__(self) -> None:
+        if not callable(self.batch) or not isinstance(self.point, wp.Function):
+            msg = f"{type(self).__name__} needs a callable batch and a Warp @wp.func"
+            raise TypeError(msg)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Evaluate the same law on a Simcoon-format batch."""
+        return self.batch(*args, **kwargs)
+
+
+class SolidJ2(_PairedJ2):
+    """Pair a Simcoon EPICP batch with a three-dimensional Warp point update.
+
+    The point must follow `simcoon_warp.plasticity.epicp_3d_point`. It reads
+    engineering strain and committed history and returns stress, equivalent
+    and tensor plastic strain, a symmetric 6 by 6 tangent and four work
+    increments. Fedoo owns step acceptance. The batch is used by ordinary
+    Fedoo and for initialization. Both implementations must agree.
+    """
+
+
+class PlaneJ2(_PairedJ2):
     """Pair a Simcoon batch callable with its plane-strain Warp point function.
 
     Pass this object as the EPICP material's `umat` with `tangent_mode=2`.
@@ -289,18 +316,6 @@ class PlaneJ2:
     variables, four stresses and six independent tangent entries). Keep the
     isotropic elastic predictor and the stored hardening energy H p² / 2.
     """
-
-    batch: Callable[..., Any]
-    point: Any
-
-    def __post_init__(self) -> None:
-        if not callable(self.batch) or not isinstance(self.point, wp.Function):
-            msg = "PlaneJ2 requires a batch callable and a Warp @wp.func point"
-            raise TypeError(msg)
-
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        """Evaluate the same law on a Simcoon-format batch."""
-        return self.batch(*args, **kwargs)
 
     def bind(self, engine: Any, *, structured: bool) -> Callable[[Field64], None]:
         """Bind the compiled point update to this solver's trial buffers."""

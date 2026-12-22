@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -53,6 +54,8 @@ IDENTITY: Any = wp.constant(
 _BUCKETS = 256
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     IndexArray = IndexField = ScalarArray = ScalarField = ScalarField3D = (
         VectorArray
     ) = TensorArray = TensorField = VectorField3D = Any
@@ -633,124 +636,157 @@ def _solid_eval_epcha(
         )
 
 
-@kernel
-def _solid_eval_epicp(
-    cells: IndexField,
-    grad: VectorField3D,
-    weight: ScalarField,
-    displacement: VectorArray,
-    bulk: Float64,
-    shear: Float64,
-    yield_stress: Float64,
-    hardening_modulus: Float64,
-    root: bool,
-    old_strain: ScalarField,
-    old_stress: ScalarField,
-    old_state: ScalarField,
-    old_work: ScalarField,
-    trial_strain: ScalarField,
-    trial_stress: ScalarField,
-    trial_state: ScalarField,
-    trial_work: ScalarField,
-    full_tangent: ScalarField,
-    internal_force: VectorArray,
-) -> None:
-    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    element_count = cells.shape[0]
-    width = cells.shape[1]
-    point = quadrature * element_count + element
-    grad_u = Tensor3D()
-    for local_node in range(width):
-        grad_u += wp.outer(
-            displacement[cells[element, local_node]],
-            grad[element, quadrature, local_node],
+@lru_cache(maxsize=32)
+def _epicp_kernel(point_function: wp.Function | None) -> wp.Kernel:
+    """Specialize the fused strain, J2 trial and force kernel once per law."""
+    custom = point_function is not None
+    update: Any = point_function if custom else epicp_3d_point
+    material_kernel = cast(
+        "Callable[[Callable[..., None]], wp.Kernel]",
+        wp.kernel(module="unique", enable_backward=False),
+    )
+
+    @material_kernel
+    def _solid_eval_epicp(
+        cells: IndexField,
+        grad: VectorField3D,
+        weight: ScalarField,
+        displacement: VectorArray,
+        bulk: Float64,
+        shear: Float64,
+        yield_stress: Float64,
+        hardening_modulus: Float64,
+        root: bool,
+        old_strain: ScalarField,
+        old_stress: ScalarField,
+        old_state: ScalarField,
+        old_work: ScalarField,
+        trial_strain: ScalarField,
+        trial_stress: ScalarField,
+        trial_state: ScalarField,
+        trial_work: ScalarField,
+        full_tangent: ScalarField,
+        internal_force: VectorArray,
+        bad: IndexArray,
+    ) -> None:
+        element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+        element_count = cells.shape[0]
+        width = cells.shape[1]
+        point = quadrature * element_count + element
+        grad_u = Tensor3D()
+        for local_node in range(width):
+            grad_u += wp.outer(
+                displacement[cells[element, local_node]],
+                grad[element, quadrature, local_node],
+            )
+        strain_vector = VoigtVector(
+            grad_u[0, 0],
+            grad_u[1, 1],
+            grad_u[2, 2],
+            grad_u[0, 1] + grad_u[1, 0],
+            grad_u[0, 2] + grad_u[2, 0],
+            grad_u[1, 2] + grad_u[2, 1],
         )
-    strain_vector = VoigtVector(
-        grad_u[0, 0],
-        grad_u[1, 1],
-        grad_u[2, 2],
-        grad_u[0, 1] + grad_u[1, 0],
-        grad_u[0, 2] + grad_u[2, 0],
-        grad_u[1, 2] + grad_u[2, 1],
-    )
-    strain_old = VoigtVector(
-        old_strain[0, point],
-        old_strain[1, point],
-        old_strain[2, point],
-        old_strain[3, point],
-        old_strain[4, point],
-        old_strain[5, point],
-    )
-    stress_old = VoigtVector(
-        old_stress[0, point],
-        old_stress[1, point],
-        old_stress[2, point],
-        old_stress[3, point],
-        old_stress[4, point],
-        old_stress[5, point],
-    )
-    plastic_old = VoigtVector(
-        old_state[2, point],
-        old_state[3, point],
-        old_state[4, point],
-        old_state[5, point],
-        old_state[6, point],
-        old_state[7, point],
-    )
-    (
-        stress_vector,
-        eqp,
-        plastic_strain,
-        material_tangent,
-        total_work,
-        elastic_work,
-        stored_work,
-        dissipation,
-    ) = epicp_3d_point(
-        strain_vector,
-        strain_old,
-        stress_old,
-        old_state[1, point],
-        plastic_old,
-        bulk,
-        shear,
-        yield_stress,
-        hardening_modulus,
-        root,
-    )
-    trial_state[0, point] = old_state[0, point]
-    trial_state[1, point] = eqp
-    for k in range(6):
-        trial_strain[k, point] = strain_vector[k]
-        trial_stress[k, point] = stress_vector[k]
-        trial_state[2 + k, point] = plastic_strain[k]
-    trial_work[0, point] = old_work[0, point] + total_work
-    trial_work[1, point] = old_work[1, point] + elastic_work
-    trial_work[2, point] = old_work[2, point] + stored_work
-    trial_work[3, point] = old_work[3, point] + dissipation
-    for i in range(9):
-        voigt_row = _voigt_idx(i // 3, i % 3)
-        for j in range(9):
-            voigt_column = _voigt_idx(j // 3, j % 3)
-            full_tangent[point, 9 * i + j] = material_tangent[voigt_row, voigt_column]
-    stress_tensor = Tensor3D(
-        stress_vector[0],
-        stress_vector[3],
-        stress_vector[4],
-        stress_vector[3],
-        stress_vector[1],
-        stress_vector[5],
-        stress_vector[4],
-        stress_vector[5],
-        stress_vector[2],
-    )
-    point_weight = weight[element, quadrature]
-    for local_node in range(width):
-        wp.atomic_add(
-            internal_force,
-            cells[element, local_node],
-            (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+        strain_old = VoigtVector(
+            old_strain[0, point],
+            old_strain[1, point],
+            old_strain[2, point],
+            old_strain[3, point],
+            old_strain[4, point],
+            old_strain[5, point],
         )
+        stress_old = VoigtVector(
+            old_stress[0, point],
+            old_stress[1, point],
+            old_stress[2, point],
+            old_stress[3, point],
+            old_stress[4, point],
+            old_stress[5, point],
+        )
+        plastic_old = VoigtVector(
+            old_state[2, point],
+            old_state[3, point],
+            old_state[4, point],
+            old_state[5, point],
+            old_state[6, point],
+            old_state[7, point],
+        )
+        (
+            stress_vector,
+            eqp,
+            plastic_strain,
+            material_tangent,
+            total_work,
+            elastic_work,
+            stored_work,
+            dissipation,
+        ) = update(
+            strain_vector,
+            strain_old,
+            stress_old,
+            old_state[1, point],
+            plastic_old,
+            bulk,
+            shear,
+            yield_stress,
+            hardening_modulus,
+            root,
+        )
+        if wp.static(custom):
+            if not (
+                wp.isfinite(eqp)
+                and wp.isfinite(total_work)
+                and wp.isfinite(elastic_work)
+                and wp.isfinite(stored_work)
+                and wp.isfinite(dissipation)
+            ):
+                wp.atomic_max(bad, 0, 1)
+            for component in range(6):
+                if not (
+                    wp.isfinite(stress_vector[component])
+                    and wp.isfinite(plastic_strain[component])
+                ):
+                    wp.atomic_max(bad, 0, 1)
+                for column in range(6):
+                    if not wp.isfinite(material_tangent[component, column]):
+                        wp.atomic_max(bad, 0, 1)
+        trial_state[0, point] = old_state[0, point]
+        trial_state[1, point] = eqp
+        for k in range(6):
+            trial_strain[k, point] = strain_vector[k]
+            trial_stress[k, point] = stress_vector[k]
+            trial_state[2 + k, point] = plastic_strain[k]
+        trial_work[0, point] = old_work[0, point] + total_work
+        trial_work[1, point] = old_work[1, point] + elastic_work
+        trial_work[2, point] = old_work[2, point] + stored_work
+        trial_work[3, point] = old_work[3, point] + dissipation
+        for i in range(9):
+            voigt_row = _voigt_idx(i // 3, i % 3)
+            for j in range(9):
+                voigt_column = _voigt_idx(j // 3, j % 3)
+                full_tangent[point, 9 * i + j] = material_tangent[
+                    voigt_row, voigt_column
+                ]
+        stress_tensor = Tensor3D(
+            stress_vector[0],
+            stress_vector[3],
+            stress_vector[4],
+            stress_vector[3],
+            stress_vector[1],
+            stress_vector[5],
+            stress_vector[4],
+            stress_vector[5],
+            stress_vector[2],
+        )
+        point_weight = weight[element, quadrature]
+        for local_node in range(width):
+            wp.atomic_add(
+                internal_force,
+                cells[element, local_node],
+                (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+            )
+
+    return _solid_eval_epicp
 
 
 @kernel
@@ -1065,6 +1101,7 @@ class WarpSolidEngine:
         props: np.ndarray | None,
         *,
         device: str = "cuda:0",
+        epicp_point: wp.Function | None = None,
     ) -> None:
         if props is None and law_name != "HYBRID":
             msg = f"{law_name} requires material properties"
@@ -1073,6 +1110,7 @@ class WarpSolidEngine:
         self.force_scale = lambda norm: max(norm, 1.0)
         self.elm_type = elm_type
         self.law_name = law_name
+        self.epicp_point = epicp_point
         self.n_nodes = len(nodes)
         self.grid_side = (
             grid_side(nodes)
@@ -1296,7 +1334,7 @@ class WarpSolidEngine:
             bulk = self.props[0] / (3.0 * (1.0 - 2.0 * self.props[1]))
             shear = self.props[0] / (2.0 * (1.0 + self.props[1]))
             wp.launch(
-                _solid_eval_epicp,
+                _epicp_kernel(self.epicp_point),
                 (self.n_elem, self.nq),
                 inputs=[
                     self.cells,
@@ -1318,6 +1356,7 @@ class WarpSolidEngine:
                     self.trial_work,
                     self.tang81,
                     self.trial_fint,
+                    self.bad,
                 ],
             )
         else:

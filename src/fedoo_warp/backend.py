@@ -31,7 +31,7 @@ except ImportError:
         constraints_verified: bool = False
 
 
-from .point_law import PlaneJ2, PlaneStrainLaw
+from .point_law import PlaneJ2, PlaneStrainLaw, SolidJ2
 
 
 def _check_solid_quadrature(assembly: Any) -> None:
@@ -152,6 +152,23 @@ def _detect_regular_tri3_grid(mesh: Any) -> tuple[int, float, float] | None:
     return side, lx, ly
 
 
+def _compatible_provider(law: Any, paired_type: type[PlaneJ2 | SolidJ2]) -> bool:
+    # A Simcoon name alone says nothing about a user-supplied evaluator.
+    provider = getattr(law, "umat", None)
+    if provider is None:
+        return True
+    if (
+        getattr(law, "umat_name", None) != "EPICP"
+        or getattr(law, "tangent_mode", None) != 2
+    ):
+        return False
+    if isinstance(provider, paired_type):
+        return True
+    import simcoon_warp as sw
+
+    return provider is getattr(sw, "umat", None)
+
+
 def _extract_plane_material(
     law: Any,
 ) -> tuple[bool, float, float, float, float] | None:
@@ -170,16 +187,8 @@ def _extract_plane_material(
         return None
 
     name = getattr(law, "umat_name", None)
-    provider = getattr(law, "umat", None)
-    if provider is not None:
-        # A Simcoon name alone says nothing about a user-supplied evaluator.
-        if name != "EPICP" or law.tangent_mode != 2:
-            return None
-        if not isinstance(provider, PlaneJ2):
-            import simcoon_warp as sw
-
-            if provider is not getattr(sw, "umat", None):
-                return None
+    if not _compatible_provider(law, PlaneJ2):
+        return None
     if name == "ELISO":
         props = np.asarray(law.props, dtype=np.float64)
         if props.ndim == 2 and props.shape[1] == 1:
@@ -218,8 +227,7 @@ def _extract_solid_material(law: Any, nlgeom: Any) -> tuple[str, np.ndarray] | N
     """Return (law_name, props_1d) for supported 3D Warp resident laws, else None."""
     import fedoo as fd
 
-    if getattr(law, "umat", None) is not None:
-        # The solid kernels do not yet bind a caller's material function.
+    if not _compatible_provider(law, SolidJ2):
         return None
     if isinstance(law, fd.constitutivelaw.ElasticIsotrop):
         if nlgeom:
@@ -638,6 +646,7 @@ class WarpSolidExecutionBackend:
         self.n_dof = 3 * self.n_nodes
         from .solid_kernels import WarpSolidEngine
 
+        provider = getattr(law, "umat", None)
         self.engine = WarpSolidEngine(
             self.mesh.nodes,
             self.mesh.elements,
@@ -645,6 +654,7 @@ class WarpSolidExecutionBackend:
             self.law_name,
             props,
             device=device,
+            epicp_point=provider.point if isinstance(provider, SolidJ2) else None,
         )
         self._fixed_mask = np.zeros(self.n_dof, dtype=bool)
         self._u_committed_host: np.ndarray | None = None

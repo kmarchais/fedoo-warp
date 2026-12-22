@@ -100,13 +100,18 @@ problem.set_nr_criterion("Force")
 problem.nlsolve(dt=0.25, tmax=1.0, increment_solver="wp_newton")
 ```
 
-For linear isotropic hardening, the solver recognizes the exact `simcoon_warp.umat` function and uses the corresponding built-in device update. Fedoo still initializes the material through the batch callback. To experiment with the return map, pass `umat=fw.PlaneJ2(batch, point)` instead. The caller supplies matching implementations.
+The resident solver recognizes the exact `simcoon_warp.umat` function. Fedoo still initializes the material through the batch callback. To try your own return map, pass a pair as the material's `umat` argument.
 
-- `batch` uses the Simcoon UMAT signature. Run the usual Fedoo solver with this batch to check a new law.
-- `point` is a Warp `@wp.func` with the signature and outputs of `simcoon_warp.plasticity.epicp_plane_point`. It reads committed state and returns trial values. The solver commits them only on acceptance.
-- The paired interface requires the EPICP state layout, small strain, isotropic elastic prediction, symmetric tangent and hardening energy \(H p^2 / 2\). It supports one integration point per Tri3. A Python-only batch can run with ordinary Fedoo. An unrecognized callback makes the resident solver raise or use the requested CPU fallback.
+| Problem | Pair | Warp point signature |
+| --- | --- | --- |
+| Plane strain, Tri3 with one point, linear hardening | `fw.PlaneJ2(batch, point)` | `simcoon_warp.plasticity.epicp_plane_point` |
+| 3D solids, linear or square-root hardening | `fw.SolidJ2(batch, point)` | `simcoon_warp.plasticity.epicp_3d_point` |
 
-See the [paired yield stress example](examples/plane_j2.py) for a complete problem.
+Both functions must implement the same small-strain EPICP law with an isotropic elastic predictor, symmetric tangent and `tangent_mode=2`. Start with ordinary Fedoo to check the Simcoon-format batch. Then select `wp_newton` to call the Warp `@wp.func` at each integration point. It reads committed history and returns trial values. Fedoo decides when to accept the step.
+
+The plane solver assumes hardening energy \(H p^2 / 2\). The 3D point returns its own four work increments along with stress, plastic history and the full tangent. An unrecognized callback makes the resident solver raise or use the requested CPU fallback.
+
+The [plane](examples/plane_j2.py) and [solid](examples/solid_j2.py) examples raise yield stress by 25% in both functions. Run them as modules from the checkout.
 
 ## Other interfaces
 

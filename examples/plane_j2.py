@@ -49,6 +49,11 @@ def raised_yield(
 
 def experiment(evaluate: Callable[..., object]) -> fw.PlaneJ2:
     """Pair the reference batch with the matching resident function."""
+    return fw.PlaneJ2(raised_yield_batch(evaluate), raised_yield)
+
+
+def raised_yield_batch(evaluate: Callable[..., object]) -> Callable[..., object]:
+    """Raise the nominal yield stress by a quarter for either J2 example."""
 
     # Keep Simcoon's argument names and positional calling convention.
     # ruff: ignore[too-many-parameters, too-many-positional-parameters, non-lowercase-parameter-name]
@@ -70,7 +75,7 @@ def experiment(evaluate: Callable[..., object]) -> fw.PlaneJ2:
             umat_name, etot, Detot, F0, F1, sigma, DR, adjusted, *args, **kwargs
         )
 
-    return fw.PlaneJ2(batch, raised_yield)
+    return batch
 
 
 if __name__ == "__main__":

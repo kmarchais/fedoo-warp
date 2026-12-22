@@ -19,13 +19,14 @@ if TYPE_CHECKING:
     from .periodic import periodic_effective_stiffness as periodic_effective_stiffness
     from .periodic import periodic_mapping as periodic_mapping
     from .periodic import periodic_rve_solve as periodic_rve_solve
-    from .point_law import PlaneJ2, PlaneStrainLaw
+    from .point_law import PlaneJ2, PlaneStrainLaw, SolidJ2
     from .resident import resident_solver
 
 __all__ = [
     "PlaneJ2",
     "PlaneStrainLaw",
     "PreparedCG",
+    "SolidJ2",
     "resident_solver",
     "solve",
     "verified_solver",
@@ -49,6 +50,7 @@ def __getattr__(name: str) -> object:
         "periodic_rve_solve": ".periodic",
         "PlaneStrainLaw": ".point_law",
         "PlaneJ2": ".point_law",
+        "SolidJ2": ".point_law",
         "resident_solver": ".resident",
     }
     module = modules.get(name)
