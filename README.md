@@ -63,6 +63,28 @@ Both require a single stress equilibrium assembly and zero initial state. For Tr
 
 By default, unsupported problems raise an error. Pass `fallback="cpu"` to either solver to warn and let Fedoo handle an unsupported configuration. Missing dependencies and numerical failures still raise errors.
 
+## Select a solver without importing the plugin
+
+This option requires experimental solver discovery in Fedoo. Stock Fedoo and the increment hook alone still need the explicit imports shown above. Installing the plugin leaves Fedoo's default solver unchanged.
+
+For a real symmetric positive definite system, select diagonally preconditioned conjugate gradients.
+
+```python
+problem.set_solver("wp_cg", device="cuda:0")
+problem.solve()
+```
+
+For a supported nonlinear static problem, install the plasticity dependencies above and start with a fresh Fedoo problem.
+
+```python
+problem.set_nr_criterion("Force")
+problem.nlsolve(dt=0.25, tmax=1.0, increment_solver="wp_newton")
+```
+
+By default, Fedoo checks the residual using internal forces computed on the device. To have Fedoo recompute the material response on the CPU, pass `increment_solver_options={"verify": "cpu"}` to the same call. The Newton iterations still run on the GPU.
+
+Fedoo looks up `wp_cg` in the `fedoo.linear_solvers` entry point group and `wp_newton` in `fedoo.increment_solvers`. It loads only the requested solver. The existing callable interfaces work with or without discovery.
+
 ## Other interfaces
 
 Periodic homogenization helpers live in `fedoo_warp.periodic`. The hybrid solvers and `attach` in `fedoo_warp.experimental` require the separate Fedoo execution fork. Existing explicit imports from `fedoo_warp` still work.

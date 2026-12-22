@@ -200,3 +200,19 @@ def resident_solver(
     assembly = _ResidentAssembly(trial)
     problem.change_assembly(assembly, update=False)
     return assembly
+
+
+def newton_solver(
+    problem: Any,
+    *,
+    device: str = "cuda:0",
+    verify: Literal["device", "cpu"] = "device",
+    fallback: Literal["raise", "cpu"] = "raise",
+) -> _ResidentAssembly | _VerifiedTrial | None:
+    """Build wp_newton using device internal forces or a CPU material check."""
+    if verify == "device":
+        return resident_solver(problem, device=device, fallback=fallback)
+    if verify == "cpu":
+        return verified_solver(problem, device=device, fallback=fallback)
+    msg = "verify must be 'device' or 'cpu'"
+    raise ValueError(msg)
