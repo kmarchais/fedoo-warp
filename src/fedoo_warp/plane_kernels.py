@@ -10,6 +10,7 @@ import warp as wp
 from simcoon_warp.plasticity import epicp_plane_point
 
 from . import plane_accel
+from ._convergence import force_error
 
 Float64 = wp.float64
 Float32 = wp.float32
@@ -2076,13 +2077,14 @@ class StructuredWarpPlane:
                 wp.launch(
                     _finish_sum64, _BUCKETS, inputs=[self.fint_buckets, self.fint_sq]
                 )
-                res_norm = float(np.sqrt(max(0.0, float(self.res_sq.numpy()[0]))))
-                fint_norm = float(np.sqrt(max(0.0, float(self.fint_sq.numpy()[0]))))
-                if int(self.bad.numpy()[0]) or not np.isfinite(res_norm):
+                last_err, force_scale = force_error(
+                    float(self.res_sq.numpy()[0]),
+                    float(self.fint_sq.numpy()[0]),
+                    self.force_scale,
+                )
+                if int(self.bad.numpy()[0]) or not np.isfinite(last_err):
                     self.has_trial = False
                     return False, iteration, total_cg, float("inf")
-                force_scale = self.force_scale(fint_norm)
-                last_err = res_norm / force_scale
                 if (pred_mode == 0 or has_bc == 0) and last_err <= tol_nr:
                     self.has_trial = True
                     return True, iteration, total_cg, last_err
@@ -2266,6 +2268,9 @@ class StructuredWarpPlane:
             self._rhs64.assign(np.ascontiguousarray(rhs_host, dtype=np.float64))
             self._x64.zero_()
             rhs_norm = float(np.linalg.norm(rhs_host))
+            if not np.isfinite(rhs_norm):
+                message = "Nonfinite right-hand side norm in the plane solve"
+                raise FloatingPointError(message)
             if rhs_norm == 0.0:
                 return np.zeros(self.dof_count, dtype=np.float64)
             target = rtol * rhs_norm
@@ -2295,7 +2300,11 @@ class StructuredWarpPlane:
                 wp.launch(
                     _finish_sum64, _BUCKETS, inputs=[self.res_buckets, self.res_sq]
                 )
-                err = float(np.sqrt(max(0.0, float(self.res_sq.numpy()[0]))))
+                residual_squared = float(self.res_sq.numpy()[0])
+                if not 0 <= residual_squared < np.inf:
+                    message = "Invalid squared residual in the plane solve"
+                    raise FloatingPointError(message)
+                err = float(np.sqrt(residual_squared))
                 if err <= target:
                     break
                 self._solve_cg_f32(1e-4, max_cg)
@@ -3690,13 +3699,14 @@ class UnstructuredWarpPlane:
                 wp.launch(
                     _finish_sum64, _BUCKETS, inputs=[self.fint_buckets, self.fint_sq]
                 )
-                res_norm = float(np.sqrt(max(0.0, float(self.res_sq.numpy()[0]))))
-                fint_norm = float(np.sqrt(max(0.0, float(self.fint_sq.numpy()[0]))))
-                if int(self.bad.numpy()[0]) or not np.isfinite(res_norm):
+                last_err, force_scale = force_error(
+                    float(self.res_sq.numpy()[0]),
+                    float(self.fint_sq.numpy()[0]),
+                    self.force_scale,
+                )
+                if int(self.bad.numpy()[0]) or not np.isfinite(last_err):
                     self.has_trial = False
                     return False, iteration, total_cg, float("inf")
-                force_scale = self.force_scale(fint_norm)
-                last_err = res_norm / force_scale
                 if pred_mode == 0 and last_err <= tol_nr:
                     self.has_trial = True
                     return True, iteration, total_cg, last_err
@@ -3828,6 +3838,9 @@ class UnstructuredWarpPlane:
         self, c6_host: np.ndarray, rhs_host: np.ndarray, rtol: float = 1e-10
     ) -> np.ndarray:
         rhs_norm = float(np.linalg.norm(rhs_host))
+        if not np.isfinite(rhs_norm):
+            message = "Nonfinite right-hand side norm in the plane solve"
+            raise FloatingPointError(message)
         if rhs_norm == 0.0:
             return np.zeros(self.dof_count, dtype=np.float64)
         with wp.ScopedDevice(self.device):

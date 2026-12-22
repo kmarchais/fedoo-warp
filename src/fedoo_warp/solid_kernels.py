@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -26,6 +27,7 @@ from simcoon_warp.viscoelastic import (
 from warp.optim.linear import cg, preconditioner
 from warp.sparse import bsr_from_triplets
 
+from ._convergence import force_error
 from .solid_grid import grid_side, solid_bpx
 
 Float64: Any = wp.float64
@@ -1316,11 +1318,12 @@ class WarpSolidEngine:
         wp.launch(_solid_finish_sum, 1, inputs=[self.fint_buckets, self.fint_sq])
         if int(self.bad.numpy()[0]):
             return False, float("inf")
-        res_n = float(np.sqrt(max(0.0, float(self.res_sq.numpy()[0]))))
-        fint_n = float(np.sqrt(max(0.0, float(self.fint_sq.numpy()[0]))))
-        if not np.isfinite(res_n):
-            return False, float("inf")
-        return True, res_n / self.force_scale(fint_n)
+        error, _ = force_error(
+            float(self.res_sq.numpy()[0]),
+            float(self.fint_sq.numpy()[0]),
+            self.force_scale,
+        )
+        return math.isfinite(error), error
 
     def _get_iso_bsr(self, mask_key: bytes, bulk: float, shear: float):
         key = (mask_key, round(bulk, 12), round(shear, 12))

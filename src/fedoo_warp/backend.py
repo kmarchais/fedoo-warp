@@ -370,7 +370,7 @@ class WarpPlaneExecutionBackend:
         self._last_dof_slave: np.ndarray | None = None
         self._fixed_mask = np.zeros(self.n_dof, dtype=bool)
         self._base_force: np.ndarray | None = None
-        self._base_force_norm2 = 0.0
+        self._force_difference: np.ndarray
         self._base_force_idx = 0
         self._live_statevs: list[weakref.ref[DeviceStatev]] = []
         self._u_committed_host: np.ndarray | None = None
@@ -413,11 +413,11 @@ class WarpPlaneExecutionBackend:
             return None
         if self._base_force is None:
             force_index = int(np.argmax(np.abs(f_ext)))
-            if f_ext[force_index] != 0.0:
-                self._base_force = np.ascontiguousarray(f_ext, dtype=np.float64).copy()
-                self._base_force_norm2 = float(
-                    np.dot(self._base_force, self._base_force)
+            if np.isfinite(f_ext[force_index]) and f_ext[force_index] != 0.0:
+                self._base_force = np.array(
+                    f_ext, dtype=np.float64, order="C", copy=True
                 )
+                self._force_difference = np.empty_like(self._base_force)
                 self._base_force_idx = force_index
                 self.engine.set_base_force(self._base_force)
                 return 1.0
@@ -430,13 +430,13 @@ class WarpPlaneExecutionBackend:
                 return 0.0
             return None
         f_norm2 = float(np.dot(f_ext, f_ext))
-        cross = float(np.dot(f_ext, self._base_force))
-        diff2 = (
-            f_norm2
-            - 2.0 * load_scale * cross
-            + (load_scale * load_scale) * self._base_force_norm2
-        )
-        if diff2 <= (1e-22) * max(f_norm2, 1.0):
+        if not np.isfinite(f_norm2) or not np.isfinite(load_scale):
+            return None
+        # Subtract first. Expanding the squared norm cancels small transverse loads.
+        difference = self._force_difference
+        np.multiply(self._base_force, load_scale, out=difference)
+        difference -= f_ext
+        if np.dot(difference, difference) <= 1e-22 * max(f_norm2, 1.0):
             return load_scale
         return None
 
