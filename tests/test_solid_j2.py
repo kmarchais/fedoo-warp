@@ -14,6 +14,7 @@ import fedoo_warp as fw
 from examples.plane_j2 import experiment as plane
 from examples.solid_j2 import experiment as solid
 from fedoo_warp.backend import _extract_plane_material, _extract_solid_material
+from fedoo_warp.solid_kernels import WarpSolidEngine
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -38,13 +39,20 @@ def test_paired_updates_are_dimension_specific() -> None:
 
 
 def _history(
-    strength: float, exponent: float, *, custom: bool = False, resident: bool = False
+    strength: float,
+    exponent: float,
+    *,
+    custom: bool = False,
+    resident: bool = False,
+    reverse: bool = False,
 ) -> list[tuple[np.ndarray, ...]]:
     fd.Assembly.delete_memory()
     fd.ModelingSpace("3D")
-    mesh = fd.mesh.box_mesh(nx=5, ny=5, nz=5, elm_type="hex8")
-    # Break the symmetry of the regular grid without moving either support.
-    mesh.nodes[62, 0] += 0.025
+    side = 9 if reverse else 5
+    mesh = fd.mesh.box_mesh(nx=side, ny=side, nz=side, elm_type="hex8")
+    if not reverse:
+        # Break the symmetry of the regular grid without moving either support.
+        mesh.nodes[62, 0] += 0.025
     make_law = cast(
         "Callable[..., fd.constitutivelaw.Simcoon]", fd.constitutivelaw.Simcoon
     )
@@ -52,12 +60,22 @@ def _history(
         "EPICP",
         [210000.0, 0.3, 0.0, strength, 1000.0, exponent],
         tangent_mode=2,
-        umat=solid(sw.umat) if custom else None,
+        **({"umat": solid(sw.umat)} if custom else {}),
     )
     assembly = fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh)
     problem = fd.problem.NonLinear(assembly)
     problem.bc.add("Dirichlet", mesh.node_sets["bottom"], "Disp", 0.0)
-    problem.bc.add("Dirichlet", mesh.node_sets["top"], "Disp", [0.006, 0.002, 0.0])
+
+    def loading(time: float) -> float:
+        return 2 * time if time <= 0.5 else 1 - 3 * (time - 0.5)
+
+    problem.bc.add(
+        "Dirichlet",
+        mesh.node_sets["top"],
+        "Disp",
+        [0.006, 0.002, 0.0],
+        time_func=loading if reverse else None,
+    )
     problem.set_nr_criterion("Force")
     solver = fw.resident_solver(problem) if resident else None
     if resident:
@@ -82,7 +100,7 @@ def _history(
         tol_nr=1e-8,
         max_subiter=30,
         update_dt=False,
-        increment_solver=solver,
+        **({"increment_solver": solver} if resident else {}),
         callback=save,
         print_info=0,
     )
@@ -109,3 +127,59 @@ def test_solid_yield_on_distorted_hexes(exponent: float) -> None:
                 np.testing.assert_allclose(
                     value, ref, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(ref)))
                 )
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_plastic_predictor_survives_rejected_trial() -> None:
+    """A zero-increment tangent at yield fails on the last reverse step."""
+    fd.ModelingSpace("3D")
+    mesh = fd.mesh.box_mesh(nx=9, ny=9, nz=9, elm_type="hex8")
+    top = mesh.node_sets["top"]
+    mask = np.zeros((3, mesh.n_nodes), dtype=bool)
+    mask[:, top] = True
+    mask[:, mesh.node_sets["bottom"]] = True
+    engine = WarpSolidEngine(
+        mesh.nodes,
+        mesh.elements,
+        "hex8",
+        "EPICP",
+        np.array([210000.0, 0.3, 0.0, 200.0, 1000.0, 1.0]),
+        epicp_point=solid(sw.umat).point,
+    )
+    prescribed = np.zeros_like(mask, dtype=float)
+
+    def advance(limit: int) -> bool:
+        ok, _, _ = engine.advance(
+            fixed_dof=mask.ravel(),
+            u_bc_flat=prescribed.ravel(),
+            ext_force_flat=np.zeros(mask.size),
+            dt=0.25,
+            tol_nr=1e-8,
+            max_subiter=limit,
+        )
+        return ok
+
+    reference = _history(250.0, 1.0, reverse=True)
+    for factor, expected in zip((0.5, 1.0, 0.25, -0.5), reference, strict=True):
+        prescribed[:, top] = np.array([[0.006], [0.002], [0.0]]) * factor
+        if factor < 0:
+            previous = engine.download_statev().copy()
+            assert not advance(1)
+            engine.rollback()
+            np.testing.assert_array_equal(engine.download_statev(), previous)
+        assert advance(30)
+        engine.commit()
+        actual = (
+            engine.download_u_flat(),
+            engine.download_stress(),
+            engine.download_statev(),
+            engine.download_wm(),
+            engine.download_fint_flat(),
+        )
+        for field, ref in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(
+                field.ravel(),
+                ref.ravel(),
+                rtol=0,
+                atol=max(1e-12, 1e-8 * np.max(abs(ref))),
+            )

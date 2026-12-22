@@ -1188,6 +1188,7 @@ class WarpSolidEngine:
             self.trial_work = wp.zeros((4, self.n_gp), dtype=Float64)
 
             self.tang81: Any = None
+            self._accepted_tangent: Any = None
             self.old_state: Any = None
             self.trial_state: Any = None
             self.old_f: Any = None
@@ -1605,9 +1606,15 @@ class WarpSolidEngine:
                     ],
                 )
             else:
-                # Predict interior motion from the committed tangent.
-                if not self._eval_nonlinear(self.u):
-                    return False, 0, float("inf")
+                # At yield, a zero strain increment may pick the elastic branch.
+                # Use the actual tangent and force from the last accepted J2 step.
+                if self._accepted_tangent is None:
+                    if not self._eval_nonlinear(self.u):
+                        return False, 0, float("inf")
+                    predictor_tangent = self.tang81
+                else:
+                    predictor_tangent = self._accepted_tangent
+                    wp.copy(self.trial_fint, self.fint)
                 wp.launch(
                     _solid_assemble_general,
                     (self.n_elem, self.width, self.width),
@@ -1616,7 +1623,7 @@ class WarpSolidEngine:
                         self.grad,
                         self.weight,
                         self.free,
-                        self.tang81,
+                        predictor_tangent,
                         self.rows,
                         self.cols,
                         self.blocks,
@@ -1636,7 +1643,7 @@ class WarpSolidEngine:
                         self.grad,
                         self.weight,
                         self.free,
-                        self.tang81,
+                        predictor_tangent,
                         self.du_bc,
                         self.rhs,
                     ],
@@ -1692,6 +1699,12 @@ class WarpSolidEngine:
         if not self.has_trial:
             return
         with wp.ScopedDevice(self.device):
+            if self.law_name == "EPICP":
+                # Keep the predictor intact across failed trials and retries.
+                scratch = self._accepted_tangent
+                if scratch is None:
+                    scratch = wp.empty_like(self.tang81)
+                self._accepted_tangent, self.tang81 = self.tang81, scratch
             wp.copy(self.u, self.trial_u)
             wp.copy(self.fint, self.trial_fint)
             wp.copy(self.old_work, self.trial_work)
