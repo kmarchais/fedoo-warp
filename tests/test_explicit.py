@@ -4,8 +4,8 @@ import fedoo as fd
 import numpy as np
 
 from benchmarks.dynamics import case
+from benchmarks.experiments.mesh import rectangle_tri3
 from benchmarks.reference import Reference
-from fedoo_warp.mesh import rectangle_tri3
 
 
 def test_fedoo_stiffness(device: str) -> None:

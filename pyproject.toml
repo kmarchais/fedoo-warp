@@ -38,7 +38,7 @@ ignore = [
 
 [tool.ruff.lint.flake8-type-checking]
 # Warp resolves kernel argument types at registration, even with deferred annotations.
-runtime-evaluated-decorators = ["warp.kernel", "warp.func", "fedoo_warp._typing.kernel"]
+runtime-evaluated-decorators = ["warp.kernel", "warp.func", "fedoo_warp._typing.kernel", "benchmarks.experiments._typing.kernel"]
 
 [tool.ruff.lint.per-file-ignores]
 # Pytest discovers these as scripts. Test names describe the case, and assertions
@@ -70,23 +70,21 @@ runtime-evaluated-decorators = ["warp.kernel", "warp.func", "fedoo_warp._typing.
     "non-augmented-assignment",
     "boolean-annotated-positional-parameter",
 ]
-"src/fedoo_warp/{plane_accel,implicit,explicit,point_law,solid_grid,multilevel}.py" = [
+"src/fedoo_warp/{plane_accel,point_law,solid_grid}.py" = [
     "too-many-parameters",
     "too-many-positional-parameters",
     "too-many-locals",
 ]
 # Warp specializes scalar types at launch. Host callbacks also use optional
 # attributes specific to each of the two experimental Fedoo branches.
-"src/fedoo_warp/{explicit,implicit,periodic,point_law,backend,resident,solid_kernels,plane_accel}.py" = ["any-type"]
+"src/fedoo_warp/{periodic,point_law,backend,resident,solid_kernels,plane_accel}.py" = ["any-type"]
 # Preserve the NumPy and Fedoo callback arguments, including unused context.
 "src/fedoo_warp/{backend,resident,point_law}.py" = ["unused-method-parameter"]
 "tests/test_warp_backend.py" = ["unused-method-parameter"]
 # Element dimension, tensor rank and material property counts follow Fedoo and
 # Simcoon. Exact zeros select boundary conditions and constitutive branches.
-"src/fedoo_warp/{backend,explicit,mesh,multilevel,periodic,plane_accel,plane_kernels,solid_grid}.py" = ["magic-value-comparison"]
+"src/fedoo_warp/{backend,periodic,plane_accel,plane_kernels,solid_grid}.py" = ["magic-value-comparison"]
 "src/fedoo_warp/{backend,periodic,plane_kernels,solid_kernels}.py" = ["float-equality-comparison"]
-# Keep the rectangle builder compatible with Fedoo's positional bounds.
-"src/fedoo_warp/mesh.py" = ["too-many-parameters", "too-many-positional-parameters"]
 # The optional backend uses Fedoo internals and imports both experimental APIs
 # lazily. Material dispatch rejects unsupported laws and layouts early.
 "src/fedoo_warp/backend.py" = [
@@ -100,14 +98,22 @@ runtime-evaluated-decorators = ["warp.kernel", "warp.func", "fedoo_warp._typing.
     "too-many-boolean-expressions",
     "too-many-parameters",
 ]
-# The Krylov loop owns its graph buffers. The stencil tests six domain bounds.
-"src/fedoo_warp/implicit.py" = ["too-many-statements"]
 "src/fedoo_warp/solid_grid.py" = ["too-many-boolean-expressions"]
 # The verification cases compare full host and device histories.
 "tests/{test_explicit,test_implicit}.py" = ["too-many-locals"]
 # The reference solver forwards device settings and reuses PARDISO analysis.
 "benchmarks/implicit.py" = ["any-type"]
 "benchmarks/pardiso.py" = ["private-member-access"]
+
+# Reference kernels pass arrays positionally and specialize types at launch.
+"benchmarks/experiments/{implicit,explicit,mesh}.py" = [
+    "too-many-parameters", "too-many-positional-parameters",
+]
+"benchmarks/experiments/{explicit,implicit}.py" = ["any-type"]
+# The reference elements have fixed dimensions and the stencil tests six bounds.
+"benchmarks/experiments/{explicit,multilevel,mesh}.py" = ["magic-value-comparison"]
+# The reference Krylov loop owns its graph buffers.
+"benchmarks/experiments/implicit.py" = ["too-many-statements", "too-many-locals"]
 
 [tool.ty.rules]
 all = "error"

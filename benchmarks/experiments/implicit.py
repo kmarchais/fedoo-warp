@@ -161,7 +161,7 @@ class Implicit(_PlaneStrain):
             msg = "unknown preconditioner"
             raise ValueError(msg)
         self.preconditioner = (
-            bpx(mesh, fixed, device, self.linear) if preconditioner else None
+            bpx(mesh.nodes, fixed, device, self.linear) if preconditioner else None
         )
         self.cg_iterations = []
         self.scale = float(np.linalg.norm(force[~fixed]))

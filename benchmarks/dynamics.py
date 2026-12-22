@@ -6,8 +6,8 @@ from typing import Any
 
 import numpy as np
 
-from fedoo_warp.explicit import Explicit
-from fedoo_warp.mesh import rectangle_tri3
+from benchmarks.experiments.explicit import Explicit
+from benchmarks.experiments.mesh import rectangle_tri3
 
 
 def case(n: int, device: str, load: float = 500.0) -> tuple[Any, Explicit]:

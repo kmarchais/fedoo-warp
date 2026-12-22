@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import warp as wp
@@ -10,9 +10,6 @@ from warp.optim.linear import LinearOperator
 
 from ._typing import kernel
 from .explicit import Vector
-
-if TYPE_CHECKING:
-    from fedoo import Mesh
 
 
 @kernel
@@ -62,18 +59,18 @@ def _prolong(
 
 
 def bpx(
-    mesh: Mesh, fixed: np.ndarray, device: str, dtype: type = wp.float64
+    nodes: np.ndarray, fixed: np.ndarray, device: str, dtype: type = wp.float64
 ) -> LinearOperator:
     """Sum P P^T over bilinearly nested grids. Pin constrained coarse nodes."""
-    grid_side = int(np.sqrt(len(mesh.nodes)))
+    grid_side = int(np.sqrt(len(nodes)))
     if (
         grid_side < 3
-        or grid_side * grid_side != len(mesh.nodes)
+        or grid_side * grid_side != len(nodes)
         or (grid_side - 1) & (grid_side - 2)
     ):
         msg = "BPX requires (2**k + 1) nodes per side"
         raise ValueError(msg)
-    coords = mesh.nodes.reshape(grid_side, grid_side, 2)
+    coords = nodes.reshape(grid_side, grid_side, 2)
     if not (
         np.allclose(
             coords[:, :, 0], np.linspace(coords[0, 0, 0], coords[0, -1, 0], grid_side)

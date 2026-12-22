@@ -6,8 +6,8 @@ from typing import Any
 
 import numpy as np
 
-from fedoo_warp.implicit import Implicit
-from fedoo_warp.mesh import rectangle_tri3
+from benchmarks.experiments.implicit import Implicit
+from benchmarks.experiments.mesh import rectangle_tri3
 
 
 def plate(
