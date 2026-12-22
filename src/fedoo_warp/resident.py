@@ -2,184 +2,59 @@
 
 from __future__ import annotations
 
-from collections import UserDict
-from functools import partial
-from typing import Any, Literal, Never, Self, cast
-from weakref import WeakSet
+from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
-from fedoo.core.base import AssemblyBase
-from fedoo.util.voigt_tensors import StrainTensorList, StressTensorList
+from fedoo.core.increment import FieldLoader, IncrementAssembly
 
 from ._typing import override
-from .backend import (
-    DeviceStatev,
-    WarpPlaneExecutionBackend,
-    _VerifiedTrial,
-    verified_solver,
-)
+from .backend import WarpPlaneExecutionBackend, _VerifiedTrial, verified_solver
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
-class _Fields(UserDict[str, object]):
-    """Live output fields. Only load quantities requested by Fedoo or Python."""
-
-    @override
-    def __getitem__(self, key: str) -> object:
-        value = self.data[key]
-        if isinstance(value, partial):
-            value = value()
-            # A temporary Statev[1] view should not force all eight rows to
-            # be copied at the next increment. Retained views detach instead.
-            if not isinstance(value, DeviceStatev):
-                self.data[key] = value
-        return value
-
-    @override
-    def copy(self) -> Self:
-        """Resolve lazy fields before copying the mapping."""
-        return type(self)(dict(self))
-
-
-class _ResidentAssembly(AssemblyBase):
-    """Provide internal forces to Fedoo without assembling a tangent on the host."""
+class _ResidentAssembly(IncrementAssembly):
+    """Expose device forces and history to Fedoo's checked increment solver."""
 
     def __init__(self, trial: _VerifiedTrial) -> None:
         self.trial = trial
-        self.source = trial.backend.assembly
-        super().__init__(space=self.source.space)
-        self.mesh = self.source.mesh
-        self.committed = np.zeros(trial.backend.problem.n_dof)
-        self.global_vector = self.committed
-        self.pending = False
-        self.views = WeakSet()
-
-    def __getattr__(self, name: str) -> object:
-        # Fedoo output reads the original mesh, field labels and interpolation.
-        return getattr(self.source, name)
+        super().__init__(trial.backend.problem)
 
     @override
-    def initialize(self, pb: Any) -> None:
-        """Clear the load history and constraints for a new solve."""
-        assembly = self.source
-        assembly.weakform.initialize(assembly, pb)
-        # A zero placeholder would give incorrect output after a nonzero step.
-        assembly.sv.pop("DispGradient", None)
-        assembly.sv = _Fields(assembly.sv)
-        for label, component in getattr(
-            assembly.weakform.constitutivelaw, "statev_label", {}
-        ).items():
-            assembly.sv_component[label] = ("Statev", component)
-        assembly.sv_start = _Fields(assembly.sv.data)
-
-    @override
-    def assemble_global_mat(self, compute: str = "all") -> Never:  # ruff: ignore[unused-self]  # Fedoo callback.
-        msg = "The resident solver has no assembled host stiffness"
-        raise RuntimeError(msg)
-
-    def __call__(
-        self, problem: Any, limit: int, tolerance: float
+    def solve_trial(
+        self, pb: Any, limit: int, tolerance: float
     ) -> tuple[np.ndarray | None, int]:
-        if problem.assembly is not self:
-            msg = "Resident assembly is no longer active"
-            raise ValueError(msg)
-        for view in self.views:
-            view.detach()
-        self.views.clear()
-        displacement, count = self.trial(problem, limit, tolerance)
-        self.pending = displacement is not None
-        return displacement, count
+        """Advance the Warp trial without committing it."""
+        return self.trial(pb, limit, tolerance)
 
     @override
-    def update(self, pb: Any, compute: str = "all") -> None:
-        """Update stress and tangent from the current strain field."""
-        if not self.pending or compute != "vector":
-            msg = "Resident updates require a trial and vector-only assembly"
-            raise RuntimeError(msg)
-        backend = self.trial.backend
-        forces = (
-            backend.engine.download_fint()
-            if isinstance(backend, WarpPlaneExecutionBackend)
-            else backend.engine.download_fint_flat()
-        )
-        if forces.shape != self.committed.shape or not np.isfinite(forces).all():
-            msg = "Invalid trial internal forces"
-            raise ValueError(msg)
-        self.global_vector = -forces
-
-    def _stress(self) -> StressTensorList:
-        backend = self.trial.backend
-        if isinstance(backend, WarpPlaneExecutionBackend):
-            stress = np.empty((6, backend.n_elem))
-            backend.engine.download_stress6_into(stress)
-        else:
-            stress = backend.engine.download_stress()
-        return StressTensorList(stress)
-
-    def _strain(self) -> StrainTensorList:
-        backend = self.trial.backend
-        return StrainTensorList(
-            backend.engine.download_strain6()
-            if isinstance(backend, WarpPlaneExecutionBackend)
-            else backend.engine.download_strain()
-        )
-
-    def _state(self) -> DeviceStatev:
-        backend = self.trial.backend
-        if not isinstance(backend, WarpPlaneExecutionBackend):
-            msg = "Only plane elements expose a lazy plastic state"
-            raise TypeError(msg)
-        engine = backend.engine
-        view = DeviceStatev(backend.n_elem, engine.download_p, engine.download_state5)
-        self.views.add(view)
-        return view
-
-    def _pk2(self) -> StressTensorList:
-        return cast(
-            "StressTensorList",
-            self.source.sv["Stress"].cauchy_to_pk2(self.source.sv["F"]),
-        )
-
-    def commit(self, problem: Any) -> None:
-        """Accept the current trial as the starting state for the next increment."""
-        if not self.pending or self.global_vector is None:
-            msg = "No resident trial to commit"
-            raise RuntimeError(msg)
-        backend = self.trial.backend
-        engine = backend.engine
-        fields = {"Stress": partial(self._stress), "Strain": partial(self._strain)}
-        if isinstance(backend, WarpPlaneExecutionBackend):
-            if not backend.is_eliso:
-                fields["Statev"] = partial(self._state)
-        else:
-            # Simcoon exposes one state row and four work rows even for ELISO.
-            fields["Statev"] = partial(engine.download_statev)
-            if backend.law_name == "NEOHC":
-                fields["F"] = partial(engine.download_F)
-                fields["PK2"] = partial(self._pk2)
-        if "Statev" in fields:
-            fields["Wm"] = partial(engine.download_wm)
-        self.trial.commit(problem)
-        self.source.sv.update(fields)
-        self.source.sv_start.update(fields)
-        self.committed = self.global_vector
-        self.pending = False
+    def internal_force(self) -> np.ndarray:
+        """Return the trial force for the independent Fedoo residual check."""
+        return self.trial.backend.internal_force()
 
     @override
-    def to_start(self, pb: Any) -> None:
-        self.global_vector = self.committed
+    def accept(self, pb: Any) -> dict[str, FieldLoader]:
+        """Publish accepted fields, retaining only user-held plane state views."""
+        backend = self.trial.backend
+        plane = isinstance(backend, WarpPlaneExecutionBackend)
+        fields = {
+            key: FieldLoader(load, cache=not (plane and key == "Statev"))
+            for key, load in backend.output_fields().items()
+        }
+        self.trial.commit(pb)
+        return fields
 
-    def rollback(self, problem: Any) -> None:
-        """Discard the trial and retain the last converged state."""
-        self.trial.rollback(problem)
-        self.pending = False
-        self.to_start(problem)
+    @override
+    def rollback(self, pb: Any) -> None:
+        """Discard the device trial and restore the last internal force."""
+        self.trial.rollback(pb)
+        super().rollback(pb)
 
     @override
     def reset(self) -> None:
-        for view in self.views:
-            view.detach()
-        self.source.reset()
-        self.trial.backend.problem.change_assembly(self.source, update=False)
+        """Detach retained state before releasing the solver."""
+        self.trial.backend.detach_views()
+        super().reset()
 
 
 def resident_solver(

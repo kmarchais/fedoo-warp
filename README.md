@@ -17,10 +17,12 @@ Fedoo assembles the matrix on the CPU. Warp solves the reduced system with conju
 
 ## Nonlinear static problems
 
-The nonlinear plugin needs [Fedoo’s increment hook](https://github.com/3MAH/fedoo/pull/123) and [simcoon-warp](https://github.com/kmarchais/simcoon-warp). Clone both Warp packages next to each other. From the fedoo-warp checkout, install the tested revision in an active Python 3.12 environment.
+This prototype requires the matching Fedoo fork with `fedoo.core.increment` and `fedoo.lib_elements.operators`, plus [simcoon-warp](https://github.com/kmarchais/simcoon-warp). The [increment hook](https://github.com/3MAH/fedoo/pull/123) alone lacks these two modules.
+
+Use the local Fedoo branch `feat/shared-operators` for callable solvers. The integration branch `prototype/shared-plugin-stack` also includes solver discovery and per-material UMAT selection. Install all three checkouts together in a Python 3.12 environment. The example uses environment variables pointing to the matching local checkouts.
 
 ```sh
-uv pip install "../simcoon-warp" ".[plasticity]" "fedoo @ git+https://github.com/3MAH/fedoo.git@de810c1fea14af4023ee8cbf676f28caeaf23d00"
+uv pip install "$FEDOO" "$SIMCOON_WARP" "${FEDOO_WARP}[plasticity]"
 ```
 
 Keep your Fedoo material and assembly. For example, define J2 plasticity with the usual Simcoon properties.
@@ -65,7 +67,7 @@ By default, unsupported problems raise an error. Pass `fallback="cpu"` to either
 
 ## Select a solver without importing the plugin
 
-This option requires experimental solver discovery in Fedoo. Stock Fedoo and the increment hook alone still need the explicit imports shown above. Installing the plugin leaves Fedoo's default solver unchanged.
+This option requires experimental solver discovery in Fedoo. The integration branch includes it. Stock Fedoo can use the explicit linear solver above. Installing the plugin leaves Fedoo's default solver unchanged.
 
 For a real symmetric positive definite system, select diagonally preconditioned conjugate gradients.
 
@@ -87,7 +89,7 @@ Fedoo looks up `wp_cg` in the `fedoo.linear_solvers` entry point group and `wp_n
 
 ## Pair a Simcoon batch with a resident point law
 
-[Fedoo #128](https://github.com/3MAH/fedoo/pull/128) lets each Simcoon material choose a batch function. Add [#123](https://github.com/3MAH/fedoo/pull/123) for resident increments. With [Fedoo #127](https://github.com/3MAH/fedoo/pull/127) and [Simcoon #186](https://github.com/3MAH/simcoon/pull/186), the two plugins can be selected by name.
+[Fedoo #128](https://github.com/3MAH/fedoo/pull/128) lets each Simcoon material choose a batch function. The local integration branch provides the shared assembly API for resident increments. With [Fedoo #127](https://github.com/3MAH/fedoo/pull/127) and [Simcoon #186](https://github.com/3MAH/simcoon/pull/186), the two plugins can be selected by name.
 
 ```python
 import fedoo as fd

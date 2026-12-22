@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import warnings
 import weakref
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from math import isqrt
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
+from fedoo.core.increment import check_displacement_problem, displacement_data
+from fedoo.util.voigt_tensors import StrainTensorList, StressTensorList
+
+from ._typing import override
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from fedoo.util.voigt_tensors import StrainTensorList, StressTensorList
 
 try:
     from fedoo.core.execution import StepResult  # ty: ignore[import-not-found]
@@ -35,12 +39,12 @@ from .point_law import PlaneJ2, PlaneStrainLaw, SolidJ2
 
 
 def _check_solid_quadrature(assembly: Any) -> None:
-    from .solid_kernels import _reference_rule
+    from fedoo.lib_elements import get_default_n_gp
 
-    _, weights = _reference_rule(assembly.mesh.elm_type)
-    if assembly.n_elm_gp != len(weights):
+    count = get_default_n_gp(assembly.mesh.elm_type)
+    if assembly.n_elm_gp != count:
         msg = (
-            f"Warp requires {len(weights)} Gauss points per {assembly.mesh.elm_type} "
+            f"Warp requires {count} Gauss points per {assembly.mesh.elm_type} "
             f"element, got {assembly.n_elm_gp}"
         )
         raise ValueError(msg)
@@ -330,7 +334,83 @@ def _bind_plane_law(engine: Any, law: Any, *, structured: bool) -> None:
         engine.point_eval = provider.bind(engine, structured=structured)
 
 
-class WarpPlaneExecutionBackend:
+class _Execution(ABC):
+    """Use one field and history contract for both Fedoo execution APIs."""
+
+    engine: Any
+    verify_cpu: bool
+
+    @abstractmethod
+    def output_fields(self) -> dict[str, Callable[[], Any]]:
+        """Return loaders for the current engine state."""
+
+    assembly: Any
+    _live_statevs: list[weakref.ref[DeviceStatev]] | None = None
+
+    def detach_views(self) -> None:
+        """Materialize user-held plane state before reusing its storage."""
+        if self._live_statevs is None or not self._live_statevs:
+            return
+        # Drop Fedoo's own container references first so only user-held proxies detach.
+        for container in (self.assembly.sv, self.assembly.sv_start):
+            if isinstance(container, dict) and isinstance(
+                dict.get(container, "Statev"), DeviceStatev
+            ):
+                dict.pop(container, "Statev", None)
+        for ref in self._live_statevs:
+            sv = ref()
+            if sv is not None:
+                sv.detach()
+        self._live_statevs.clear()
+
+    def internal_force(self) -> np.ndarray:
+        """Return the force in Fedoo order."""
+        if isinstance(self, WarpPlaneExecutionBackend):
+            return self.engine.download_fint()
+        return self.engine.download_fint_flat()
+
+    def _displacement(self) -> np.ndarray:
+        if isinstance(self, WarpPlaneExecutionBackend):
+            return self.engine.download_u()
+        return self.engine.download_u_flat()
+
+    def _publish(self, pb: Any) -> None:
+        for key, loader in self.output_fields().items():
+            pb.assembly.sv.set_lazy(key, loader)
+        pb._set_lazy_D(lambda: -self.internal_force())
+        pb._set_lazy_displacement(self._displacement)
+
+    def _result(
+        self, pb: Any, n_iter: int, error: float, *, converged: bool
+    ) -> StepResult:
+        publish = converged and not self.verify_cpu
+        if publish:
+            self._publish(pb)
+        return StepResult(
+            self._displacement() if converged and self.verify_cpu else None,
+            n_iter,
+            converged=converged,
+            nr_error=error,
+            state_published=publish,
+            constraints_verified=publish,
+        )
+
+    def commit(self, pb: Any) -> None:
+        """Accept the trial history and refresh deferred output."""
+        self.detach_views()
+        self.engine.commit()
+        if not self.verify_cpu:
+            self._publish(pb)
+
+    def rollback(self, pb: Any) -> None:
+        """Restore fields from the last accepted increment."""
+        self.detach_views()
+        self.engine.rollback()
+        if not self.verify_cpu:
+            self._publish(pb)
+
+
+class WarpPlaneExecutionBackend(_Execution):
     """Pure-Warp GPU-resident 2D tri3 execution backend for Fedoo NonLinear."""
 
     supports_adaptive_dt = True
@@ -422,25 +502,9 @@ class WarpPlaneExecutionBackend:
         self._base_force: np.ndarray | None = None
         self._force_difference: np.ndarray
         self._base_force_idx = 0
-        self._live_statevs: list[weakref.ref[DeviceStatev]] = []
-        self._u_committed_host: np.ndarray | None = None
         self.total_cg_iterations = 0
 
-    def _detach_live_statevs(self) -> None:
-        if not self._live_statevs:
-            return
-        # Drop Fedoo's own container references first so only user-held proxies detach.
-        for container in (self.assembly.sv, self.assembly.sv_start):
-            if isinstance(dict.get(container, "Statev"), DeviceStatev):
-                dict.pop(container, "Statev", None)
-        for ref in self._live_statevs:
-            sv = ref()
-            if sv is not None:
-                sv.detach()
-        self._live_statevs.clear()
-
-    def _sync_mask(self, pb: Any) -> None:
-        slave = pb._dof_slave
+    def _sync_mask(self, slave: np.ndarray) -> None:
         if self._last_dof_slave is slave:
             return
         if (
@@ -493,59 +557,39 @@ class WarpPlaneExecutionBackend:
         self._last_dof_slave = None
         self._base_force = None
 
-    def _publish_lazy_state(self, pb: Any) -> None:
-        from fedoo.util.voigt_tensors import StrainTensorList, StressTensorList
-
-        assembly = pb.assembly
+    @override
+    def output_fields(self) -> dict[str, Callable[[], Any]]:
+        """Expose plane output in Fedoo's six-component layout."""
         engine = self.engine
-        element_count = self.n_elem
 
-        def load_stress() -> StressTensorList:
-            result = np.empty((6, element_count), dtype=np.float64)
+        def stress() -> StressTensorList:
+            result = np.empty((6, self.n_elem), dtype=np.float64)
             engine.download_stress6_into(result)
             return StressTensorList(result)
 
-        def load_strain() -> StrainTensorList:
-            return StrainTensorList(engine.download_strain6())
+        def state() -> DeviceStatev:
+            view = DeviceStatev(self.n_elem, engine.download_p, engine.download_state5)
+            if self._live_statevs is None:
+                self._live_statevs = []
+            self._live_statevs.append(weakref.ref(view))
+            return view
 
-        def load_wm() -> np.ndarray:
-            return engine.download_wm()
-
-        def load_d() -> np.ndarray:
-            return -engine.download_fint()
-
-        assembly.sv.set_lazy("Stress", load_stress)
-        assembly.sv.set_lazy("Strain", load_strain)
+        fields: dict[str, Callable[[], Any]] = {
+            "Stress": stress,
+            "Strain": lambda: StrainTensorList(engine.download_strain6()),
+        }
         if not self.is_eliso:
-
-            def load_statev() -> DeviceStatev:
-                device_state = DeviceStatev(
-                    element_count, engine.download_p, engine.download_state5
-                )
-                self._live_statevs.append(weakref.ref(device_state))
-                return device_state
-
-            assembly.sv.set_lazy("Statev", load_statev)
-            assembly.sv.set_lazy("Wm", load_wm)
-        pb._set_lazy_D(load_d)
+            fields.update(Statev=state, Wm=engine.download_wm)
+        return fields
 
     def solve_increment(self, pb: Any, max_subiter: int, tol_nr: float) -> StepResult:
         """Compute one trial increment and report convergence to Fedoo."""
-        if pb._MFext is not None:
-            msg = "WarpPlaneExecutionBackend does not support MPCs"
-            raise ValueError(msg)
-        self._detach_live_statevs()
-        self._sync_mask(pb)
-        f_ext = np.asarray(pb.get_B(), dtype=np.float64)
+        fixed, f_ext, prescribed_displacement = displacement_data(
+            pb, skip_unchanged=True
+        )
+        self.detach_views()
+        self._sync_mask(fixed)
         scale = self._detect_proportional_scale(f_ext)
-
-        slave = pb._dof_slave
-        prescribed_displacement: np.ndarray | None = None
-        if len(slave) and np.any(pb._Xbc[slave] != 0.0):
-            if self._u_committed_host is None:
-                self._u_committed_host = self.engine.download_u()
-            prescribed_displacement = self._u_committed_host.copy()
-            prescribed_displacement[slave] += pb._Xbc[slave]
 
         if self.structured:
             converged, n_iter, cg_it, residual_error = self.engine.advance(
@@ -565,57 +609,10 @@ class WarpPlaneExecutionBackend:
                 cg_rtol=self.cg_rtol,
             )
         self.total_cg_iterations += cg_it
-        if not converged:
-            return StepResult(
-                None,
-                n_iter,
-                converged=False,
-                nr_error=residual_error,
-                state_published=False,
-                constraints_verified=False,
-            )
-
-        if self.verify_cpu:
-            total_u = self.engine.download_u()
-            return StepResult(
-                total_u,
-                n_iter,
-                converged=True,
-                nr_error=residual_error,
-                state_published=False,
-                constraints_verified=False,
-            )
-
-        self._publish_lazy_state(pb)
-        pb._set_lazy_displacement(self.engine.download_u)
-        return StepResult(
-            None,
-            n_iter,
-            converged=True,
-            nr_error=residual_error,
-            state_published=True,
-            constraints_verified=True,
-        )
-
-    def commit(self, pb: Any) -> None:
-        """Accept the current trial as the starting state for the next increment."""
-        self._detach_live_statevs()
-        self.engine.commit()
-        self._u_committed_host = None
-        if not self.verify_cpu:
-            self._publish_lazy_state(pb)
-            pb._set_lazy_displacement(self.engine.download_u)
-
-    def rollback(self, pb: Any) -> None:
-        """Discard the trial and retain the last converged state."""
-        self._detach_live_statevs()
-        self.engine.rollback()
-        if not self.verify_cpu:
-            self._publish_lazy_state(pb)
-            pb._set_lazy_displacement(self.engine.download_u)
+        return self._result(pb, n_iter, residual_error, converged=converged)
 
 
-class WarpSolidExecutionBackend:
+class WarpSolidExecutionBackend(_Execution):
     """Pure-Warp GPU-resident 3D solid execution backend (hex8, hex20, tet4, tet10)."""
 
     supports_adaptive_dt = True
@@ -678,76 +675,37 @@ class WarpSolidExecutionBackend:
             ),
         )
         self._fixed_mask = np.zeros(self.n_dof, dtype=bool)
-        self._u_committed_host: np.ndarray | None = None
 
     def initialize(self, pb: Any) -> None:
         """Reset the solid backend before advancing the load history."""
-        self._u_committed_host = None
+        self._fixed_mask[:] = False
 
-    def _publish_lazy_state(self, pb: Any) -> None:
-        from fedoo.util.voigt_tensors import StrainTensorList, StressTensorList
-
-        assembly = pb.assembly
+    @override
+    def output_fields(self) -> dict[str, Callable[[], Any]]:
+        """Use Fedoo's own Cauchy-to-PK2 conversion for total Lagrangian output."""
         engine = self.engine
-
-        assembly.sv.set_lazy(
-            "Stress", lambda: StressTensorList(engine.download_stress())
-        )
-        assembly.sv.set_lazy(
-            "Strain", lambda: StrainTensorList(engine.download_strain())
-        )
-        assembly.sv.set_lazy("Wm", engine.download_wm)
-        if self.law_name != "ELISO":
-            assembly.sv.set_lazy("Statev", engine.download_statev)
+        fields: dict[str, Callable[[], Any]] = {
+            "Stress": lambda: StressTensorList(engine.download_stress()),
+            "Strain": lambda: StrainTensorList(engine.download_strain()),
+            "Wm": engine.download_wm,
+        }
+        if self.law_name != "ELISO" or self.verify_cpu:
+            fields["Statev"] = engine.download_statev
         if self.law_name == "NEOHC":
-            assembly.sv.set_lazy("F", engine.download_F)
+            fields["F"] = engine.download_F
+            fields["PK2"] = self.pk2
+        return fields
 
-            def load_pk2() -> StressTensorList:
-                cauchy_stress = engine.download_stress()
-                deformation_gradient = engine.download_F()  # (3, 3, n_gp)
-                n_gp = deformation_gradient.shape[2]
-                gradients_by_point = np.transpose(deformation_gradient, (2, 0, 1))
-                jacobians = np.linalg.det(gradients_by_point)
-                inverse_gradients = np.linalg.inv(gradients_by_point)
-                stress_tensors = np.zeros((n_gp, 3, 3), dtype=np.float64)
-                stress_tensors[:, 0, 0] = cauchy_stress[0]
-                stress_tensors[:, 1, 1] = cauchy_stress[1]
-                stress_tensors[:, 2, 2] = cauchy_stress[2]
-                stress_tensors[:, 0, 1] = stress_tensors[:, 1, 0] = cauchy_stress[3]
-                stress_tensors[:, 0, 2] = stress_tensors[:, 2, 0] = cauchy_stress[4]
-                stress_tensors[:, 1, 2] = stress_tensors[:, 2, 1] = cauchy_stress[5]
-                second_piola = jacobians[:, None, None] * (
-                    inverse_gradients
-                    @ stress_tensors
-                    @ np.swapaxes(inverse_gradients, -1, -2)
-                )
-                result = np.empty((6, n_gp), dtype=np.float64)
-                result[0] = second_piola[:, 0, 0]
-                result[1] = second_piola[:, 1, 1]
-                result[2] = second_piola[:, 2, 2]
-                result[3] = second_piola[:, 0, 1]
-                result[4] = second_piola[:, 0, 2]
-                result[5] = second_piola[:, 1, 2]
-                return StressTensorList(result)
-
-            assembly.sv.set_lazy("PK2", load_pk2)
-        pb._set_lazy_D(lambda: -engine.download_fint_flat())
+    def pk2(self) -> StressTensorList:
+        """Load the second Piola-Kirchhoff stress on demand."""
+        sv = self.assembly.sv
+        return cast("StressTensorList", sv["Stress"].cauchy_to_pk2(sv["F"]))
 
     def solve_increment(self, pb: Any, max_subiter: int, tol_nr: float) -> StepResult:
         """Compute one trial increment and report convergence to Fedoo."""
-        if pb._MFext is not None:
-            msg = "WarpSolidExecutionBackend does not support MPCs"
-            raise ValueError(msg)
+        fixed, f_ext, prescribed_displacement = displacement_data(pb)
         self._fixed_mask[:] = False
-        slave = pb._dof_slave
-        if len(slave):
-            self._fixed_mask[slave] = True
-        if self._u_committed_host is None:
-            self._u_committed_host = self.engine.download_u_flat()
-        prescribed_displacement = self._u_committed_host.copy()
-        if len(slave):
-            prescribed_displacement[slave] += pb._Xbc[slave]
-        f_ext = np.asarray(pb.get_B(), dtype=np.float64)
+        self._fixed_mask[fixed] = True
 
         converged, n_iter, residual_error = self.engine.advance(
             fixed_dof=self._fixed_mask,
@@ -760,49 +718,7 @@ class WarpSolidExecutionBackend:
             ),
             max_subiter=max_subiter,
         )
-        if not converged:
-            return StepResult(
-                None,
-                n_iter,
-                converged=False,
-                nr_error=residual_error,
-                state_published=False,
-                constraints_verified=False,
-            )
-        if self.verify_cpu:
-            return StepResult(
-                self.engine.download_u_flat(),
-                n_iter,
-                converged=True,
-                nr_error=residual_error,
-                state_published=False,
-                constraints_verified=False,
-            )
-        self._publish_lazy_state(pb)
-        pb._set_lazy_displacement(self.engine.download_u_flat)
-        return StepResult(
-            None,
-            n_iter,
-            converged=True,
-            nr_error=residual_error,
-            state_published=True,
-            constraints_verified=True,
-        )
-
-    def commit(self, pb: Any) -> None:
-        """Accept the current trial as the starting state for the next increment."""
-        self.engine.commit()
-        self._u_committed_host = None
-        if not self.verify_cpu:
-            self._publish_lazy_state(pb)
-            pb._set_lazy_displacement(self.engine.download_u_flat)
-
-    def rollback(self, pb: Any) -> None:
-        """Discard the trial and retain the last converged state."""
-        self.engine.rollback()
-        if not self.verify_cpu:
-            self._publish_lazy_state(pb)
-            pb._set_lazy_displacement(self.engine.download_u_flat)
+        return self._result(pb, n_iter, residual_error, converged=converged)
 
 
 class _VerifiedTrial:
@@ -843,26 +759,12 @@ class _VerifiedTrial:
 def _verified_engine(
     problem: Any,
 ) -> type[WarpPlaneExecutionBackend | WarpSolidExecutionBackend]:
-    problem.check_increment_solver()
-    if problem.nr_parameters["norm_type"] != 2:
-        msg = "the Warp force check needs the Euclidean norm"
-        raise ValueError(msg)
     assembly = problem.assembly
     if not _is_standard_stress_eq(assembly):
         msg = "requires a single standard StressEquilibrium assembly"
         raise ValueError(msg)
-    if (
-        problem._initialized
-        or np.any(problem.get_dof_solution())
-        or getattr(assembly, "_initial_statev_components", None)
-        or assembly.sv
-    ):
-        msg = "requires a fresh problem with zero initial state"
-        raise ValueError(msg)
+    check_displacement_problem(problem)
     dimension = assembly.space.ndim
-    if problem.n_dof != dimension * assembly.mesh.n_nodes or _problem_has_mpc(problem):
-        msg = "requires displacement DOFs without multipoint constraints"
-        raise ValueError(msg)
     material = assembly.weakform.constitutivelaw
     if getattr(material, "umat_name", None) == "PRONK_closed":
         msg = "the original Fedoo Maxwell branch count requires a separate fix"
