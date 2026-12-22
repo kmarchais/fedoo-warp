@@ -238,11 +238,11 @@ def _solid_bc_rhs(
     gradient_increment = Tensor3D()
     any_nz = wp.int32(0)  # Mutable loop flag in Warp codegen.
     for b in range(width):
-        prescribed_increment = du_bc[cells[element, b]]
+        delta_bc = du_bc[cells[element, b]]
         if (
-            prescribed_increment[0] != Float64(0.0)
-            or prescribed_increment[1] != Float64(0.0)
-            or prescribed_increment[2] != Float64(0.0)
+            delta_bc[0] != Float64(0.0)
+            or delta_bc[1] != Float64(0.0)
+            or delta_bc[2] != Float64(0.0)
         ):
             any_nz = 1
             column_gradient = grad[element, quadrature, b]
@@ -250,7 +250,7 @@ def _solid_bc_rhs(
                 for tensor_column in range(3):
                     gradient_increment[s, tensor_column] = (
                         gradient_increment[s, tensor_column]
-                        + prescribed_increment[s] * column_gradient[tensor_column]
+                        + delta_bc[s] * column_gradient[tensor_column]
                     )
     if any_nz == 0:
         return
@@ -294,24 +294,20 @@ def _solid_bc_rhs_iso(
     element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     width = cells.shape[1]
     point_weight = weight[element, quadrature]
-    displacement_gradient = Tensor3D()
+    grad_u = Tensor3D()
     any_nz = wp.int32(0)  # Mutable loop flag in Warp codegen.
     for b in range(width):
-        prescribed_increment = du_bc[cells[element, b]]
+        delta_bc = du_bc[cells[element, b]]
         if (
-            prescribed_increment[0] != Float64(0.0)
-            or prescribed_increment[1] != Float64(0.0)
-            or prescribed_increment[2] != Float64(0.0)
+            delta_bc[0] != Float64(0.0)
+            or delta_bc[1] != Float64(0.0)
+            or delta_bc[2] != Float64(0.0)
         ):
             any_nz = 1
-            displacement_gradient += wp.outer(
-                prescribed_increment, grad[element, quadrature, b]
-            )
+            grad_u += wp.outer(delta_bc, grad[element, quadrature, b])
     if any_nz == 0:
         return
-    strain = (displacement_gradient + wp.transpose(displacement_gradient)) * Float64(
-        0.5
-    )
+    strain = (grad_u + wp.transpose(grad_u)) * Float64(0.5)
     dsigma = isotropic_3d(strain, bulk, shear)
     for a in range(width):
         i = cells[element, a]
@@ -344,13 +340,19 @@ def _solid_eval_neohc(
     internal_force: VectorArray,
     failure_flag: IndexArray,
 ) -> None:
+    r"""Assemble a total Lagrangian neo-Hookean trial.
+
+    For :math:`F=I+\sum_a u_a\otimes\nabla_X N_a`, the force contribution
+    at node :math:`a` is :math:`w\,P(F)\nabla_X N_a`. Here :math:`w` includes
+    the reference volume and :math:`P` is the first Piola stress.
+    """
     element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     element_count = cells.shape[0]
     width = cells.shape[1]
     point = quadrature * element_count + element
-    deformation_gradient = IDENTITY
+    def_grad = IDENTITY
     for local_node in range(width):
-        deformation_gradient += wp.outer(
+        def_grad += wp.outer(
             displacement[cells[element, local_node]],
             grad[element, quadrature, local_node],
         )
@@ -363,12 +365,12 @@ def _solid_eval_neohc(
         scaled_shear,
         volumetric_stress,
         trace,
-    ) = neohc_cauchy_and_pk1(shear_modulus, bulk_modulus, deformation_gradient)
+    ) = neohc_cauchy_and_pk1(shear_modulus, bulk_modulus, def_grad)
     if ok == 0:
         wp.atomic_max(failure_flag, 0, 1)
         return
-    e_new = hencky_log_strain(deformation_gradient)
-    strain_increment = VoigtVector(
+    e_new = hencky_log_strain(def_grad)
+    delta_strain = VoigtVector(
         e_new[0] - old_strain[0, point],
         e_new[1] - old_strain[1, point],
         e_new[2] - old_strain[2, point],
@@ -379,11 +381,11 @@ def _solid_eval_neohc(
     work_increment = neohc_work_increment(
         shear_modulus,
         bulk_modulus,
-        deformation_gradient,
+        def_grad,
         old_f[point],
-        strain_increment,
+        delta_strain,
     )
-    trial_f[point] = deformation_gradient
+    trial_f[point] = def_grad
     for k in range(6):
         trial_strain[k, point] = e_new[k]
         trial_stress[k, point] = cauchy[k]
@@ -413,10 +415,7 @@ def _solid_eval_neohc(
                             else Float64(0.0)
                         )
                         - (Float64(2.0) * scaled_shear / Float64(3.0))
-                        * (
-                            x * deformation_gradient[k, tensor_column]
-                            + y * deformation_gradient[i, j]
-                        )
+                        * (x * def_grad[k, tensor_column] + y * def_grad[i, j])
                         + c_bulk * x * y
                         - c_iso
                         * inverse_transpose[i, tensor_column]
@@ -452,25 +451,37 @@ def _solid_eval_epcha(
     internal_force: VectorArray,
     failure_flag: IndexArray,
 ) -> None:
+    r"""Assemble the small-strain Chaboche response at one Gauss point.
+
+    The gradient ``grad_u`` and the strain for the material update are
+
+    .. math::
+
+        \nabla u=\sum_a u_a\otimes\nabla N_a, \quad
+        \varepsilon=\tfrac12(\nabla u+\nabla u^\mathsf{T}).
+
+    The six strain entries use engineering shear. The material receives
+    :math:`\Delta\varepsilon=\varepsilon-\varepsilon_n` at fixed history.
+    """
     element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     element_count = cells.shape[0]
     width = cells.shape[1]
     point = quadrature * element_count + element
-    displacement_gradient = Tensor3D()
+    grad_u = Tensor3D()
     for local_node in range(width):
-        displacement_gradient += wp.outer(
+        grad_u += wp.outer(
             displacement[cells[element, local_node]],
             grad[element, quadrature, local_node],
         )
     strain_vector = VoigtVector(
-        displacement_gradient[0, 0],
-        displacement_gradient[1, 1],
-        displacement_gradient[2, 2],
-        displacement_gradient[0, 1] + displacement_gradient[1, 0],
-        displacement_gradient[0, 2] + displacement_gradient[2, 0],
-        displacement_gradient[1, 2] + displacement_gradient[2, 1],
+        grad_u[0, 0],
+        grad_u[1, 1],
+        grad_u[2, 2],
+        grad_u[0, 1] + grad_u[1, 0],
+        grad_u[0, 2] + grad_u[2, 0],
+        grad_u[1, 2] + grad_u[2, 1],
     )
-    previous_strain_vector = VoigtVector(
+    strain_old = VoigtVector(
         old_strain[0, point],
         old_strain[1, point],
         old_strain[2, point],
@@ -478,8 +489,8 @@ def _solid_eval_epcha(
         old_strain[4, point],
         old_strain[5, point],
     )
-    strain_increment = strain_vector - previous_strain_vector
-    previous_stress_vector = VoigtVector(
+    delta_strain = strain_vector - strain_old
+    stress_old = VoigtVector(
         old_stress[0, point],
         old_stress[1, point],
         old_stress[2, point],
@@ -487,7 +498,7 @@ def _solid_eval_epcha(
         old_stress[4, point],
         old_stress[5, point],
     )
-    previous_plastic_strain = VoigtVector(
+    plastic_old = VoigtVector(
         old_state[2, point],
         old_state[3, point],
         old_state[4, point],
@@ -495,7 +506,7 @@ def _solid_eval_epcha(
         old_state[6, point],
         old_state[7, point],
     )
-    previous_backstrain_1 = VoigtVector(
+    backstrain_1_old = VoigtVector(
         old_state[8, point],
         old_state[9, point],
         old_state[10, point],
@@ -503,7 +514,7 @@ def _solid_eval_epcha(
         old_state[12, point],
         old_state[13, point],
     )
-    previous_backstrain_2 = VoigtVector(
+    backstrain_2_old = VoigtVector(
         old_state[14, point],
         old_state[15, point],
         old_state[16, point],
@@ -511,15 +522,15 @@ def _solid_eval_epcha(
         old_state[18, point],
         old_state[19, point],
     )
-    previous_equivalent_strain = old_state[1, point]
+    eqp_old = old_state[1, point]
     (
         ok,
-        equivalent_strain,
+        eqp,
         plastic_strain,
         backstrain_1,
         backstrain_2,
         stress_vector,
-        plastic_increment,
+        delta_p,
         _den,
         _nv,
     ) = _epcha_primal(
@@ -532,12 +543,12 @@ def _solid_eval_epcha(
         props[7],
         props[8],
         props[9],
-        previous_strain_vector,
-        strain_increment,
-        previous_equivalent_strain,
-        previous_plastic_strain,
-        previous_backstrain_1,
-        previous_backstrain_2,
+        strain_old,
+        delta_strain,
+        eqp_old,
+        plastic_old,
+        backstrain_1_old,
+        backstrain_2_old,
     )
     if ok == 0:
         wp.atomic_max(failure_flag, 0, 1)
@@ -552,13 +563,13 @@ def _solid_eval_epcha(
         props[7],
         props[8],
         props[9],
-        previous_strain_vector,
-        strain_increment,
-        previous_equivalent_strain,
-        previous_plastic_strain,
-        previous_backstrain_1,
-        previous_backstrain_2,
-        plastic_increment,
+        strain_old,
+        delta_strain,
+        eqp_old,
+        plastic_old,
+        backstrain_1_old,
+        backstrain_2_old,
+        delta_p,
         1,
     )
     if tangent_ok == 0:
@@ -569,20 +580,20 @@ def _solid_eval_epcha(
         props[5],
         props[6],
         props[8],
-        strain_increment,
-        previous_stress_vector,
+        delta_strain,
+        stress_old,
         stress_vector,
-        previous_equivalent_strain,
-        equivalent_strain,
-        previous_plastic_strain,
+        eqp_old,
+        eqp,
+        plastic_old,
         plastic_strain,
-        previous_backstrain_1,
+        backstrain_1_old,
         backstrain_1,
-        previous_backstrain_2,
+        backstrain_2_old,
         backstrain_2,
     )
     trial_state[0, point] = old_state[0, point]
-    trial_state[1, point] = equivalent_strain
+    trial_state[1, point] = eqp
     for k in range(6):
         trial_strain[k, point] = strain_vector[k]
         trial_stress[k, point] = stress_vector[k]
@@ -648,21 +659,21 @@ def _solid_eval_epicp(
     element_count = cells.shape[0]
     width = cells.shape[1]
     point = quadrature * element_count + element
-    displacement_gradient = Tensor3D()
+    grad_u = Tensor3D()
     for local_node in range(width):
-        displacement_gradient += wp.outer(
+        grad_u += wp.outer(
             displacement[cells[element, local_node]],
             grad[element, quadrature, local_node],
         )
     strain_vector = VoigtVector(
-        displacement_gradient[0, 0],
-        displacement_gradient[1, 1],
-        displacement_gradient[2, 2],
-        displacement_gradient[0, 1] + displacement_gradient[1, 0],
-        displacement_gradient[0, 2] + displacement_gradient[2, 0],
-        displacement_gradient[1, 2] + displacement_gradient[2, 1],
+        grad_u[0, 0],
+        grad_u[1, 1],
+        grad_u[2, 2],
+        grad_u[0, 1] + grad_u[1, 0],
+        grad_u[0, 2] + grad_u[2, 0],
+        grad_u[1, 2] + grad_u[2, 1],
     )
-    previous_strain_vector = VoigtVector(
+    strain_old = VoigtVector(
         old_strain[0, point],
         old_strain[1, point],
         old_strain[2, point],
@@ -670,7 +681,7 @@ def _solid_eval_epicp(
         old_strain[4, point],
         old_strain[5, point],
     )
-    previous_stress_vector = VoigtVector(
+    stress_old = VoigtVector(
         old_stress[0, point],
         old_stress[1, point],
         old_stress[2, point],
@@ -678,7 +689,7 @@ def _solid_eval_epicp(
         old_stress[4, point],
         old_stress[5, point],
     )
-    previous_plastic_strain = VoigtVector(
+    plastic_old = VoigtVector(
         old_state[2, point],
         old_state[3, point],
         old_state[4, point],
@@ -688,7 +699,7 @@ def _solid_eval_epicp(
     )
     (
         stress_vector,
-        equivalent_strain,
+        eqp,
         plastic_strain,
         material_tangent,
         total_work,
@@ -697,10 +708,10 @@ def _solid_eval_epicp(
         dissipation,
     ) = epicp_3d_point(
         strain_vector,
-        previous_strain_vector,
-        previous_stress_vector,
+        strain_old,
+        stress_old,
         old_state[1, point],
-        previous_plastic_strain,
+        plastic_old,
         bulk,
         shear,
         yield_stress,
@@ -708,7 +719,7 @@ def _solid_eval_epicp(
         root,
     )
     trial_state[0, point] = old_state[0, point]
-    trial_state[1, point] = equivalent_strain
+    trial_state[1, point] = eqp
     for k in range(6):
         trial_strain[k, point] = strain_vector[k]
         trial_stress[k, point] = stress_vector[k]
@@ -762,15 +773,13 @@ def _solid_eval_eliso(
     element_count = cells.shape[0]
     width = cells.shape[1]
     point = quadrature * element_count + element
-    displacement_gradient = Tensor3D()
+    grad_u = Tensor3D()
     for local_node in range(width):
-        displacement_gradient += wp.outer(
+        grad_u += wp.outer(
             displacement[cells[element, local_node]],
             grad[element, quadrature, local_node],
         )
-    strain = (displacement_gradient + wp.transpose(displacement_gradient)) * Float64(
-        0.5
-    )
+    strain = (grad_u + wp.transpose(grad_u)) * Float64(0.5)
     stress_tensor = isotropic_3d(strain, bulk, shear)
     strain_vector = VoigtVector(
         strain[0, 0],
@@ -836,15 +845,13 @@ def _solid_eval_visco(
     element_count = cells.shape[0]
     width = cells.shape[1]
     point = quadrature * element_count + element
-    displacement_gradient = Tensor3D()
+    grad_u = Tensor3D()
     for local_node in range(width):
-        displacement_gradient += wp.outer(
+        grad_u += wp.outer(
             displacement[cells[element, local_node]],
             grad[element, quadrature, local_node],
         )
-    strain = (displacement_gradient + wp.transpose(displacement_gradient)) * Float64(
-        0.5
-    )
+    strain = (grad_u + wp.transpose(grad_u)) * Float64(0.5)
     stress_tensor = visco_point_update(
         point,
         0,
@@ -885,6 +892,12 @@ def _solid_residual(
     fint_buckets: ScalarArray,
     bad: IndexArray,
 ) -> None:
+    r"""Accumulate squared norms of free residual and full internal force.
+
+    The Newton right-hand side is :math:`r=P(f_\mathrm{ext}-f_\mathrm{int})`.
+    The diagonal mask :math:`P` zeros the prescribed components. The internal
+    force norm still includes reactions.
+    """
     node = int(wp.tid())  # ty: ignore[invalid-argument-type]
     displacement = u_trial[node]
     internal_force_node = internal_force[node]
@@ -932,7 +945,7 @@ def _solid_add_du(
 @kernel
 def _solid_apply_bc_delta(
     previous_displacement: VectorArray,
-    prescribed_displacement: VectorArray,
+    u_bc: VectorArray,
     free: VectorArray,
     u_trial: VectorArray,
     boundary_increment: VectorArray,
@@ -940,7 +953,7 @@ def _solid_apply_bc_delta(
     node = int(wp.tid())  # ty: ignore[invalid-argument-type]
     free_mask = free[node]
     previous = previous_displacement[node]
-    prescribed = prescribed_displacement[node]
+    prescribed = u_bc[node]
     ut0 = previous[0] if free_mask[0] != Float64(0.0) else prescribed[0]
     ut1 = previous[1] if free_mask[1] != Float64(0.0) else prescribed[1]
     ut2 = previous[2] if free_mask[2] != Float64(0.0) else prescribed[2]
@@ -969,15 +982,15 @@ def _solid_grad_hybrid(
     element_count = cells.shape[0]
     width = cells.shape[1]
     point = quadrature * element_count + element
-    displacement_gradient = Tensor3D()
+    grad_u = Tensor3D()
     for local_node in range(width):
-        displacement_gradient += wp.outer(
+        grad_u += wp.outer(
             displacement[cells[element, local_node]],
             grad[element, quadrature, local_node],
         )
     for i in range(3):
         for j in range(3):
-            out_grad[i, j, point] = displacement_gradient[i, j]
+            out_grad[i, j, point] = grad_u[i, j]
 
 
 @kernel

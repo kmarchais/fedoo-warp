@@ -46,13 +46,13 @@ else:
 def _sp_apply_bc(
     displacement: ScalarArray64,
     trial_displacement: ScalarArray64,
-    prescribed_displacement: ScalarArray64,
+    u_bc: ScalarArray64,
     mask64: ScalarArray64,
     has_bc: int,
 ) -> None:
     dof = int(wp.tid())  # ty: ignore[invalid-argument-type]
     if has_bc != 0 and mask64[dof] == Float64(0.0):
-        trial_displacement[dof] = prescribed_displacement[dof]
+        trial_displacement[dof] = u_bc[dof]
     else:
         trial_displacement[dof] = displacement[dof]
 
@@ -70,7 +70,7 @@ def _sp_eval_mat(
     hardening_modulus: Float64,
     is_eliso: int,
     predictor_mode: int,
-    previous_displacement: ScalarArray64,
+    u_old: ScalarArray64,
     trial_displacement: ScalarArray64,
     old_stress: Field64,
     old_state: Field64,
@@ -121,32 +121,24 @@ def _sp_eval_mat(
 
     if predictor_mode == 1:
         if upper == 0:
-            previous_xx = inverse_dx * (
-                previous_displacement[vertex_1] - previous_displacement[vertex_0]
-            )
+            previous_xx = inverse_dx * (u_old[vertex_1] - u_old[vertex_0])
             previous_yy = inverse_dy * (
-                previous_displacement[node_count + vertex_2]
-                - previous_displacement[node_count + vertex_0]
+                u_old[node_count + vertex_2] - u_old[node_count + vertex_0]
             )
             previous_xy = inverse_dy * (
-                previous_displacement[vertex_2] - previous_displacement[vertex_0]
+                u_old[vertex_2] - u_old[vertex_0]
             ) + inverse_dx * (
-                previous_displacement[node_count + vertex_1]
-                - previous_displacement[node_count + vertex_0]
+                u_old[node_count + vertex_1] - u_old[node_count + vertex_0]
             )
         else:
-            previous_xx = inverse_dx * (
-                previous_displacement[vertex_1] - previous_displacement[vertex_2]
-            )
+            previous_xx = inverse_dx * (u_old[vertex_1] - u_old[vertex_2])
             previous_yy = inverse_dy * (
-                previous_displacement[node_count + vertex_1]
-                - previous_displacement[node_count + vertex_0]
+                u_old[node_count + vertex_1] - u_old[node_count + vertex_0]
             )
             previous_xy = inverse_dy * (
-                previous_displacement[vertex_1] - previous_displacement[vertex_0]
+                u_old[vertex_1] - u_old[vertex_0]
             ) + inverse_dx * (
-                previous_displacement[node_count + vertex_1]
-                - previous_displacement[node_count + vertex_2]
+                u_old[node_count + vertex_1] - u_old[node_count + vertex_2]
             )
         increment_xx = strain_xx - previous_xx
         increment_yy = strain_yy - previous_yy
@@ -168,7 +160,7 @@ def _sp_eval_mat(
         elastic_flag[element] = UInt8(1)
         return
 
-    previous_equivalent_strain = old_state[0, element]
+    eqp_old = old_state[0, element]
     (
         equivalent_strain,
         plastic_xx,
@@ -193,7 +185,7 @@ def _sp_eval_mat(
         strain_xx,
         strain_yy,
         shear_strain,
-        previous_equivalent_strain,
+        eqp_old,
         old_state[1, element],
         old_state[2, element],
         old_state[3, element],
@@ -209,7 +201,7 @@ def _sp_eval_mat(
     trial_stress[1, element] = stress_yy
     trial_stress[2, element] = stress_zz
     trial_stress[3, element] = stress_xy
-    if is_eliso != 0 or equivalent_strain == previous_equivalent_strain:
+    if is_eliso != 0 or equivalent_strain == eqp_old:
         elastic_flag[element] = UInt8(1)
     else:
         elastic_flag[element] = UInt8(0)
@@ -1049,7 +1041,7 @@ def _sp_update_work(
     inverse_dx: Float64,
     inverse_dy: Float64,
     hardening_modulus: Float64,
-    previous_displacement: ScalarArray64,
+    u_old: ScalarArray64,
     trial_displacement: ScalarArray64,
     old_stress: Field64,
     trial_stress: Field64,
@@ -1067,62 +1059,38 @@ def _sp_update_work(
         vertex_1 = vertex_0 + 1
         vertex_2 = vertex_0 + nodes_per_side
         increment_xx = inverse_dx * (
-            (trial_displacement[vertex_1] - previous_displacement[vertex_1])
-            - (trial_displacement[vertex_0] - previous_displacement[vertex_0])
+            (trial_displacement[vertex_1] - u_old[vertex_1])
+            - (trial_displacement[vertex_0] - u_old[vertex_0])
         )
         increment_yy = inverse_dy * (
-            (
-                trial_displacement[node_count + vertex_2]
-                - previous_displacement[node_count + vertex_2]
-            )
-            - (
-                trial_displacement[node_count + vertex_0]
-                - previous_displacement[node_count + vertex_0]
-            )
+            (trial_displacement[node_count + vertex_2] - u_old[node_count + vertex_2])
+            - (trial_displacement[node_count + vertex_0] - u_old[node_count + vertex_0])
         )
         increment_xy = inverse_dy * (
-            (trial_displacement[vertex_2] - previous_displacement[vertex_2])
-            - (trial_displacement[vertex_0] - previous_displacement[vertex_0])
+            (trial_displacement[vertex_2] - u_old[vertex_2])
+            - (trial_displacement[vertex_0] - u_old[vertex_0])
         ) + inverse_dx * (
-            (
-                trial_displacement[node_count + vertex_1]
-                - previous_displacement[node_count + vertex_1]
-            )
-            - (
-                trial_displacement[node_count + vertex_0]
-                - previous_displacement[node_count + vertex_0]
-            )
+            (trial_displacement[node_count + vertex_1] - u_old[node_count + vertex_1])
+            - (trial_displacement[node_count + vertex_0] - u_old[node_count + vertex_0])
         )
     else:
         vertex_0 = row * nodes_per_side + column + 1
         vertex_1 = vertex_0 + nodes_per_side
         vertex_2 = vertex_1 - 1
         increment_xx = inverse_dx * (
-            (trial_displacement[vertex_1] - previous_displacement[vertex_1])
-            - (trial_displacement[vertex_2] - previous_displacement[vertex_2])
+            (trial_displacement[vertex_1] - u_old[vertex_1])
+            - (trial_displacement[vertex_2] - u_old[vertex_2])
         )
         increment_yy = inverse_dy * (
-            (
-                trial_displacement[node_count + vertex_1]
-                - previous_displacement[node_count + vertex_1]
-            )
-            - (
-                trial_displacement[node_count + vertex_0]
-                - previous_displacement[node_count + vertex_0]
-            )
+            (trial_displacement[node_count + vertex_1] - u_old[node_count + vertex_1])
+            - (trial_displacement[node_count + vertex_0] - u_old[node_count + vertex_0])
         )
         increment_xy = inverse_dy * (
-            (trial_displacement[vertex_1] - previous_displacement[vertex_1])
-            - (trial_displacement[vertex_0] - previous_displacement[vertex_0])
+            (trial_displacement[vertex_1] - u_old[vertex_1])
+            - (trial_displacement[vertex_0] - u_old[vertex_0])
         ) + inverse_dx * (
-            (
-                trial_displacement[node_count + vertex_1]
-                - previous_displacement[node_count + vertex_1]
-            )
-            - (
-                trial_displacement[node_count + vertex_2]
-                - previous_displacement[node_count + vertex_2]
-            )
+            (trial_displacement[node_count + vertex_1] - u_old[node_count + vertex_1])
+            - (trial_displacement[node_count + vertex_2] - u_old[node_count + vertex_2])
         )
     average_xx = Float64(0.5) * (old_stress[0, element] + trial_stress[0, element])
     average_yy = Float64(0.5) * (old_stress[1, element] + trial_stress[1, element])
@@ -1523,7 +1491,13 @@ def _init_tol_f32(
 
 
 class StructuredWarpPlane:
-    """Use node gathers and captured BPX-CG for a structured Tri3 grid."""
+    r"""Use node gathers and captured BPX-CG for a structured Tri3 grid.
+
+    Each incident triangle contributes :math:`A_e B_e^\mathsf{T}\sigma_e`
+    to its nodes. For a correction :math:`v`, the tangent action uses
+    :math:`A_e B_e^\mathsf{T} C_e B_e v_e`, where :math:`A_e` is area and
+    :math:`B_e` maps displacements to engineering strains.
+    """
 
     def __init__(
         self,
@@ -2352,7 +2326,7 @@ def _up_eval_mat(
     predictor_mode: int,
     triangles: IndexField,
     grad: Field64,
-    previous_displacement: ScalarArray64,
+    u_old: ScalarArray64,
     trial_displacement: ScalarArray64,
     old_stress: Field64,
     old_state: Field64,
@@ -2388,23 +2362,19 @@ def _up_eval_mat(
     # Warp cannot lower set membership in device code.
     # ruff: ignore[repeated-equality-comparison]
     if predictor_mode == 1 or predictor_mode == 2:
-        previous_xx = (
-            dx0 * previous_displacement[n0]
-            + dx1 * previous_displacement[n1]
-            + dx2 * previous_displacement[n2]
-        )
+        previous_xx = dx0 * u_old[n0] + dx1 * u_old[n1] + dx2 * u_old[n2]
         previous_yy = (
-            dy0 * previous_displacement[node_count + n0]
-            + dy1 * previous_displacement[node_count + n1]
-            + dy2 * previous_displacement[node_count + n2]
+            dy0 * u_old[node_count + n0]
+            + dy1 * u_old[node_count + n1]
+            + dy2 * u_old[node_count + n2]
         )
         previous_xy = (
-            dy0 * previous_displacement[n0]
-            + dy1 * previous_displacement[n1]
-            + dy2 * previous_displacement[n2]
-            + dx0 * previous_displacement[node_count + n0]
-            + dx1 * previous_displacement[node_count + n1]
-            + dx2 * previous_displacement[node_count + n2]
+            dy0 * u_old[n0]
+            + dy1 * u_old[n1]
+            + dy2 * u_old[n2]
+            + dx0 * u_old[node_count + n0]
+            + dx1 * u_old[node_count + n1]
+            + dx2 * u_old[node_count + n2]
         )
         increment_xx = strain_xx - previous_xx
         increment_yy = strain_yy - previous_yy
@@ -3029,7 +2999,7 @@ def _up_update_work(
     hardening_modulus: Float64,
     triangles: IndexField,
     grad: Field64,
-    previous_displacement: ScalarArray64,
+    u_old: ScalarArray64,
     trial_displacement: ScalarArray64,
     old_stress: Field64,
     trial_stress: Field64,
@@ -3042,28 +3012,22 @@ def _up_update_work(
     dx0, dx1, dx2 = grad[0, element], grad[1, element], grad[2, element]
     dy0, dy1, dy2 = grad[3, element], grad[4, element], grad[5, element]
     increment_xx = (
-        dx0 * (trial_displacement[n0] - previous_displacement[n0])
-        + dx1 * (trial_displacement[n1] - previous_displacement[n1])
-        + dx2 * (trial_displacement[n2] - previous_displacement[n2])
+        dx0 * (trial_displacement[n0] - u_old[n0])
+        + dx1 * (trial_displacement[n1] - u_old[n1])
+        + dx2 * (trial_displacement[n2] - u_old[n2])
     )
     increment_yy = (
-        dy0
-        * (trial_displacement[node_count + n0] - previous_displacement[node_count + n0])
-        + dy1
-        * (trial_displacement[node_count + n1] - previous_displacement[node_count + n1])
-        + dy2
-        * (trial_displacement[node_count + n2] - previous_displacement[node_count + n2])
+        dy0 * (trial_displacement[node_count + n0] - u_old[node_count + n0])
+        + dy1 * (trial_displacement[node_count + n1] - u_old[node_count + n1])
+        + dy2 * (trial_displacement[node_count + n2] - u_old[node_count + n2])
     )
     increment_xy = (
-        dy0 * (trial_displacement[n0] - previous_displacement[n0])
-        + dy1 * (trial_displacement[n1] - previous_displacement[n1])
-        + dy2 * (trial_displacement[n2] - previous_displacement[n2])
-        + dx0
-        * (trial_displacement[node_count + n0] - previous_displacement[node_count + n0])
-        + dx1
-        * (trial_displacement[node_count + n1] - previous_displacement[node_count + n1])
-        + dx2
-        * (trial_displacement[node_count + n2] - previous_displacement[node_count + n2])
+        dy0 * (trial_displacement[n0] - u_old[n0])
+        + dy1 * (trial_displacement[n1] - u_old[n1])
+        + dy2 * (trial_displacement[n2] - u_old[n2])
+        + dx0 * (trial_displacement[node_count + n0] - u_old[node_count + n0])
+        + dx1 * (trial_displacement[node_count + n1] - u_old[node_count + n1])
+        + dx2 * (trial_displacement[node_count + n2] - u_old[node_count + n2])
     )
     average_xx = Float64(0.5) * (old_stress[0, element] + trial_stress[0, element])
     average_yy = Float64(0.5) * (old_stress[1, element] + trial_stress[1, element])
@@ -3235,7 +3199,13 @@ def _tri3_geometry(
 
 
 class UnstructuredWarpPlane:
-    """FP64 Tri3 PCG with block Jacobi and optional auxiliary-grid correction."""
+    r"""Solve irregular Tri3 meshes in FP64 with preconditioned CG.
+
+    The element strain is :math:`B_e u_e`. Each triangle has constant
+    shape gradients, so :math:`K_e=A_e B_e^\mathsf{T} C_e B_e` for area
+    :math:`A_e` and tangent :math:`C_e`. The preconditioner combines block
+    Jacobi with an optional auxiliary-grid correction.
+    """
 
     def __init__(
         self,

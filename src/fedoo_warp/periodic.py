@@ -297,9 +297,9 @@ def _per_eval_neohc(
     phase = phases[element]
     shear_modulus = phase_props[phase, 0]
     bulk_modulus = phase_props[phase, 1]
-    deformation_gradient = IDENTITY + macro
+    def_grad = IDENTITY + macro
     for local_node in range(width):
-        deformation_gradient += wp.outer(
+        def_grad += wp.outer(
             displacement[cells[element, local_node]],
             grad[element, quadrature, local_node],
         )
@@ -312,7 +312,7 @@ def _per_eval_neohc(
         scaled_shear,
         volumetric_stress,
         trace,
-    ) = neohc_cauchy_and_pk1(shear_modulus, bulk_modulus, deformation_gradient)
+    ) = neohc_cauchy_and_pk1(shear_modulus, bulk_modulus, def_grad)
     if ok == 0:
         wp.atomic_max(failure_flag, 0, 1)
         return
@@ -340,10 +340,7 @@ def _per_eval_neohc(
                             else Float64(0.0)
                         )
                         - (Float64(2.0) * scaled_shear / Float64(3.0))
-                        * (
-                            x * deformation_gradient[k, tensor_column]
-                            + y * deformation_gradient[i, j]
-                        )
+                        * (x * def_grad[k, tensor_column] + y * def_grad[i, j])
                         + c_bulk * x * y
                         - c_iso
                         * inverse_transpose[i, tensor_column]
@@ -381,21 +378,21 @@ def _per_eval_epcha(
     width = cells.shape[1]
     point = quadrature * element_count + element
     phase = phases[element]
-    displacement_gradient = macro
+    grad_u = macro
     for local_node in range(width):
-        displacement_gradient += wp.outer(
+        grad_u += wp.outer(
             displacement[cells[element, local_node]],
             grad[element, quadrature, local_node],
         )
     strain_vector = VoigtVector(
-        displacement_gradient[0, 0],
-        displacement_gradient[1, 1],
-        displacement_gradient[2, 2],
-        displacement_gradient[0, 1] + displacement_gradient[1, 0],
-        displacement_gradient[0, 2] + displacement_gradient[2, 0],
-        displacement_gradient[1, 2] + displacement_gradient[2, 1],
+        grad_u[0, 0],
+        grad_u[1, 1],
+        grad_u[2, 2],
+        grad_u[0, 1] + grad_u[1, 0],
+        grad_u[0, 2] + grad_u[2, 0],
+        grad_u[1, 2] + grad_u[2, 1],
     )
-    previous_strain_vector = VoigtVector(
+    strain_old = VoigtVector(
         old_strain[0, point],
         old_strain[1, point],
         old_strain[2, point],
@@ -403,8 +400,8 @@ def _per_eval_epcha(
         old_strain[4, point],
         old_strain[5, point],
     )
-    strain_increment = strain_vector - previous_strain_vector
-    previous_plastic_strain = VoigtVector(
+    delta_strain = strain_vector - strain_old
+    plastic_old = VoigtVector(
         old_state[2, point],
         old_state[3, point],
         old_state[4, point],
@@ -412,7 +409,7 @@ def _per_eval_epcha(
         old_state[6, point],
         old_state[7, point],
     )
-    previous_backstrain_1 = VoigtVector(
+    backstrain_1_old = VoigtVector(
         old_state[8, point],
         old_state[9, point],
         old_state[10, point],
@@ -420,7 +417,7 @@ def _per_eval_epcha(
         old_state[12, point],
         old_state[13, point],
     )
-    previous_backstrain_2 = VoigtVector(
+    backstrain_2_old = VoigtVector(
         old_state[14, point],
         old_state[15, point],
         old_state[16, point],
@@ -428,15 +425,15 @@ def _per_eval_epcha(
         old_state[18, point],
         old_state[19, point],
     )
-    previous_equivalent_strain = old_state[1, point]
+    eqp_old = old_state[1, point]
     (
         ok,
-        equivalent_strain,
+        eqp,
         plastic_strain,
         backstrain_1,
         backstrain_2,
         stress_vector,
-        plastic_increment,
+        delta_p,
         _den,
         _nv,
     ) = _epcha_primal(
@@ -449,12 +446,12 @@ def _per_eval_epcha(
         phase_props[phase, 7],
         phase_props[phase, 8],
         phase_props[phase, 9],
-        previous_strain_vector,
-        strain_increment,
-        previous_equivalent_strain,
-        previous_plastic_strain,
-        previous_backstrain_1,
-        previous_backstrain_2,
+        strain_old,
+        delta_strain,
+        eqp_old,
+        plastic_old,
+        backstrain_1_old,
+        backstrain_2_old,
     )
     if ok == 0:
         wp.atomic_max(failure_flag, 0, 1)
@@ -469,19 +466,19 @@ def _per_eval_epcha(
         phase_props[phase, 7],
         phase_props[phase, 8],
         phase_props[phase, 9],
-        previous_strain_vector,
-        strain_increment,
-        previous_equivalent_strain,
-        previous_plastic_strain,
-        previous_backstrain_1,
-        previous_backstrain_2,
-        plastic_increment,
+        strain_old,
+        delta_strain,
+        eqp_old,
+        plastic_old,
+        backstrain_1_old,
+        backstrain_2_old,
+        delta_p,
         1,
     )
     if tangent_ok == 0:
         wp.atomic_max(failure_flag, 0, 1)
         return
-    trial_state[1, point] = equivalent_strain
+    trial_state[1, point] = eqp
     point_weight = weight[element, quadrature]
     for k in range(6):
         trial_strain[k, point] = strain_vector[k]
@@ -536,21 +533,21 @@ def _per_eval_epicp(
     width = cells.shape[1]
     point = quadrature * element_count + element
     phase = phases[element]
-    displacement_gradient = macro
+    grad_u = macro
     for local_node in range(width):
-        displacement_gradient += wp.outer(
+        grad_u += wp.outer(
             displacement[cells[element, local_node]],
             grad[element, quadrature, local_node],
         )
     strain_vector = VoigtVector(
-        displacement_gradient[0, 0],
-        displacement_gradient[1, 1],
-        displacement_gradient[2, 2],
-        displacement_gradient[0, 1] + displacement_gradient[1, 0],
-        displacement_gradient[0, 2] + displacement_gradient[2, 0],
-        displacement_gradient[1, 2] + displacement_gradient[2, 1],
+        grad_u[0, 0],
+        grad_u[1, 1],
+        grad_u[2, 2],
+        grad_u[0, 1] + grad_u[1, 0],
+        grad_u[0, 2] + grad_u[2, 0],
+        grad_u[1, 2] + grad_u[2, 1],
     )
-    previous_strain_vector = VoigtVector(
+    strain_old = VoigtVector(
         old_strain[0, point],
         old_strain[1, point],
         old_strain[2, point],
@@ -558,7 +555,7 @@ def _per_eval_epicp(
         old_strain[4, point],
         old_strain[5, point],
     )
-    previous_plastic_strain = VoigtVector(
+    plastic_old = VoigtVector(
         old_state[2, point],
         old_state[3, point],
         old_state[4, point],
@@ -573,7 +570,7 @@ def _per_eval_epicp(
     shear = young / (Float64(2.0) * (Float64(1.0) + nu))
     (
         stress_vector,
-        equivalent_strain,
+        eqp,
         plastic_strain,
         material_tangent,
         _w0,
@@ -582,17 +579,17 @@ def _per_eval_epicp(
         _w3,
     ) = epicp_3d_point(
         strain_vector,
-        previous_strain_vector,
+        strain_old,
         zero,
         old_state[1, point],
-        previous_plastic_strain,
+        plastic_old,
         bulk,
         shear,
         phase_props[phase, 3],
         phase_props[phase, 4],
         phase_props[phase, 5] == Float64(0.5),
     )
-    trial_state[1, point] = equivalent_strain
+    trial_state[1, point] = eqp
     point_weight = weight[element, quadrature]
     for k in range(6):
         trial_strain[k, point] = strain_vector[k]
@@ -652,15 +649,13 @@ def _per_eval_visco(
     element_count = cells.shape[0]
     width = cells.shape[1]
     point = quadrature * element_count + element
-    displacement_gradient = macro
+    grad_u = macro
     for local_node in range(width):
-        displacement_gradient += wp.outer(
+        grad_u += wp.outer(
             displacement[cells[element, local_node]],
             grad[element, quadrature, local_node],
         )
-    strain = (displacement_gradient + wp.transpose(displacement_gradient)) * Float64(
-        0.5
-    )
+    strain = (grad_u + wp.transpose(grad_u)) * Float64(0.5)
     stress_tensor = visco_point_update(
         point,
         phases[element] * (ev_old.shape[1] + 1),
@@ -849,7 +844,17 @@ def periodic_rve_solve(
     multigrid: bool = False,
     device: str = "cuda:0",
 ) -> dict[str, Any]:
-    """Solve a nonlinear periodic cell for a history of macroscopic gradients.
+    r"""Solve a nonlinear periodic cell for a history of macroscopic gradients.
+
+    For a prescribed displacement gradient :math:`\bar H`, opposite faces
+    share the same fluctuation :math:`\tilde u`,
+
+    .. math::
+
+        u(X)=\bar H X+\tilde u(X),\qquad
+        F=I+\bar H+\nabla_X\tilde u.
+
+    Small-strain laws use the symmetric part of :math:`F-I`.
 
     Supports ``NEOHC`` (finite strain), ``EPCHA`` (Chaboche plasticity), ``EPICP``
     (J2 plasticity), ``ZENER_closed`` and ``PRONK_closed`` on ``hex8``, ``hex20``,
