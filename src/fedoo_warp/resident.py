@@ -48,16 +48,16 @@ class _ResidentAssembly(AssemblyBase):
         return getattr(self.source, name)
 
     def initialize(self, pb):
-        a = self.source
-        a.weakform.initialize(a, pb)
+        assembly = self.source
+        assembly.weakform.initialize(assembly, pb)
         # A zero placeholder would give incorrect output after a nonzero step.
-        a.sv.pop("DispGradient", None)
-        a.sv = _Fields(a.sv)
+        assembly.sv.pop("DispGradient", None)
+        assembly.sv = _Fields(assembly.sv)
         for label, component in getattr(
-            a.weakform.constitutivelaw, "statev_label", {}
+            assembly.weakform.constitutivelaw, "statev_label", {}
         ).items():
-            a.sv_component[label] = ("Statev", component)
-        a.sv_start = _Fields(a.sv.data)
+            assembly.sv_component[label] = ("Statev", component)
+        assembly.sv_start = _Fields(assembly.sv.data)
 
     def assemble_global_mat(self, compute="all"):
         raise RuntimeError("The resident solver has no assembled host stiffness")
@@ -68,17 +68,17 @@ class _ResidentAssembly(AssemblyBase):
         for view in self.views:
             view.detach()
         self.views.clear()
-        u, count = self.trial(problem, limit, tolerance)
-        self.pending = u is not None
-        return u, count
+        displacement, count = self.trial(problem, limit, tolerance)
+        self.pending = displacement is not None
+        return displacement, count
 
     def update(self, pb, compute="all"):
         if not self.pending or compute != "vector":
             raise RuntimeError(
                 "Resident updates require a trial and vector-only assembly"
             )
-        eng = self.trial.backend.engine
-        forces = eng.download_fint() if self.plane else eng.download_fint_flat()
+        engine = self.trial.backend.engine
+        forces = engine.download_fint() if self.plane else engine.download_fint_flat()
         if forces.shape != self.committed.shape or not np.isfinite(forces).all():
             raise ValueError("Invalid trial internal forces")
         self.global_vector = -forces
@@ -93,15 +93,15 @@ class _ResidentAssembly(AssemblyBase):
         return StressTensorList(stress)
 
     def _strain(self):
-        eng = self.trial.backend.engine
+        engine = self.trial.backend.engine
         return StrainTensorList(
-            eng.download_strain6() if self.plane else eng.download_strain()
+            engine.download_strain6() if self.plane else engine.download_strain()
         )
 
     def _state(self):
         backend = self.trial.backend
-        eng = backend.engine
-        view = DeviceStatev(backend.n_elem, eng.download_p, eng.download_state5)
+        engine = backend.engine
+        view = DeviceStatev(backend.n_elem, engine.download_p, engine.download_state5)
         self.views.add(view)
         return view
 
@@ -112,19 +112,19 @@ class _ResidentAssembly(AssemblyBase):
         if not self.pending or self.global_vector is None:
             raise RuntimeError("No resident trial to commit")
         backend = self.trial.backend
-        eng = backend.engine
+        engine = backend.engine
         fields = {"Stress": partial(self._stress), "Strain": partial(self._strain)}
         if self.plane:
             if not backend.is_eliso:
                 fields["Statev"] = partial(self._state)
         else:
             if backend.law_name != "ELISO":
-                fields["Statev"] = partial(eng.download_statev)
+                fields["Statev"] = partial(engine.download_statev)
             if backend.law_name == "NEOHC":
-                fields["F"] = partial(eng.download_F)
+                fields["F"] = partial(engine.download_F)
                 fields["PK2"] = partial(self._pk2)
         if "Statev" in fields:
-            fields["Wm"] = partial(eng.download_wm)
+            fields["Wm"] = partial(engine.download_wm)
         self.trial.commit(problem)
         self.source.sv.update(fields)
         self.source.sv_start.update(fields)

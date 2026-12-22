@@ -69,13 +69,13 @@ class DeviceStatev:
 
     def _materialize(self) -> np.ndarray:
         if self._full is None:
-            s5 = self._load_state5()
-            out = np.empty(self.shape, dtype=np.float64)
-            out[0] = 0.0
-            out[1:6] = s5
-            out[6:] = 0.0
-            self._full = out
-            self._p = out[1]
+            plastic_state = self._load_state5()
+            state_variables = np.empty(self.shape, dtype=np.float64)
+            state_variables[0] = 0.0
+            state_variables[1:6] = plastic_state
+            state_variables[6:] = 0.0
+            self._full = state_variables
+            self._p = state_variables[1]
         return self._full
 
     def detach(self) -> None:
@@ -111,9 +111,9 @@ def _detect_regular_tri3_grid(mesh) -> tuple[int, float, float] | None:
     side = isqrt(n_nodes)
     if side < 3 or side * side != n_nodes or ((side - 1) & (side - 2)) != 0:
         return None
-    s = side - 1
+    cells_per_side = side - 1
     elems = np.asarray(mesh.elements)
-    if elems.shape != (2 * s * s, 3):
+    if elems.shape != (2 * cells_per_side * cells_per_side, 3):
         return None
     coords = nodes.reshape(side, side, 2)
     x0, x1 = float(coords[0, 0, 0]), float(coords[0, -1, 0])
@@ -129,15 +129,15 @@ def _detect_regular_tri3_grid(mesh) -> tuple[int, float, float] | None:
     ):
         return None
     # Verify connectivity in-place without allocating a giant copy
-    ids = np.arange(n_nodes, dtype=elems.dtype).reshape(side, side)
-    e4 = elems.reshape(s, 2, s, 3)
+    node_ids = np.arange(n_nodes, dtype=elems.dtype).reshape(side, side)
+    cell_nodes = elems.reshape(cells_per_side, 2, cells_per_side, 3)
     if not (
-        np.array_equal(e4[:, 0, :, 0], ids[:-1, :-1])
-        and np.array_equal(e4[:, 0, :, 1], ids[:-1, 1:])
-        and np.array_equal(e4[:, 0, :, 2], ids[1:, :-1])
-        and np.array_equal(e4[:, 1, :, 0], ids[:-1, 1:])
-        and np.array_equal(e4[:, 1, :, 1], ids[1:, 1:])
-        and np.array_equal(e4[:, 1, :, 2], ids[1:, :-1])
+        np.array_equal(cell_nodes[:, 0, :, 0], node_ids[:-1, :-1])
+        and np.array_equal(cell_nodes[:, 0, :, 1], node_ids[:-1, 1:])
+        and np.array_equal(cell_nodes[:, 0, :, 2], node_ids[1:, :-1])
+        and np.array_equal(cell_nodes[:, 1, :, 0], node_ids[:-1, 1:])
+        and np.array_equal(cell_nodes[:, 1, :, 1], node_ids[1:, 1:])
+        and np.array_equal(cell_nodes[:, 1, :, 2], node_ids[1:, :-1])
     ):
         return None
     return side, lx, ly
@@ -154,10 +154,10 @@ def _extract_plane_material(
         return True, law.scale, 0.0, 0.0, 0.0
 
     if isinstance(law, fd.constitutivelaw.ElasticIsotrop):
-        e = float(law.E)
-        nu = float(law.nu)
-        if e > 0.0 and -1.0 < nu < 0.5:
-            return True, e, nu, 0.0, 0.0
+        young_modulus = float(law.E)
+        poisson_ratio = float(law.nu)
+        if young_modulus > 0.0 and -1.0 < poisson_ratio < 0.5:
+            return True, young_modulus, poisson_ratio, 0.0, 0.0
         return None
 
     name = getattr(law, "umat_name", None)
@@ -166,9 +166,9 @@ def _extract_plane_material(
         if props.ndim == 2 and props.shape[1] == 1:
             props = props[:, 0]
         if props.ndim == 1 and len(props) >= 2 and (len(props) == 2 or props[2] == 0.0):
-            e, nu = float(props[0]), float(props[1])
-            if e > 0.0 and -1.0 < nu < 0.5:
-                return True, e, nu, 0.0, 0.0
+            young_modulus, poisson_ratio = float(props[0]), float(props[1])
+            if young_modulus > 0.0 and -1.0 < poisson_ratio < 0.5:
+                return True, young_modulus, poisson_ratio, 0.0, 0.0
         return None
 
     if name != "EPICP":
@@ -178,14 +178,21 @@ def _extract_plane_material(
         props = props[:, 0]
     if props.ndim != 1 or len(props) != 6 or not np.isfinite(props).all():
         return None
-    young, poisson, alpha, sy, h, m = [float(v) for v in props]
+    young, poisson, alpha, yield_stress, hardening_modulus, exponent = [
+        float(value) for value in props
+    ]
     if (
         alpha != 0.0
-        or m != 1.0
-        or not (young > 0.0 and -1.0 < poisson < 0.5 and sy > 0.0 and h >= 0.0)
+        or exponent != 1.0
+        or not (
+            young > 0.0
+            and -1.0 < poisson < 0.5
+            and yield_stress > 0.0
+            and hardening_modulus >= 0.0
+        )
     ):
         return None
-    return False, young, poisson, sy, h
+    return False, young, poisson, yield_stress, hardening_modulus
 
 
 def _extract_solid_material(law, nlgeom: Any) -> tuple[str, np.ndarray] | None:
@@ -195,10 +202,10 @@ def _extract_solid_material(law, nlgeom: Any) -> tuple[str, np.ndarray] | None:
     if isinstance(law, fd.constitutivelaw.ElasticIsotrop):
         if nlgeom:
             return None
-        e = float(law.E)
-        nu = float(law.nu)
-        if e > 0.0 and -1.0 < nu < 0.5:
-            return "ELISO", np.array([e, nu], dtype=np.float64)
+        young_modulus = float(law.E)
+        poisson_ratio = float(law.nu)
+        if young_modulus > 0.0 and -1.0 < poisson_ratio < 0.5:
+            return "ELISO", np.array([young_modulus, poisson_ratio], dtype=np.float64)
         return None
 
     name = getattr(law, "umat_name", None)
@@ -315,12 +322,12 @@ class WarpPlaneExecutionBackend:
             raise ValueError(
                 "WarpPlaneExecutionBackend does not support rotated local frames"
             )
-        mat = _extract_plane_material(law)
-        if mat is None:
+        material_data = _extract_plane_material(law)
+        if material_data is None:
             raise ValueError(
                 "Unsupported 2D plane constitutive law for resident Warp backend"
             )
-        self.is_eliso, young, poisson, sy, h = mat
+        self.is_eliso, young, poisson, yield_stress, hardening_modulus = material_data
 
         self.n_nodes = self.mesh.n_nodes
         self.n_dof = 2 * self.n_nodes
@@ -337,8 +344,8 @@ class WarpPlaneExecutionBackend:
                 ly,
                 young,
                 poisson,
-                sy,
-                h,
+                yield_stress,
+                hardening_modulus,
                 fixed,
                 is_eliso=self.is_eliso,
                 device=device,
@@ -350,8 +357,8 @@ class WarpPlaneExecutionBackend:
                 self.mesh.elements,
                 young,
                 poisson,
-                sy,
-                h,
+                yield_stress,
+                hardening_modulus,
                 fixed,
                 is_eliso=self.is_eliso,
                 device=device,
@@ -405,26 +412,32 @@ class WarpPlaneExecutionBackend:
         if not self.structured:
             return None
         if self._base_force is None:
-            idx = int(np.argmax(np.abs(f_ext)))
-            if f_ext[idx] != 0.0:
+            force_index = int(np.argmax(np.abs(f_ext)))
+            if f_ext[force_index] != 0.0:
                 self._base_force = np.ascontiguousarray(f_ext, dtype=np.float64).copy()
                 self._base_force_norm2 = float(
                     np.dot(self._base_force, self._base_force)
                 )
-                self._base_force_idx = idx
+                self._base_force_idx = force_index
                 self.engine.set_base_force(self._base_force)
                 return 1.0
             return None
-        s = float(f_ext[self._base_force_idx] / self._base_force[self._base_force_idx])
-        if s == 0.0:
+        load_scale = float(
+            f_ext[self._base_force_idx] / self._base_force[self._base_force_idx]
+        )
+        if load_scale == 0.0:
             if not np.any(f_ext):
                 return 0.0
             return None
         f_norm2 = float(np.dot(f_ext, f_ext))
         cross = float(np.dot(f_ext, self._base_force))
-        diff2 = f_norm2 - 2.0 * s * cross + (s * s) * self._base_force_norm2
+        diff2 = (
+            f_norm2
+            - 2.0 * load_scale * cross
+            + (load_scale * load_scale) * self._base_force_norm2
+        )
         if diff2 <= (1e-22) * max(f_norm2, 1.0):
-            return s
+            return load_scale
         return None
 
     def initialize(self, pb: Any) -> None:
@@ -434,35 +447,37 @@ class WarpPlaneExecutionBackend:
     def _publish_lazy_state(self, pb: Any) -> None:
         from fedoo.util.voigt_tensors import StrainTensorList, StressTensorList
 
-        a = pb.assembly
-        eng = self.engine
-        ne = self.n_elem
+        assembly = pb.assembly
+        engine = self.engine
+        element_count = self.n_elem
 
         def load_stress():
-            out = np.empty((6, ne), dtype=np.float64)
-            eng.download_stress6_into(out)
-            return StressTensorList(out)
+            result = np.empty((6, element_count), dtype=np.float64)
+            engine.download_stress6_into(result)
+            return StressTensorList(result)
 
         def load_strain():
-            return StrainTensorList(eng.download_strain6())
+            return StrainTensorList(engine.download_strain6())
 
         def load_wm():
-            return eng.download_wm()
+            return engine.download_wm()
 
         def load_d():
-            return -eng.download_fint()
+            return -engine.download_fint()
 
-        a.sv.set_lazy("Stress", load_stress)
-        a.sv.set_lazy("Strain", load_strain)
+        assembly.sv.set_lazy("Stress", load_stress)
+        assembly.sv.set_lazy("Strain", load_strain)
         if not self.is_eliso:
 
             def load_statev():
-                dsv = DeviceStatev(ne, eng.download_p, eng.download_state5)
-                self._live_statevs.append(weakref.ref(dsv))
-                return dsv
+                device_state = DeviceStatev(
+                    element_count, engine.download_p, engine.download_state5
+                )
+                self._live_statevs.append(weakref.ref(device_state))
+                return device_state
 
-            a.sv.set_lazy("Statev", load_statev)
-            a.sv.set_lazy("Wm", load_wm)
+            assembly.sv.set_lazy("Statev", load_statev)
+            assembly.sv.set_lazy("Wm", load_wm)
         pb._set_lazy_D(load_d)
 
     def solve_increment(self, pb: Any, max_subiter: int, tol_nr: float) -> StepResult:
@@ -474,41 +489,41 @@ class WarpPlaneExecutionBackend:
         scale = self._detect_proportional_scale(f_ext)
 
         slave = pb._dof_slave
-        u_bc: np.ndarray | None = None
+        prescribed_displacement: np.ndarray | None = None
         if len(slave) and np.any(pb._Xbc[slave] != 0.0):
             if self._u_committed_host is None:
                 self._u_committed_host = self.engine.download_u()
-            u_bc = self._u_committed_host.copy()
-            u_bc[slave] += pb._Xbc[slave]
+            prescribed_displacement = self._u_committed_host.copy()
+            prescribed_displacement[slave] += pb._Xbc[slave]
 
         if self.structured:
-            conv, n_iter, cg_it, err = self.engine.advance(
+            converged, n_iter, cg_it, residual_error = self.engine.advance(
                 ext_force=None if scale is not None else f_ext,
-                u_bc=u_bc,
+                u_bc=prescribed_displacement,
                 scale=scale,
                 tol_nr=tol_nr,
                 max_subiter=max_subiter,
                 cg_rtol=self.cg_rtol,
             )
         else:
-            conv, n_iter, cg_it, err = self.engine.advance(
+            converged, n_iter, cg_it, residual_error = self.engine.advance(
                 ext_force=f_ext,
-                u_bc=u_bc,
+                u_bc=prescribed_displacement,
                 tol_nr=tol_nr,
                 max_subiter=max_subiter,
                 cg_rtol=self.cg_rtol,
             )
         self.total_cg_iterations += cg_it
-        if not conv:
-            return StepResult(None, n_iter, False, err, False, False)
+        if not converged:
+            return StepResult(None, n_iter, False, residual_error, False, False)
 
         if self.verify_cpu:
             total_u = self.engine.download_u()
-            return StepResult(total_u, n_iter, True, err, False, False)
+            return StepResult(total_u, n_iter, True, residual_error, False, False)
 
         self._publish_lazy_state(pb)
         pb._set_lazy_displacement(self.engine.download_u)
-        return StepResult(None, n_iter, True, err, True, True)
+        return StepResult(None, n_iter, True, residual_error, True, True)
 
     def commit(self, pb: Any) -> None:
         self._detach_live_statevs()
@@ -584,15 +599,15 @@ class WarpHybridPlaneBackend:
         return None
 
     def _extract_c6(self, tangent) -> np.ndarray:
-        t = np.asarray(tangent, dtype=np.float64)
-        if t.shape == (6, 6):
-            vals = t[[0, 0, 0, 1, 1, 3], [0, 1, 3, 1, 3, 3]]
-            return np.repeat(vals[:, None], self.n_elem, axis=1)
-        if t.strides[2] == 0:
-            vals = t[[0, 0, 0, 1, 1, 3], [0, 1, 3, 1, 3, 3], 0]
-            return np.repeat(vals[:, None], self.n_elem, axis=1)
+        tangent_array = np.asarray(tangent, dtype=np.float64)
+        if tangent_array.shape == (6, 6):
+            entries = tangent_array[[0, 0, 0, 1, 1, 3], [0, 1, 3, 1, 3, 3]]
+            return np.repeat(entries[:, None], self.n_elem, axis=1)
+        if tangent_array.strides[2] == 0:
+            entries = tangent_array[[0, 0, 0, 1, 1, 3], [0, 1, 3, 1, 3, 3], 0]
+            return np.repeat(entries[:, None], self.n_elem, axis=1)
         return np.ascontiguousarray(
-            t[[0, 0, 0, 1, 1, 3], [0, 1, 3, 1, 3, 3]], dtype=np.float64
+            tangent_array[[0, 0, 0, 1, 1, 3], [0, 1, 3, 1, 3, 3]], dtype=np.float64
         )
 
     def gradient(self, assembly, displacement):
@@ -609,8 +624,8 @@ class WarpHybridPlaneBackend:
         stress = np.asarray(assembly.sv["Stress"], dtype=np.float64)
         if stress.shape != (6, self.n_elem):
             return None
-        s3 = np.ascontiguousarray(stress[[0, 1, 3]], dtype=np.float64)
-        return -self.engine.hybrid_vector(s3)
+        plane_stress = np.ascontiguousarray(stress[[0, 1, 3]], dtype=np.float64)
+        return -self.engine.hybrid_vector(plane_stress)
 
     def operator(self, assembly):
         if assembly._nlgeom or assembly.mesh_change or assembly.mat_lumping:
@@ -618,25 +633,41 @@ class WarpHybridPlaneBackend:
         if self.problem._MFext is not None or _problem_has_mpc(self.problem):
             # Let Fedoo handle arbitrary MPCs through standard sparse elimination
             return None
-        c6 = self._extract_c6(assembly.sv["TangentMatrix"])
-        eng = self.engine
+        packed_tangent = self._extract_c6(assembly.sv["TangentMatrix"])
+        engine = self.engine
         n_dof = self.n_dof
 
         def apply(u):
             if not np.any(u):
                 return np.zeros(n_dof, dtype=np.float64)
-            g = eng.hybrid_grad(np.asarray(u, dtype=np.float64))
-            ex, ey, gam = g[0, 0], g[1, 1], g[0, 1] + g[1, 0]
-            s3 = np.empty((3, self.n_elem), dtype=np.float64)
-            s3[0] = c6[0] * ex + c6[1] * ey + c6[2] * gam
-            s3[1] = c6[1] * ex + c6[3] * ey + c6[4] * gam
-            s3[2] = c6[2] * ex + c6[4] * ey + c6[5] * gam
-            return eng.hybrid_vector(s3)
+            gradient = engine.hybrid_grad(np.asarray(u, dtype=np.float64))
+            strain_xx, strain_yy, shear_strain = (
+                gradient[0, 0],
+                gradient[1, 1],
+                gradient[0, 1] + gradient[1, 0],
+            )
+            plane_stress = np.empty((3, self.n_elem), dtype=np.float64)
+            plane_stress[0] = (
+                packed_tangent[0] * strain_xx
+                + packed_tangent[1] * strain_yy
+                + packed_tangent[2] * shear_strain
+            )
+            plane_stress[1] = (
+                packed_tangent[1] * strain_xx
+                + packed_tangent[3] * strain_yy
+                + packed_tangent[4] * shear_strain
+            )
+            plane_stress[2] = (
+                packed_tangent[2] * strain_xx
+                + packed_tangent[4] * strain_yy
+                + packed_tangent[5] * shear_strain
+            )
+            return engine.hybrid_vector(plane_stress)
 
         class _WarpPlaneOp(LinearOperator):
             def __init__(self):
                 super().__init__(dtype=np.dtype(np.float64), shape=(n_dof, n_dof))
-                self._warp_c6 = c6
+                self._warp_c6 = packed_tangent
 
             def _matvec(self, x):
                 return apply(x)
@@ -651,13 +682,13 @@ class WarpHybridPlaneBackend:
             from scipy.sparse.linalg import spsolve
 
             return spsolve(matrix, rhs)
-        c6 = getattr(self.problem.get_A(), "_warp_c6", None)
-        if c6 is None:
+        packed_tangent = getattr(self.problem.get_A(), "_warp_c6", None)
+        if packed_tangent is None:
             from scipy.sparse.linalg import spsolve
 
             return spsolve(matrix, rhs)
-        pb = self.problem
-        slave = pb._dof_slave
+        problem = self.problem
+        slave = problem._dof_slave
         if self._last_slave is not slave:
             self._fixed_mask.fill(False)
             if len(slave):
@@ -665,9 +696,9 @@ class WarpHybridPlaneBackend:
             self.engine.set_mask(self._fixed_mask)
             self._last_slave = slave
         rhs_full = np.zeros(self.n_dof, dtype=np.float64)
-        rhs_full[pb._dof_free] = rhs
-        x_full = self.engine.hybrid_solve(c6, rhs_full, rtol=self.rtol)
-        return x_full[pb._dof_free]
+        rhs_full[problem._dof_free] = rhs
+        x_full = self.engine.hybrid_solve(packed_tangent, rhs_full, rtol=self.rtol)
+        return x_full[problem._dof_free]
 
 
 class WarpSolidExecutionBackend:
@@ -705,12 +736,14 @@ class WarpSolidExecutionBackend:
             raise ValueError(
                 "WarpSolidExecutionBackend does not support rotated local frames"
             )
-        mat = _extract_solid_material(law, _effective_nlgeom(problem, self.assembly))
-        if mat is None:
+        material_data = _extract_solid_material(
+            law, _effective_nlgeom(problem, self.assembly)
+        )
+        if material_data is None:
             raise ValueError(
                 "Unsupported 3D constitutive law for resident Warp backend"
             )
-        self.law_name, props = mat
+        self.law_name, props = material_data
         _check_solid_quadrature(self.assembly)
         self.n_nodes = self.mesh.n_nodes
         self.n_dof = 3 * self.n_nodes
@@ -731,43 +764,51 @@ class WarpSolidExecutionBackend:
     def _publish_lazy_state(self, pb: Any) -> None:
         from fedoo.util.voigt_tensors import StrainTensorList, StressTensorList
 
-        a = pb.assembly
-        eng = self.engine
+        assembly = pb.assembly
+        engine = self.engine
 
-        a.sv.set_lazy("Stress", lambda: StressTensorList(eng.download_stress()))
-        a.sv.set_lazy("Strain", lambda: StrainTensorList(eng.download_strain()))
-        a.sv.set_lazy("Wm", eng.download_wm)
+        assembly.sv.set_lazy(
+            "Stress", lambda: StressTensorList(engine.download_stress())
+        )
+        assembly.sv.set_lazy(
+            "Strain", lambda: StrainTensorList(engine.download_strain())
+        )
+        assembly.sv.set_lazy("Wm", engine.download_wm)
         if self.law_name != "ELISO":
-            a.sv.set_lazy("Statev", eng.download_statev)
+            assembly.sv.set_lazy("Statev", engine.download_statev)
         if self.law_name == "NEOHC":
-            a.sv.set_lazy("F", eng.download_F)
+            assembly.sv.set_lazy("F", engine.download_F)
 
             def load_pk2():
-                s = eng.download_stress()
-                F = eng.download_F()  # (3, 3, n_gp)
-                n_gp = F.shape[2]
-                Fm = np.transpose(F, (2, 0, 1))
-                J = np.linalg.det(Fm)
-                Finv = np.linalg.inv(Fm)
-                sig = np.zeros((n_gp, 3, 3), dtype=np.float64)
-                sig[:, 0, 0] = s[0]
-                sig[:, 1, 1] = s[1]
-                sig[:, 2, 2] = s[2]
-                sig[:, 0, 1] = sig[:, 1, 0] = s[3]
-                sig[:, 0, 2] = sig[:, 2, 0] = s[4]
-                sig[:, 1, 2] = sig[:, 2, 1] = s[5]
-                pk2 = J[:, None, None] * (Finv @ sig @ np.swapaxes(Finv, -1, -2))
-                out = np.empty((6, n_gp), dtype=np.float64)
-                out[0] = pk2[:, 0, 0]
-                out[1] = pk2[:, 1, 1]
-                out[2] = pk2[:, 2, 2]
-                out[3] = pk2[:, 0, 1]
-                out[4] = pk2[:, 0, 2]
-                out[5] = pk2[:, 1, 2]
-                return StressTensorList(out)
+                cauchy_stress = engine.download_stress()
+                deformation_gradient = engine.download_F()  # (3, 3, n_gp)
+                n_gp = deformation_gradient.shape[2]
+                gradients_by_point = np.transpose(deformation_gradient, (2, 0, 1))
+                jacobians = np.linalg.det(gradients_by_point)
+                inverse_gradients = np.linalg.inv(gradients_by_point)
+                stress_tensors = np.zeros((n_gp, 3, 3), dtype=np.float64)
+                stress_tensors[:, 0, 0] = cauchy_stress[0]
+                stress_tensors[:, 1, 1] = cauchy_stress[1]
+                stress_tensors[:, 2, 2] = cauchy_stress[2]
+                stress_tensors[:, 0, 1] = stress_tensors[:, 1, 0] = cauchy_stress[3]
+                stress_tensors[:, 0, 2] = stress_tensors[:, 2, 0] = cauchy_stress[4]
+                stress_tensors[:, 1, 2] = stress_tensors[:, 2, 1] = cauchy_stress[5]
+                second_piola = jacobians[:, None, None] * (
+                    inverse_gradients
+                    @ stress_tensors
+                    @ np.swapaxes(inverse_gradients, -1, -2)
+                )
+                result = np.empty((6, n_gp), dtype=np.float64)
+                result[0] = second_piola[:, 0, 0]
+                result[1] = second_piola[:, 1, 1]
+                result[2] = second_piola[:, 2, 2]
+                result[3] = second_piola[:, 0, 1]
+                result[4] = second_piola[:, 0, 2]
+                result[5] = second_piola[:, 1, 2]
+                return StressTensorList(result)
 
-            a.sv.set_lazy("PK2", load_pk2)
-        pb._set_lazy_D(lambda: -eng.download_fint_flat())
+            assembly.sv.set_lazy("PK2", load_pk2)
+        pb._set_lazy_D(lambda: -engine.download_fint_flat())
 
     def solve_increment(self, pb: Any, max_subiter: int, tol_nr: float) -> StepResult:
         if pb._MFext is not None:
@@ -778,14 +819,14 @@ class WarpSolidExecutionBackend:
             self._fixed_mask[slave] = True
         if self._u_committed_host is None:
             self._u_committed_host = self.engine.download_u_flat()
-        u_bc = self._u_committed_host.copy()
+        prescribed_displacement = self._u_committed_host.copy()
         if len(slave):
-            u_bc[slave] += pb._Xbc[slave]
+            prescribed_displacement[slave] += pb._Xbc[slave]
         f_ext = np.asarray(pb.get_B(), dtype=np.float64)
 
-        conv, n_iter, err = self.engine.advance(
+        converged, n_iter, residual_error = self.engine.advance(
             fixed_dof=self._fixed_mask,
-            u_bc_flat=u_bc,
+            u_bc_flat=prescribed_displacement,
             ext_force_flat=f_ext,
             dt=float(pb.dtime),
             tol_nr=tol_nr,
@@ -794,15 +835,20 @@ class WarpSolidExecutionBackend:
             ),
             max_subiter=max_subiter,
         )
-        if not conv:
-            return StepResult(None, n_iter, False, err, False, False)
+        if not converged:
+            return StepResult(None, n_iter, False, residual_error, False, False)
         if self.verify_cpu:
             return StepResult(
-                self.engine.download_u_flat(), n_iter, True, err, False, False
+                self.engine.download_u_flat(),
+                n_iter,
+                True,
+                residual_error,
+                False,
+                False,
             )
         self._publish_lazy_state(pb)
         pb._set_lazy_displacement(self.engine.download_u_flat)
-        return StepResult(None, n_iter, True, err, True, True)
+        return StepResult(None, n_iter, True, residual_error, True, True)
 
     def commit(self, pb: Any) -> None:
         self.engine.commit()
@@ -869,29 +915,33 @@ class WarpHybridSolidBackend:
             return None
         if self.problem._MFext is not None or _problem_has_mpc(self.problem):
             return None
-        tang = assembly.sv["TangentMatrix"]
+        material_tangent = assembly.sv["TangentMatrix"]
         n_dof = self.n_dof
-        eng = self.engine
+        engine = self.engine
 
         def apply(u):
             if not np.any(u):
                 return np.zeros(n_dof, dtype=np.float64)
-            g = eng.hybrid_grad(np.asarray(u, dtype=np.float64))
-            e = np.empty((6, eng.n_gp), dtype=np.float64)
-            e[0] = g[0, 0]
-            e[1] = g[1, 1]
-            e[2] = g[2, 2]
-            e[3] = g[0, 1] + g[1, 0]
-            e[4] = g[0, 2] + g[2, 0]
-            e[5] = g[1, 2] + g[2, 1]
-            t = np.asarray(tang, dtype=np.float64)
-            s = np.einsum("ijg,jg->ig", t, e) if t.ndim == 3 else t @ e
-            return eng.hybrid_vector(s)
+            gradient = engine.hybrid_grad(np.asarray(u, dtype=np.float64))
+            strain = np.empty((6, engine.n_gp), dtype=np.float64)
+            strain[0] = gradient[0, 0]
+            strain[1] = gradient[1, 1]
+            strain[2] = gradient[2, 2]
+            strain[3] = gradient[0, 1] + gradient[1, 0]
+            strain[4] = gradient[0, 2] + gradient[2, 0]
+            strain[5] = gradient[1, 2] + gradient[2, 1]
+            tangent = np.asarray(material_tangent, dtype=np.float64)
+            stress = (
+                np.einsum("ijg,jg->ig", tangent, strain)
+                if tangent.ndim == 3
+                else tangent @ strain
+            )
+            return engine.hybrid_vector(stress)
 
         class _WarpSolidOp(LinearOperator):
             def __init__(self):
                 super().__init__(dtype=np.dtype(np.float64), shape=(n_dof, n_dof))
-                self._warp_t6 = tang
+                self._warp_t6 = material_tangent
 
             def _matvec(self, x):
                 return apply(x)
@@ -906,21 +956,21 @@ class WarpHybridSolidBackend:
             from scipy.sparse.linalg import spsolve
 
             return spsolve(matrix, rhs)
-        t6 = getattr(self.problem.get_A(), "_warp_t6", None)
-        if t6 is None:
+        material_tangent = getattr(self.problem.get_A(), "_warp_t6", None)
+        if material_tangent is None:
             from scipy.sparse.linalg import spsolve
 
             return spsolve(matrix, rhs)
-        pb = self.problem
+        problem = self.problem
         self._fixed_mask.fill(False)
-        if len(pb._dof_slave):
-            self._fixed_mask[pb._dof_slave] = True
+        if len(problem._dof_slave):
+            self._fixed_mask[problem._dof_slave] = True
         rhs_full = np.zeros(self.n_dof, dtype=np.float64)
-        rhs_full[pb._dof_free] = rhs
+        rhs_full[problem._dof_free] = rhs
         x_full = self.engine.hybrid_solve(
-            t6, self._fixed_mask, rhs_full, rtol=self.rtol
+            material_tangent, self._fixed_mask, rhs_full, rtol=self.rtol
         )
-        return x_full[pb._dof_free]
+        return x_full[problem._dof_free]
 
 
 class _VerifiedTrial:
@@ -955,42 +1005,45 @@ def _verified_engine(problem):
     problem.check_increment_solver()
     if problem.nr_parameters["norm_type"] != 2:
         raise ValueError("the Warp force check needs the Euclidean norm")
-    a = problem.assembly
-    if not _is_standard_stress_eq(a):
+    assembly = problem.assembly
+    if not _is_standard_stress_eq(assembly):
         raise ValueError("requires a single standard StressEquilibrium assembly")
     if (
         problem._initialized
         or np.any(problem.get_dof_solution())
-        or getattr(a, "_initial_statev_components", None)
-        or a.sv
+        or getattr(assembly, "_initial_statev_components", None)
+        or assembly.sv
     ):
         raise ValueError("requires a fresh problem with zero initial state")
-    dim = a.space.ndim
-    if problem.n_dof != dim * a.mesh.n_nodes or _problem_has_mpc(problem):
+    dimension = assembly.space.ndim
+    if problem.n_dof != dimension * assembly.mesh.n_nodes or _problem_has_mpc(problem):
         raise ValueError("requires displacement DOFs without multipoint constraints")
-    mat = a.weakform.constitutivelaw
-    if getattr(mat, "umat_name", None) == "PRONK_closed":
+    material = assembly.weakform.constitutivelaw
+    if getattr(material, "umat_name", None) == "PRONK_closed":
         raise ValueError(
             "the original Fedoo Maxwell branch count requires a separate fix"
         )
-    if hasattr(mat, "get_local_frame") and mat.get_local_frame(a) is not None:
-        raise ValueError("rotated material frames require Fedoo")
-    nlgeom = _effective_nlgeom(problem, a)
     if (
-        dim == 2
-        and a.space.get_dimension() == "2Dplane"
-        and a.mesh.elm_type == "tri3"
-        and a.n_elm_gp == 1
+        hasattr(material, "get_local_frame")
+        and material.get_local_frame(assembly) is not None
+    ):
+        raise ValueError("rotated material frames require Fedoo")
+    nlgeom = _effective_nlgeom(problem, assembly)
+    if (
+        dimension == 2
+        and assembly.space.get_dimension() == "2Dplane"
+        and assembly.mesh.elm_type == "tri3"
+        and assembly.n_elm_gp == 1
         and not nlgeom
-        and _extract_plane_material(mat) is not None
+        and _extract_plane_material(material) is not None
     ):
         return WarpPlaneExecutionBackend
     if (
-        dim == 3
-        and a.mesh.elm_type in ("hex8", "hex20", "tet4", "tet10")
-        and _extract_solid_material(mat, nlgeom) is not None
+        dimension == 3
+        and assembly.mesh.elm_type in ("hex8", "hex20", "tet4", "tet10")
+        and _extract_solid_material(material, nlgeom) is not None
     ):
-        _check_solid_quadrature(a)
+        _check_solid_quadrature(assembly)
         return WarpSolidExecutionBackend
     raise ValueError("unsupported element, quadrature, kinematics or material")
 
@@ -1086,9 +1139,9 @@ def attach(
             not has_mpc and not has_frame and _extract_plane_material(law) is not None
         )
         if mode == "resident" or (mode == "auto" and can_resident):
-            be = WarpPlaneExecutionBackend(problem, device=device, verify=verify)
-            problem.set_execution_backend(be)
-            return be
+            backend = WarpPlaneExecutionBackend(problem, device=device, verify=verify)
+            problem.set_execution_backend(backend)
+            return backend
         return WarpHybridPlaneBackend(
             problem, device=device, rtol=rtol, reuse_elastic=reuse_elastic
         )
@@ -1100,9 +1153,9 @@ def attach(
             and _extract_solid_material(law, nlgeom) is not None
         )
         if mode == "resident" or (mode == "auto" and can_resident):
-            be = WarpSolidExecutionBackend(problem, device=device, verify=verify)
-            problem.set_execution_backend(be)
-            return be
+            backend = WarpSolidExecutionBackend(problem, device=device, verify=verify)
+            problem.set_execution_backend(backend)
+            return backend
         if not nlgeom:
             return WarpHybridSolidBackend(problem, device=device, rtol=rtol)
 
