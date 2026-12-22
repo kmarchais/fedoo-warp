@@ -1,4 +1,4 @@
-"""Pure-Warp FP64 3D solid engine (hex8, hex20, tet4, tet10) for Fedoo + Simcoon."""
+"""Warp solids with FP64 Newton updates and optional mixed Hex8 linear solves."""
 
 from __future__ import annotations
 
@@ -30,8 +30,9 @@ from simcoon_warp.viscoelastic import (
 from warp.optim.linear import cg, preconditioner
 from warp.sparse import bsr_from_triplets
 
-from ._convergence import force_error
+from ._convergence import MAX_BACKTRACKS, force_error, search_direction
 from ._typing import kernel
+from .solid_cg import StructuredSolidCG, structured_hex8_colors
 from .solid_grid import grid_side, solid_bpx
 
 _ROOT_HARDENING_EXPONENT = 0.5
@@ -52,6 +53,9 @@ IDENTITY: Any = wp.constant(
     )
 )
 _BUCKETS = 256
+_EPICP_STRENGTH_IDX = 3
+_EPICP_HARDENING_IDX = 4
+_EPICP_EXPONENT_IDX = 5
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -74,6 +78,47 @@ else:
 @wp.func
 def _voigt_idx(i: int, j: int) -> int:
     return i if i == j else i + j + 2
+
+
+@wp.func
+def _store_sym21(material_tangent: Any, point: int, tang21: ScalarField) -> None:
+    """Pack a symmetric 6x6 Voigt tangent into 21 contiguous FP64 entries per point."""
+    half = Float64(0.5)
+    tang21[point, 0] = Float64(material_tangent[0, 0])
+    tang21[point, 1] = Float64(half * (material_tangent[0, 1] + material_tangent[1, 0]))
+    tang21[point, 2] = Float64(half * (material_tangent[0, 2] + material_tangent[2, 0]))
+    tang21[point, 3] = Float64(half * (material_tangent[0, 3] + material_tangent[3, 0]))
+    tang21[point, 4] = Float64(half * (material_tangent[0, 4] + material_tangent[4, 0]))
+    tang21[point, 5] = Float64(half * (material_tangent[0, 5] + material_tangent[5, 0]))
+    tang21[point, 6] = Float64(material_tangent[1, 1])
+    tang21[point, 7] = Float64(half * (material_tangent[1, 2] + material_tangent[2, 1]))
+    tang21[point, 8] = Float64(half * (material_tangent[1, 3] + material_tangent[3, 1]))
+    tang21[point, 9] = Float64(half * (material_tangent[1, 4] + material_tangent[4, 1]))
+    tang21[point, 10] = Float64(
+        half * (material_tangent[1, 5] + material_tangent[5, 1])
+    )
+    tang21[point, 11] = Float64(material_tangent[2, 2])
+    tang21[point, 12] = Float64(
+        half * (material_tangent[2, 3] + material_tangent[3, 2])
+    )
+    tang21[point, 13] = Float64(
+        half * (material_tangent[2, 4] + material_tangent[4, 2])
+    )
+    tang21[point, 14] = Float64(
+        half * (material_tangent[2, 5] + material_tangent[5, 2])
+    )
+    tang21[point, 15] = Float64(material_tangent[3, 3])
+    tang21[point, 16] = Float64(
+        half * (material_tangent[3, 4] + material_tangent[4, 3])
+    )
+    tang21[point, 17] = Float64(
+        half * (material_tangent[3, 5] + material_tangent[5, 3])
+    )
+    tang21[point, 18] = Float64(material_tangent[4, 4])
+    tang21[point, 19] = Float64(
+        half * (material_tangent[4, 5] + material_tangent[5, 4])
+    )
+    tang21[point, 20] = Float64(material_tangent[5, 5])
 
 
 @kernel
@@ -170,6 +215,195 @@ def _solid_assemble_general(
             if row_mask[row] == Float64(0.0):
                 block[row, row] = Float64(1.0)
     blocks[block_index] = block
+
+
+@kernel
+def _solid_assemble_sym21(
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    free: VectorArray,
+    tang21: ScalarField,
+    rows: IndexArray,
+    cols: IndexArray,
+    blocks: TensorArray,
+) -> None:
+    """Assemble BSR 3x3 blocks from packed 21-entry symmetric Voigt tangents."""
+    element, local_row, local_column = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
+    width = cells.shape[1]
+    quadrature_count = weight.shape[1]
+    row_node = cells[element, local_row]
+    column_node = cells[element, local_column]
+    block_index = (element * width + local_row) * width + local_column
+    rows[block_index] = row_node
+    cols[block_index] = column_node
+    row_mask = free[row_node]
+    column_mask = free[column_node]
+    k00 = Float64(0.0)
+    k01 = Float64(0.0)
+    k02 = Float64(0.0)
+    k10 = Float64(0.0)
+    k11 = Float64(0.0)
+    k12 = Float64(0.0)
+    k20 = Float64(0.0)
+    k21 = Float64(0.0)
+    k22 = Float64(0.0)
+    if (
+        row_mask[0] != Float64(0.0)
+        or row_mask[1] != Float64(0.0)
+        or row_mask[2] != Float64(0.0)
+    ) and (
+        column_mask[0] != Float64(0.0)
+        or column_mask[1] != Float64(0.0)
+        or column_mask[2] != Float64(0.0)
+    ):
+        for quadrature in range(quadrature_count):
+            point = quadrature * element_count + element
+            w = weight[element, quadrature]
+            ga = grad[element, quadrature, local_row]
+            gb = grad[element, quadrature, local_column]
+            gx, gy, gz = ga[0], ga[1], ga[2]
+            hx, hy, hz = gb[0], gb[1], gb[2]
+            c00 = Float64(tang21[point, 0])
+            c01 = Float64(tang21[point, 1])
+            c02 = Float64(tang21[point, 2])
+            c03 = Float64(tang21[point, 3])
+            c04 = Float64(tang21[point, 4])
+            c05 = Float64(tang21[point, 5])
+            c11 = Float64(tang21[point, 6])
+            c12 = Float64(tang21[point, 7])
+            c13 = Float64(tang21[point, 8])
+            c14 = Float64(tang21[point, 9])
+            c15 = Float64(tang21[point, 10])
+            c22 = Float64(tang21[point, 11])
+            c23 = Float64(tang21[point, 12])
+            c24 = Float64(tang21[point, 13])
+            c25 = Float64(tang21[point, 14])
+            c33 = Float64(tang21[point, 15])
+            c34 = Float64(tang21[point, 16])
+            c35 = Float64(tang21[point, 17])
+            c44 = Float64(tang21[point, 18])
+            c45 = Float64(tang21[point, 19])
+            c55 = Float64(tang21[point, 20])
+            t0 = c00 * hx + c03 * hy + c04 * hz
+            t1 = c01 * hx + c13 * hy + c14 * hz
+            t2 = c02 * hx + c23 * hy + c24 * hz
+            t3 = c03 * hx + c33 * hy + c34 * hz
+            t4 = c04 * hx + c34 * hy + c44 * hz
+            t5 = c05 * hx + c35 * hy + c45 * hz
+            k00 += w * (gx * t0 + gy * t3 + gz * t4)
+            k10 += w * (gy * t1 + gx * t3 + gz * t5)
+            k20 += w * (gz * t2 + gx * t4 + gy * t5)
+            t0 = c01 * hy + c03 * hx + c05 * hz
+            t1 = c11 * hy + c13 * hx + c15 * hz
+            t2 = c12 * hy + c23 * hx + c25 * hz
+            t3 = c13 * hy + c33 * hx + c35 * hz
+            t4 = c14 * hy + c34 * hx + c45 * hz
+            t5 = c15 * hy + c35 * hx + c55 * hz
+            k01 += w * (gx * t0 + gy * t3 + gz * t4)
+            k11 += w * (gy * t1 + gx * t3 + gz * t5)
+            k21 += w * (gz * t2 + gx * t4 + gy * t5)
+            t0 = c02 * hz + c04 * hx + c05 * hy
+            t1 = c12 * hz + c14 * hx + c15 * hy
+            t2 = c22 * hz + c24 * hx + c25 * hy
+            t3 = c23 * hz + c34 * hx + c35 * hy
+            t4 = c24 * hz + c44 * hx + c45 * hy
+            t5 = c25 * hz + c45 * hx + c55 * hy
+            k02 += w * (gx * t0 + gy * t3 + gz * t4)
+            k12 += w * (gy * t1 + gx * t3 + gz * t5)
+            k22 += w * (gz * t2 + gx * t4 + gy * t5)
+    block = Tensor3D(
+        k00 * row_mask[0] * column_mask[0],
+        k01 * row_mask[0] * column_mask[1],
+        k02 * row_mask[0] * column_mask[2],
+        k10 * row_mask[1] * column_mask[0],
+        k11 * row_mask[1] * column_mask[1],
+        k12 * row_mask[1] * column_mask[2],
+        k20 * row_mask[2] * column_mask[0],
+        k21 * row_mask[2] * column_mask[1],
+        k22 * row_mask[2] * column_mask[2],
+    )
+    if row_node == column_node and local_row == local_column:
+        for row in range(3):
+            if row_mask[row] == Float64(0.0):
+                block[row, row] = Float64(1.0)
+    blocks[block_index] = block
+
+
+@kernel
+def _solid_bc_rhs_sym21(
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    free: VectorArray,
+    tang21: ScalarField,
+    du_bc: VectorArray,
+    rhs: VectorArray,
+) -> None:
+    """Subtract K_fc * du_bc from rhs using the packed 21-entry symmetric tangent."""
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
+    width = cells.shape[1]
+    point = quadrature * element_count + element
+    point_weight = weight[element, quadrature]
+    grad_u = Tensor3D()
+    any_nz = wp.int32(0)
+    for b in range(width):
+        delta_bc = du_bc[cells[element, b]]
+        if (
+            delta_bc[0] != Float64(0.0)
+            or delta_bc[1] != Float64(0.0)
+            or delta_bc[2] != Float64(0.0)
+        ):
+            any_nz = 1
+            grad_u += wp.outer(delta_bc, grad[element, quadrature, b])
+    if any_nz == 0:
+        return
+    e0 = grad_u[0, 0]
+    e1 = grad_u[1, 1]
+    e2 = grad_u[2, 2]
+    e3 = grad_u[0, 1] + grad_u[1, 0]
+    e4 = grad_u[0, 2] + grad_u[2, 0]
+    e5 = grad_u[1, 2] + grad_u[2, 1]
+    c00 = Float64(tang21[point, 0])
+    c01 = Float64(tang21[point, 1])
+    c02 = Float64(tang21[point, 2])
+    c03 = Float64(tang21[point, 3])
+    c04 = Float64(tang21[point, 4])
+    c05 = Float64(tang21[point, 5])
+    c11 = Float64(tang21[point, 6])
+    c12 = Float64(tang21[point, 7])
+    c13 = Float64(tang21[point, 8])
+    c14 = Float64(tang21[point, 9])
+    c15 = Float64(tang21[point, 10])
+    c22 = Float64(tang21[point, 11])
+    c23 = Float64(tang21[point, 12])
+    c24 = Float64(tang21[point, 13])
+    c25 = Float64(tang21[point, 14])
+    c33 = Float64(tang21[point, 15])
+    c34 = Float64(tang21[point, 16])
+    c35 = Float64(tang21[point, 17])
+    c44 = Float64(tang21[point, 18])
+    c45 = Float64(tang21[point, 19])
+    c55 = Float64(tang21[point, 20])
+    s0 = c00 * e0 + c01 * e1 + c02 * e2 + c03 * e3 + c04 * e4 + c05 * e5
+    s1 = c01 * e0 + c11 * e1 + c12 * e2 + c13 * e3 + c14 * e4 + c15 * e5
+    s2 = c02 * e0 + c12 * e1 + c22 * e2 + c23 * e3 + c24 * e4 + c25 * e5
+    s3 = c03 * e0 + c13 * e1 + c23 * e2 + c33 * e3 + c34 * e4 + c35 * e5
+    s4 = c04 * e0 + c14 * e1 + c24 * e2 + c34 * e3 + c44 * e4 + c45 * e5
+    s5 = c05 * e0 + c15 * e1 + c25 * e2 + c35 * e3 + c45 * e4 + c55 * e5
+    stress_inc = Tensor3D(s0, s3, s4, s3, s1, s5, s4, s5, s2)
+    for a in range(width):
+        i = cells[element, a]
+        free_mask = free[i]
+        f_loc = stress_inc * grad[element, quadrature, a]
+        out = Vector3D(
+            -point_weight * free_mask[0] * f_loc[0],
+            -point_weight * free_mask[1] * f_loc[1],
+            -point_weight * free_mask[2] * f_loc[2],
+        )
+        wp.atomic_add(rhs, i, out)
 
 
 @kernel
@@ -324,320 +558,338 @@ def _solid_bc_rhs_iso(
         wp.atomic_add(rhs, i, out)
 
 
-@kernel
-def _solid_eval_neohc(
-    cells: IndexField,
-    grad: VectorField3D,
-    weight: ScalarField,
-    displacement: VectorArray,
-    shear_modulus: Float64,
-    bulk_modulus: Float64,
-    old_f: TensorArray,
-    old_strain: ScalarField,
-    old_work: ScalarField,
-    trial_f: TensorArray,
-    trial_strain: ScalarField,
-    trial_stress: ScalarField,
-    trial_work: ScalarField,
-    full_tangent: ScalarField,
-    internal_force: VectorArray,
-    failure_flag: IndexArray,
-) -> None:
-    r"""Assemble a total Lagrangian neo-Hookean trial.
+@lru_cache(maxsize=1)
+def _neohc_kernel() -> wp.Kernel:
+    """Compile the finite-strain neo-Hookean kernel lazily on first use."""
+    material_kernel = cast(
+        "Callable[[Callable[..., None]], wp.Kernel]",
+        wp.kernel(module="unique", enable_backward=False),
+    )
 
-    For :math:`F=I+\sum_a u_a\otimes\nabla_X N_a`, the force contribution
-    at node :math:`a` is :math:`w\,P(F)\nabla_X N_a`. Here :math:`w` includes
-    the reference volume and :math:`P` is the first Piola stress.
-    """
-    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    element_count = cells.shape[0]
-    width = cells.shape[1]
-    point = quadrature * element_count + element
-    def_grad = IDENTITY
-    for local_node in range(width):
-        def_grad += wp.outer(
-            displacement[cells[element, local_node]],
-            grad[element, quadrature, local_node],
+    @material_kernel
+    def _solid_eval_neohc(
+        cells: IndexField,
+        grad: VectorField3D,
+        weight: ScalarField,
+        displacement: VectorArray,
+        shear_modulus: Float64,
+        bulk_modulus: Float64,
+        old_f: TensorArray,
+        old_strain: ScalarField,
+        old_work: ScalarField,
+        trial_f: TensorArray,
+        trial_strain: ScalarField,
+        trial_stress: ScalarField,
+        trial_work: ScalarField,
+        full_tangent: ScalarField,
+        internal_force: VectorArray,
+        failure_flag: IndexArray,
+    ) -> None:
+        r"""Assemble a total Lagrangian neo-Hookean trial.
+
+        For :math:`F=I+\sum_a u_a\otimes\nabla_X N_a`, the force contribution
+        at node :math:`a` is :math:`w\,P(F)\nabla_X N_a`. Here :math:`w` includes
+        the reference volume and :math:`P` is the first Piola stress.
+        """
+        element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+        element_count = cells.shape[0]
+        width = cells.shape[1]
+        point = quadrature * element_count + element
+        def_grad = IDENTITY
+        for local_node in range(width):
+            def_grad += wp.outer(
+                displacement[cells[element, local_node]],
+                grad[element, quadrature, local_node],
+            )
+        (
+            ok,
+            cauchy,
+            pk1,
+            inverse_transpose,
+            jacobian,
+            scaled_shear,
+            volumetric_stress,
+            trace,
+        ) = neohc_cauchy_and_pk1(shear_modulus, bulk_modulus, def_grad)
+        if ok == 0:
+            wp.atomic_max(failure_flag, 0, 1)
+            return
+        e_new = hencky_log_strain(def_grad)
+        delta_strain = VoigtVector(
+            e_new[0] - old_strain[0, point],
+            e_new[1] - old_strain[1, point],
+            e_new[2] - old_strain[2, point],
+            e_new[3] - old_strain[3, point],
+            e_new[4] - old_strain[4, point],
+            e_new[5] - old_strain[5, point],
         )
-    (
-        ok,
-        cauchy,
-        pk1,
-        inverse_transpose,
-        jacobian,
-        scaled_shear,
-        volumetric_stress,
-        trace,
-    ) = neohc_cauchy_and_pk1(shear_modulus, bulk_modulus, def_grad)
-    if ok == 0:
-        wp.atomic_max(failure_flag, 0, 1)
-        return
-    e_new = hencky_log_strain(def_grad)
-    delta_strain = VoigtVector(
-        e_new[0] - old_strain[0, point],
-        e_new[1] - old_strain[1, point],
-        e_new[2] - old_strain[2, point],
-        e_new[3] - old_strain[3, point],
-        e_new[4] - old_strain[4, point],
-        e_new[5] - old_strain[5, point],
-    )
-    work_increment = neohc_work_increment(
-        shear_modulus,
-        bulk_modulus,
-        def_grad,
-        old_f[point],
-        delta_strain,
-    )
-    trial_f[point] = def_grad
-    for k in range(6):
-        trial_strain[k, point] = e_new[k]
-        trial_stress[k, point] = cauchy[k]
-    trial_work[0, point] = old_work[0, point] + work_increment
-    trial_work[1, point] = old_work[1, point] + work_increment
-    trial_work[2, point] = old_work[2, point]
-    trial_work[3, point] = old_work[3, point]
+        work_increment = neohc_work_increment(
+            shear_modulus,
+            bulk_modulus,
+            def_grad,
+            old_f[point],
+            delta_strain,
+        )
+        trial_f[point] = def_grad
+        for k in range(6):
+            trial_strain[k, point] = e_new[k]
+            trial_stress[k, point] = cauchy[k]
+        trial_work[0, point] = old_work[0, point] + work_increment
+        trial_work[1, point] = old_work[1, point] + work_increment
+        trial_work[2, point] = old_work[2, point]
+        trial_work[3, point] = old_work[3, point]
 
-    c_bulk = (
-        volumetric_stress
-        + bulk_modulus * jacobian
-        + Float64(2.0) * scaled_shear * trace / Float64(9.0)
-    )
-    c_iso = volumetric_stress - scaled_shear * trace / Float64(3.0)
-    for i in range(3):
-        for j in range(3):
-            x = inverse_transpose[i, j]
-            row9 = 3 * i + j
-            for k in range(3):
-                for tensor_column in range(3):
-                    y = inverse_transpose[k, tensor_column]
-                    col9 = 3 * k + tensor_column
-                    val = (
-                        (
-                            scaled_shear
-                            if (i == k and j == tensor_column)
-                            else Float64(0.0)
+        c_bulk = (
+            volumetric_stress
+            + bulk_modulus * jacobian
+            + Float64(2.0) * scaled_shear * trace / Float64(9.0)
+        )
+        c_iso = volumetric_stress - scaled_shear * trace / Float64(3.0)
+        for i in range(3):
+            for j in range(3):
+                x = inverse_transpose[i, j]
+                row9 = 3 * i + j
+                for k in range(3):
+                    for tensor_column in range(3):
+                        y = inverse_transpose[k, tensor_column]
+                        col9 = 3 * k + tensor_column
+                        val = (
+                            (
+                                scaled_shear
+                                if (i == k and j == tensor_column)
+                                else Float64(0.0)
+                            )
+                            - (Float64(2.0) * scaled_shear / Float64(3.0))
+                            * (x * def_grad[k, tensor_column] + y * def_grad[i, j])
+                            + c_bulk * x * y
+                            - c_iso
+                            * inverse_transpose[i, tensor_column]
+                            * inverse_transpose[k, j]
                         )
-                        - (Float64(2.0) * scaled_shear / Float64(3.0))
-                        * (x * def_grad[k, tensor_column] + y * def_grad[i, j])
-                        + c_bulk * x * y
-                        - c_iso
-                        * inverse_transpose[i, tensor_column]
-                        * inverse_transpose[k, j]
-                    )
-                    full_tangent[point, 9 * row9 + col9] = val
+                        full_tangent[point, 9 * row9 + col9] = val
 
-    point_weight = weight[element, quadrature]
-    for local_node in range(width):
-        wp.atomic_add(
-            internal_force,
-            cells[element, local_node],
-            (pk1 * grad[element, quadrature, local_node]) * point_weight,
+        point_weight = weight[element, quadrature]
+        for local_node in range(width):
+            wp.atomic_add(
+                internal_force,
+                cells[element, local_node],
+                (pk1 * grad[element, quadrature, local_node]) * point_weight,
+            )
+
+    return _solid_eval_neohc
+
+
+@lru_cache(maxsize=1)
+def _epcha_kernel() -> wp.Kernel:
+    """Compile the small-strain Chaboche kernel lazily on first use."""
+    material_kernel = cast(
+        "Callable[[Callable[..., None]], wp.Kernel]",
+        wp.kernel(module="unique", enable_backward=False),
+    )
+
+    @material_kernel
+    def _solid_eval_epcha(
+        cells: IndexField,
+        grad: VectorField3D,
+        weight: ScalarField,
+        displacement: VectorArray,
+        props: ScalarArray,
+        old_strain: ScalarField,
+        old_stress: ScalarField,
+        old_state: ScalarField,
+        old_work: ScalarField,
+        trial_strain: ScalarField,
+        trial_stress: ScalarField,
+        trial_state: ScalarField,
+        trial_work: ScalarField,
+        tang21: ScalarField,
+        internal_force: VectorArray,
+        failure_flag: IndexArray,
+    ) -> None:
+        r"""Assemble the small-strain Chaboche response at one Gauss point.
+
+        The gradient ``grad_u`` and the strain for the material update are
+
+        .. math::
+
+            \nabla u=\sum_a u_a\otimes\nabla N_a, \quad
+            \varepsilon=\tfrac12(\nabla u+\nabla u^\mathsf{T}).
+
+        The six strain entries use engineering shear. The material receives
+        :math:`\Delta\varepsilon=\varepsilon-\varepsilon_n` at fixed history.
+        """
+        element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+        element_count = cells.shape[0]
+        width = cells.shape[1]
+        point = quadrature * element_count + element
+        grad_u = Tensor3D()
+        for local_node in range(width):
+            grad_u += wp.outer(
+                displacement[cells[element, local_node]],
+                grad[element, quadrature, local_node],
+            )
+        strain_vector = VoigtVector(
+            grad_u[0, 0],
+            grad_u[1, 1],
+            grad_u[2, 2],
+            grad_u[0, 1] + grad_u[1, 0],
+            grad_u[0, 2] + grad_u[2, 0],
+            grad_u[1, 2] + grad_u[2, 1],
         )
-
-
-@kernel
-def _solid_eval_epcha(
-    cells: IndexField,
-    grad: VectorField3D,
-    weight: ScalarField,
-    displacement: VectorArray,
-    props: ScalarArray,
-    old_strain: ScalarField,
-    old_stress: ScalarField,
-    old_state: ScalarField,
-    old_work: ScalarField,
-    trial_strain: ScalarField,
-    trial_stress: ScalarField,
-    trial_state: ScalarField,
-    trial_work: ScalarField,
-    full_tangent: ScalarField,
-    internal_force: VectorArray,
-    failure_flag: IndexArray,
-) -> None:
-    r"""Assemble the small-strain Chaboche response at one Gauss point.
-
-    The gradient ``grad_u`` and the strain for the material update are
-
-    .. math::
-
-        \nabla u=\sum_a u_a\otimes\nabla N_a, \quad
-        \varepsilon=\tfrac12(\nabla u+\nabla u^\mathsf{T}).
-
-    The six strain entries use engineering shear. The material receives
-    :math:`\Delta\varepsilon=\varepsilon-\varepsilon_n` at fixed history.
-    """
-    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    element_count = cells.shape[0]
-    width = cells.shape[1]
-    point = quadrature * element_count + element
-    grad_u = Tensor3D()
-    for local_node in range(width):
-        grad_u += wp.outer(
-            displacement[cells[element, local_node]],
-            grad[element, quadrature, local_node],
+        strain_old = VoigtVector(
+            old_strain[0, point],
+            old_strain[1, point],
+            old_strain[2, point],
+            old_strain[3, point],
+            old_strain[4, point],
+            old_strain[5, point],
         )
-    strain_vector = VoigtVector(
-        grad_u[0, 0],
-        grad_u[1, 1],
-        grad_u[2, 2],
-        grad_u[0, 1] + grad_u[1, 0],
-        grad_u[0, 2] + grad_u[2, 0],
-        grad_u[1, 2] + grad_u[2, 1],
-    )
-    strain_old = VoigtVector(
-        old_strain[0, point],
-        old_strain[1, point],
-        old_strain[2, point],
-        old_strain[3, point],
-        old_strain[4, point],
-        old_strain[5, point],
-    )
-    delta_strain = strain_vector - strain_old
-    stress_old = VoigtVector(
-        old_stress[0, point],
-        old_stress[1, point],
-        old_stress[2, point],
-        old_stress[3, point],
-        old_stress[4, point],
-        old_stress[5, point],
-    )
-    plastic_old = VoigtVector(
-        old_state[2, point],
-        old_state[3, point],
-        old_state[4, point],
-        old_state[5, point],
-        old_state[6, point],
-        old_state[7, point],
-    )
-    backstrain_1_old = VoigtVector(
-        old_state[8, point],
-        old_state[9, point],
-        old_state[10, point],
-        old_state[11, point],
-        old_state[12, point],
-        old_state[13, point],
-    )
-    backstrain_2_old = VoigtVector(
-        old_state[14, point],
-        old_state[15, point],
-        old_state[16, point],
-        old_state[17, point],
-        old_state[18, point],
-        old_state[19, point],
-    )
-    eqp_old = old_state[1, point]
-    (
-        ok,
-        eqp,
-        plastic_strain,
-        backstrain_1,
-        backstrain_2,
-        stress_vector,
-        delta_p,
-        _den,
-        _nv,
-    ) = _epcha_primal(
-        props[0],
-        props[1],
-        props[3],
-        props[4],
-        props[5],
-        props[6],
-        props[7],
-        props[8],
-        props[9],
-        strain_old,
-        delta_strain,
-        eqp_old,
-        plastic_old,
-        backstrain_1_old,
-        backstrain_2_old,
-    )
-    if ok == 0:
-        wp.atomic_max(failure_flag, 0, 1)
-        return
-    tangent_ok, material_tangent = epcha_consistent_tangent(
-        props[0],
-        props[1],
-        props[3],
-        props[4],
-        props[5],
-        props[6],
-        props[7],
-        props[8],
-        props[9],
-        strain_old,
-        delta_strain,
-        eqp_old,
-        plastic_old,
-        backstrain_1_old,
-        backstrain_2_old,
-        delta_p,
-        1,
-    )
-    if tangent_ok == 0:
-        wp.atomic_max(failure_flag, 0, 1)
-        return
-    total_work, elastic_work, stored_work, dissipation = epcha_work_increments(
-        props[4],
-        props[5],
-        props[6],
-        props[8],
-        delta_strain,
-        stress_old,
-        stress_vector,
-        eqp_old,
-        eqp,
-        plastic_old,
-        plastic_strain,
-        backstrain_1_old,
-        backstrain_1,
-        backstrain_2_old,
-        backstrain_2,
-    )
-    trial_state[0, point] = old_state[0, point]
-    trial_state[1, point] = eqp
-    for k in range(6):
-        trial_strain[k, point] = strain_vector[k]
-        trial_stress[k, point] = stress_vector[k]
-        trial_state[2 + k, point] = plastic_strain[k]
-        trial_state[8 + k, point] = backstrain_1[k]
-        trial_state[14 + k, point] = backstrain_2[k]
-    for k in range(20, 33):
-        trial_state[k, point] = old_state[k, point]
-    trial_work[0, point] = old_work[0, point] + total_work
-    trial_work[1, point] = old_work[1, point] + elastic_work
-    trial_work[2, point] = old_work[2, point] + stored_work
-    trial_work[3, point] = old_work[3, point] + dissipation
-
-    for i in range(9):
-        voigt_row = _voigt_idx(i // 3, i % 3)
-        for j in range(9):
-            voigt_column = _voigt_idx(j // 3, j % 3)
-            full_tangent[point, 9 * i + j] = material_tangent[voigt_row, voigt_column]
-
-    stress_tensor = Tensor3D(
-        stress_vector[0],
-        stress_vector[3],
-        stress_vector[4],
-        stress_vector[3],
-        stress_vector[1],
-        stress_vector[5],
-        stress_vector[4],
-        stress_vector[5],
-        stress_vector[2],
-    )
-    point_weight = weight[element, quadrature]
-    for local_node in range(width):
-        wp.atomic_add(
-            internal_force,
-            cells[element, local_node],
-            (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+        delta_strain = strain_vector - strain_old
+        stress_old = VoigtVector(
+            old_stress[0, point],
+            old_stress[1, point],
+            old_stress[2, point],
+            old_stress[3, point],
+            old_stress[4, point],
+            old_stress[5, point],
         )
+        plastic_old = VoigtVector(
+            old_state[2, point],
+            old_state[3, point],
+            old_state[4, point],
+            old_state[5, point],
+            old_state[6, point],
+            old_state[7, point],
+        )
+        backstrain_1_old = VoigtVector(
+            old_state[8, point],
+            old_state[9, point],
+            old_state[10, point],
+            old_state[11, point],
+            old_state[12, point],
+            old_state[13, point],
+        )
+        backstrain_2_old = VoigtVector(
+            old_state[14, point],
+            old_state[15, point],
+            old_state[16, point],
+            old_state[17, point],
+            old_state[18, point],
+            old_state[19, point],
+        )
+        eqp_old = old_state[1, point]
+        (
+            ok,
+            eqp,
+            plastic_strain,
+            backstrain_1,
+            backstrain_2,
+            stress_vector,
+            delta_p,
+            _den,
+            _nv,
+        ) = _epcha_primal(
+            props[0],
+            props[1],
+            props[3],
+            props[4],
+            props[5],
+            props[6],
+            props[7],
+            props[8],
+            props[9],
+            strain_old,
+            delta_strain,
+            eqp_old,
+            plastic_old,
+            backstrain_1_old,
+            backstrain_2_old,
+        )
+        if ok == 0:
+            wp.atomic_max(failure_flag, 0, 1)
+            return
+        tangent_ok, material_tangent = epcha_consistent_tangent(
+            props[0],
+            props[1],
+            props[3],
+            props[4],
+            props[5],
+            props[6],
+            props[7],
+            props[8],
+            props[9],
+            strain_old,
+            delta_strain,
+            eqp_old,
+            plastic_old,
+            backstrain_1_old,
+            backstrain_2_old,
+            delta_p,
+            1,
+        )
+        if tangent_ok == 0:
+            wp.atomic_max(failure_flag, 0, 1)
+            return
+        total_work, elastic_work, stored_work, dissipation = epcha_work_increments(
+            props[4],
+            props[5],
+            props[6],
+            props[8],
+            delta_strain,
+            stress_old,
+            stress_vector,
+            eqp_old,
+            eqp,
+            plastic_old,
+            plastic_strain,
+            backstrain_1_old,
+            backstrain_1,
+            backstrain_2_old,
+            backstrain_2,
+        )
+        trial_state[0, point] = old_state[0, point]
+        trial_state[1, point] = eqp
+        for k in range(6):
+            trial_strain[k, point] = strain_vector[k]
+            trial_stress[k, point] = stress_vector[k]
+            trial_state[2 + k, point] = plastic_strain[k]
+            trial_state[8 + k, point] = backstrain_1[k]
+            trial_state[14 + k, point] = backstrain_2[k]
+        for k in range(20, 33):
+            trial_state[k, point] = old_state[k, point]
+        trial_work[0, point] = old_work[0, point] + total_work
+        trial_work[1, point] = old_work[1, point] + elastic_work
+        trial_work[2, point] = old_work[2, point] + stored_work
+        trial_work[3, point] = old_work[3, point] + dissipation
+
+        _store_sym21(material_tangent, point, tang21)
+
+        stress_tensor = Tensor3D(
+            stress_vector[0],
+            stress_vector[3],
+            stress_vector[4],
+            stress_vector[3],
+            stress_vector[1],
+            stress_vector[5],
+            stress_vector[4],
+            stress_vector[5],
+            stress_vector[2],
+        )
+        point_weight = weight[element, quadrature]
+        for local_node in range(width):
+            wp.atomic_add(
+                internal_force,
+                cells[element, local_node],
+                (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+            )
+
+    return _solid_eval_epcha
 
 
 @lru_cache(maxsize=32)
-def _epicp_kernel(point_function: wp.Function | None) -> wp.Kernel:
+def _epicp_kernel(
+    point_function: wp.Function | None, *, pass_props: bool = False
+) -> wp.Kernel:
     """Specialize the fused strain, J2 trial and force kernel once per law."""
     custom = point_function is not None
     update: Any = point_function if custom else epicp_3d_point
@@ -652,6 +904,7 @@ def _epicp_kernel(point_function: wp.Function | None) -> wp.Kernel:
         grad: VectorField3D,
         weight: ScalarField,
         displacement: VectorArray,
+        props: ScalarArray,
         bulk: Float64,
         shear: Float64,
         yield_stress: Float64,
@@ -665,7 +918,7 @@ def _epicp_kernel(point_function: wp.Function | None) -> wp.Kernel:
         trial_stress: ScalarField,
         trial_state: ScalarField,
         trial_work: ScalarField,
-        full_tangent: ScalarField,
+        tang21: ScalarField,
         internal_force: VectorArray,
         bad: IndexArray,
     ) -> None:
@@ -711,27 +964,46 @@ def _epicp_kernel(point_function: wp.Function | None) -> wp.Kernel:
             old_state[6, point],
             old_state[7, point],
         )
-        (
-            stress_vector,
-            eqp,
-            plastic_strain,
-            material_tangent,
-            total_work,
-            elastic_work,
-            stored_work,
-            dissipation,
-        ) = update(
-            strain_vector,
-            strain_old,
-            stress_old,
-            old_state[1, point],
-            plastic_old,
-            bulk,
-            shear,
-            yield_stress,
-            hardening_modulus,
-            root,
-        )
+        if wp.static(pass_props):
+            (
+                stress_vector,
+                eqp,
+                plastic_strain,
+                material_tangent,
+                total_work,
+                elastic_work,
+                stored_work,
+                dissipation,
+            ) = update(
+                strain_vector,
+                strain_old,
+                stress_old,
+                old_state[1, point],
+                plastic_old,
+                props,
+            )
+        else:
+            (
+                stress_vector,
+                eqp,
+                plastic_strain,
+                material_tangent,
+                total_work,
+                elastic_work,
+                stored_work,
+                dissipation,
+            ) = update(
+                strain_vector,
+                strain_old,
+                stress_old,
+                old_state[1, point],
+                plastic_old,
+                bulk,
+                shear,
+                yield_stress,
+                hardening_modulus,
+                root,
+            )
         if wp.static(custom):
             if not (
                 wp.isfinite(eqp)
@@ -760,13 +1032,7 @@ def _epicp_kernel(point_function: wp.Function | None) -> wp.Kernel:
         trial_work[1, point] = old_work[1, point] + elastic_work
         trial_work[2, point] = old_work[2, point] + stored_work
         trial_work[3, point] = old_work[3, point] + dissipation
-        for i in range(9):
-            voigt_row = _voigt_idx(i // 3, i % 3)
-            for j in range(9):
-                voigt_column = _voigt_idx(j // 3, j % 3)
-                full_tangent[point, 9 * i + j] = material_tangent[
-                    voigt_row, voigt_column
-                ]
+        _store_sym21(material_tangent, point, tang21)
         stress_tensor = Tensor3D(
             stress_vector[0],
             stress_vector[3],
@@ -789,132 +1055,152 @@ def _epicp_kernel(point_function: wp.Function | None) -> wp.Kernel:
     return _solid_eval_epicp
 
 
-@kernel
-def _solid_eval_eliso(
-    cells: IndexField,
-    grad: VectorField3D,
-    weight: ScalarField,
-    displacement: VectorArray,
-    bulk: Float64,
-    shear: Float64,
-    old_strain: ScalarField,
-    old_stress: ScalarField,
-    old_work: ScalarField,
-    trial_strain: ScalarField,
-    trial_stress: ScalarField,
-    trial_work: ScalarField,
-    internal_force: VectorArray,
-) -> None:
-    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    element_count = cells.shape[0]
-    width = cells.shape[1]
-    point = quadrature * element_count + element
-    grad_u = Tensor3D()
-    for local_node in range(width):
-        grad_u += wp.outer(
-            displacement[cells[element, local_node]],
-            grad[element, quadrature, local_node],
-        )
-    strain = (grad_u + wp.transpose(grad_u)) * Float64(0.5)
-    stress_tensor = isotropic_3d(strain, bulk, shear)
-    strain_vector = VoigtVector(
-        strain[0, 0],
-        strain[1, 1],
-        strain[2, 2],
-        Float64(2.0) * strain[0, 1],
-        Float64(2.0) * strain[0, 2],
-        Float64(2.0) * strain[1, 2],
+@lru_cache(maxsize=1)
+def _eliso_kernel() -> wp.Kernel:
+    """Compile the linear elastic solid kernel lazily on first use."""
+    material_kernel = cast(
+        "Callable[[Callable[..., None]], wp.Kernel]",
+        wp.kernel(module="unique", enable_backward=False),
     )
-    sn = VoigtVector(
-        stress_tensor[0, 0],
-        stress_tensor[1, 1],
-        stress_tensor[2, 2],
-        stress_tensor[0, 1],
-        stress_tensor[0, 2],
-        stress_tensor[1, 2],
-    )
-    work_increment = Float64(0.0)
-    for k in range(6):
-        trial_strain[k, point] = strain_vector[k]
-        trial_stress[k, point] = sn[k]
-        work_increment += (
-            Float64(0.5)
-            * (old_stress[k, point] + sn[k])
-            * (strain_vector[k] - old_strain[k, point])
+
+    @material_kernel
+    def _solid_eval_eliso(
+        cells: IndexField,
+        grad: VectorField3D,
+        weight: ScalarField,
+        displacement: VectorArray,
+        bulk: Float64,
+        shear: Float64,
+        old_strain: ScalarField,
+        old_stress: ScalarField,
+        old_work: ScalarField,
+        trial_strain: ScalarField,
+        trial_stress: ScalarField,
+        trial_work: ScalarField,
+        internal_force: VectorArray,
+    ) -> None:
+        element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+        element_count = cells.shape[0]
+        width = cells.shape[1]
+        point = quadrature * element_count + element
+        grad_u = Tensor3D()
+        for local_node in range(width):
+            grad_u += wp.outer(
+                displacement[cells[element, local_node]],
+                grad[element, quadrature, local_node],
+            )
+        strain = (grad_u + wp.transpose(grad_u)) * Float64(0.5)
+        stress_tensor = isotropic_3d(strain, bulk, shear)
+        strain_vector = VoigtVector(
+            strain[0, 0],
+            strain[1, 1],
+            strain[2, 2],
+            Float64(2.0) * strain[0, 1],
+            Float64(2.0) * strain[0, 2],
+            Float64(2.0) * strain[1, 2],
         )
-    trial_work[0, point] = old_work[0, point] + work_increment
-    trial_work[1, point] = old_work[1, point] + work_increment
-    trial_work[2, point] = old_work[2, point]
-    trial_work[3, point] = old_work[3, point]
-    point_weight = weight[element, quadrature]
-    for local_node in range(width):
-        wp.atomic_add(
-            internal_force,
-            cells[element, local_node],
-            (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+        sn = VoigtVector(
+            stress_tensor[0, 0],
+            stress_tensor[1, 1],
+            stress_tensor[2, 2],
+            stress_tensor[0, 1],
+            stress_tensor[0, 2],
+            stress_tensor[1, 2],
         )
+        work_increment = Float64(0.0)
+        for k in range(6):
+            trial_strain[k, point] = strain_vector[k]
+            trial_stress[k, point] = sn[k]
+            work_increment += (
+                Float64(0.5)
+                * (old_stress[k, point] + sn[k])
+                * (strain_vector[k] - old_strain[k, point])
+            )
+        trial_work[0, point] = old_work[0, point] + work_increment
+        trial_work[1, point] = old_work[1, point] + work_increment
+        trial_work[2, point] = old_work[2, point]
+        trial_work[3, point] = old_work[3, point]
+        point_weight = weight[element, quadrature]
+        for local_node in range(width):
+            wp.atomic_add(
+                internal_force,
+                cells[element, local_node],
+                (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+            )
+
+    return _solid_eval_eliso
 
 
-@kernel
-def _solid_eval_visco(
-    cells: IndexField,
-    grad: VectorField3D,
-    weight: ScalarField,
-    displacement: VectorArray,
-    mat: ScalarField,
-    zener: int,
-    dt: Float64,
-    ev_old: TensorField,
-    ev_new: TensorField,
-    acc_old: ScalarField,
-    acc_new: ScalarField,
-    prev_strain_m: TensorArray,
-    prev_stress_m: TensorArray,
-    trial_strain_m: TensorArray,
-    trial_stress_m: TensorArray,
-    work_old: ScalarField,
-    work_new: ScalarField,
-    internal_force: VectorArray,
-    write_trial: int,
-) -> None:
-    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    element_count = cells.shape[0]
-    width = cells.shape[1]
-    point = quadrature * element_count + element
-    grad_u = Tensor3D()
-    for local_node in range(width):
-        grad_u += wp.outer(
-            displacement[cells[element, local_node]],
-            grad[element, quadrature, local_node],
-        )
-    strain = (grad_u + wp.transpose(grad_u)) * Float64(0.5)
-    stress_tensor = visco_point_update(
-        point,
-        0,
-        strain,
-        mat,
-        zener,
-        dt,
-        ev_old,
-        ev_new,
-        acc_old,
-        acc_new,
-        prev_strain_m,
-        prev_stress_m,
-        work_old,
-        work_new,
-        write_trial,
+@lru_cache(maxsize=1)
+def _visco_kernel() -> wp.Kernel:
+    """Compile the viscoelastic solid kernel lazily on first use."""
+    material_kernel = cast(
+        "Callable[[Callable[..., None]], wp.Kernel]",
+        wp.kernel(module="unique", enable_backward=False),
     )
-    if write_trial != 0:
-        trial_strain_m[point] = strain
-        trial_stress_m[point] = stress_tensor
-    point_weight = weight[element, quadrature]
-    for local_node in range(width):
-        wp.atomic_add(
-            internal_force,
-            cells[element, local_node],
-            (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+
+    @material_kernel
+    def _solid_eval_visco(
+        cells: IndexField,
+        grad: VectorField3D,
+        weight: ScalarField,
+        displacement: VectorArray,
+        mat: ScalarField,
+        zener: int,
+        dt: Float64,
+        ev_old: TensorField,
+        ev_new: TensorField,
+        acc_old: ScalarField,
+        acc_new: ScalarField,
+        prev_strain_m: TensorArray,
+        prev_stress_m: TensorArray,
+        trial_strain_m: TensorArray,
+        trial_stress_m: TensorArray,
+        work_old: ScalarField,
+        work_new: ScalarField,
+        internal_force: VectorArray,
+        write_trial: int,
+    ) -> None:
+        element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+        element_count = cells.shape[0]
+        width = cells.shape[1]
+        point = quadrature * element_count + element
+        grad_u = Tensor3D()
+        for local_node in range(width):
+            grad_u += wp.outer(
+                displacement[cells[element, local_node]],
+                grad[element, quadrature, local_node],
+            )
+        strain = (grad_u + wp.transpose(grad_u)) * Float64(0.5)
+        stress_tensor = visco_point_update(
+            point,
+            0,
+            strain,
+            mat,
+            zener,
+            dt,
+            ev_old,
+            ev_new,
+            acc_old,
+            acc_new,
+            prev_strain_m,
+            prev_stress_m,
+            work_old,
+            work_new,
+            write_trial,
         )
+        if write_trial != 0:
+            trial_strain_m[point] = strain
+            trial_stress_m[point] = stress_tensor
+        point_weight = weight[element, quadrature]
+        for local_node in range(width):
+            wp.atomic_add(
+                internal_force,
+                cells[element, local_node],
+                (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+            )
+
+    return _solid_eval_visco
 
 
 @kernel
@@ -976,6 +1262,40 @@ def _solid_add_du(
         current[1] + free_mask[1] * increment[1],
         current[2] + free_mask[2] * increment[2],
     )
+
+
+@kernel
+def _solid_set_trial_u(
+    base_displacement: VectorArray,
+    correction: VectorArray,
+    free: VectorArray,
+    alpha: Float64,
+    trial_displacement: VectorArray,
+) -> None:
+    node = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    free_mask = free[node]
+    increment = correction[node]
+    base = base_displacement[node]
+    trial_displacement[node] = Vector3D(
+        base[0] + alpha * free_mask[0] * increment[0],
+        base[1] + alpha * free_mask[1] * increment[1],
+        base[2] + alpha * free_mask[2] * increment[2],
+    )
+
+
+@kernel
+def _solid_dot_free(
+    vec_a: VectorArray,
+    vec_b: VectorArray,
+    free: VectorArray,
+    buckets: ScalarArray,
+) -> None:
+    node = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    fm = free[node]
+    a = vec_a[node]
+    b = vec_b[node]
+    val = fm[0] * a[0] * b[0] + fm[1] * a[1] * b[1] + fm[2] * a[2] * b[2]
+    wp.atomic_add(buckets, node & (_BUCKETS - 1), val)
 
 
 @kernel
@@ -1102,6 +1422,8 @@ class WarpSolidEngine:
         *,
         device: str = "cuda:0",
         epicp_point: wp.Function | None = None,
+        epicp_pass_props: bool = False,
+        mixed_precision: bool = False,
     ) -> None:
         if props is None and law_name != "HYBRID":
             msg = f"{law_name} requires material properties"
@@ -1111,13 +1433,27 @@ class WarpSolidEngine:
         self.elm_type = elm_type
         self.law_name = law_name
         self.epicp_point = epicp_point
+        self.epicp_pass_props = epicp_pass_props
         self.n_nodes = len(nodes)
         self.grid_side = (
             grid_side(nodes)
             if elm_type == "hex8" and wp.get_device(device).is_cuda
             else 0
         )
-        self.grid_pre = None
+        self.grid_pre: Any = None
+        colors = (
+            structured_hex8_colors(self.grid_side, elements)
+            if mixed_precision and self.grid_side > 0 and law_name != "HYBRID"
+            else None
+        )
+        if mixed_precision and colors is None:
+            msg = "Mixed precision needs a regular CUDA Hex8 cube with odd side >= 9"
+            raise ValueError(msg)
+        self.stencil: StructuredSolidCG | None = (
+            StructuredSolidCG(self.grid_side, colors, device=device)
+            if colors is not None
+            else None
+        )
         self.n_elem, self.width = elements.shape
         ref_d, ref_w = _reference_rule(elm_type)
         self.nq = len(ref_w)
@@ -1128,6 +1464,7 @@ class WarpSolidEngine:
             else np.ascontiguousarray(props, dtype=np.float64).ravel()
         )
         self.has_trial = False
+        self._last_force_scale = 1.0
         self._cached_iso_key: tuple[Any, ...] | None = None
         self._cached_bsr: Any = None
         self._cached_pre: Any = None
@@ -1159,9 +1496,18 @@ class WarpSolidEngine:
             if int(self.bad.numpy()[0]):
                 msg = "invalid 3D element orientation (detJ <= 0)"
                 raise ValueError(msg)
+            if self.stencil is not None:
+                # All elements on a uniform Cartesian cube share one reference cell
+                # when every element uses the same local node ordering.
+                rel = elements - elements[:, :1]
+                if np.all(rel == rel[:1]):
+                    self.stencil.set_uniform_geometry(
+                        self.grad[0].numpy(), self.weight[0].numpy()
+                    )
 
             self.u = wp.zeros(self.n_nodes, dtype=Vector3D)
             self.trial_u = wp.zeros(self.n_nodes, dtype=Vector3D)
+            self._u_prev = wp.zeros(self.n_nodes, dtype=Vector3D)
             self.u_bc = wp.zeros(self.n_nodes, dtype=Vector3D)
             self.du_bc = wp.zeros(self.n_nodes, dtype=Vector3D)
             self.free = wp.ones(self.n_nodes, dtype=Vector3D)
@@ -1175,10 +1521,15 @@ class WarpSolidEngine:
             self.res_sq = wp.zeros(1, dtype=Float64)
             self.fint_sq = wp.zeros(1, dtype=Float64)
 
-            size = self.n_elem * self.width * self.width
-            self.rows = wp.empty(size, dtype=wp.int32)
-            self.cols = wp.empty(size, dtype=wp.int32)
-            self.blocks = wp.empty(size, dtype=Tensor3D)
+            if self.stencil is None or law_name == "HYBRID":
+                size = self.n_elem * self.width * self.width
+                self.rows: Any = wp.empty(size, dtype=wp.int32)
+                self.cols: Any = wp.empty(size, dtype=wp.int32)
+                self.blocks: Any = wp.empty(size, dtype=Tensor3D)
+            else:
+                self.rows = None
+                self.cols = None
+                self.blocks = None
 
             self.old_strain = wp.zeros((6, self.n_gp), dtype=Float64)
             self.trial_strain = wp.zeros((6, self.n_gp), dtype=Float64)
@@ -1188,6 +1539,7 @@ class WarpSolidEngine:
             self.trial_work = wp.zeros((4, self.n_gp), dtype=Float64)
 
             self.tang81: Any = None
+            self.tang21: Any = None
             self._accepted_tangent: Any = None
             self.old_state: Any = None
             self.trial_state: Any = None
@@ -1217,11 +1569,12 @@ class WarpSolidEngine:
                 self.d_props = wp.array(self.props, dtype=Float64)
                 self.old_state = wp.zeros((33, self.n_gp), dtype=Float64)
                 self.trial_state = wp.zeros((33, self.n_gp), dtype=Float64)
-                self.tang81 = wp.empty((self.n_gp, 81), dtype=Float64)
+                self.tang21 = wp.empty((self.n_gp, 21), dtype=Float64)
             elif law_name == "EPICP":
+                self.d_props = wp.array(self.props, dtype=Float64)
                 self.old_state = wp.zeros((8, self.n_gp), dtype=Float64)
                 self.trial_state = wp.zeros((8, self.n_gp), dtype=Float64)
-                self.tang81 = wp.empty((self.n_gp, 81), dtype=Float64)
+                self.tang21 = wp.empty((self.n_gp, 21), dtype=Float64)
             elif law_name in {"ZENER_closed", "PRONK_closed"}:
                 mat, _ = visco_coefficients(law_name, 1.0, self.props)
                 self._visco_mat_host = mat
@@ -1248,7 +1601,10 @@ class WarpSolidEngine:
         if key != self._mask_key:
             self.free.assign(np.ascontiguousarray(free3))
             self._mask_key = key
-            if self.grid_side:
+            if self.stencil is not None:
+                self.stencil.set_free_mask(free3)
+                self.grid_pre = self.stencil
+            elif self.grid_side:
                 self.grid_pre = solid_bpx(self.grid_side, self.free, free3)
             self._cached_iso_key = None
         return key
@@ -1260,6 +1616,7 @@ class WarpSolidEngine:
         rhs: wp.array[Any],
         *,
         tol: float = 1e-11,
+        atol: float = 0.0,
     ) -> None:
         self.du.zero_()
         result = cg(
@@ -1268,6 +1625,7 @@ class WarpSolidEngine:
             self.du,
             M=linear_preconditioner,
             tol=tol,
+            atol=atol,
             maxiter=max(1000, 4 * self.n_nodes),
             check_every=10,
         )
@@ -1282,12 +1640,22 @@ class WarpSolidEngine:
             )
             raise RuntimeError(msg)
 
+    def _dot_free(self, vec_a: wp.array[Any], vec_b: wp.array[Any]) -> float:
+        self.res_buckets.zero_()
+        wp.launch(
+            _solid_dot_free,
+            self.n_nodes,
+            inputs=[vec_a, vec_b, self.free, self.res_buckets],
+        )
+        wp.launch(_solid_finish_sum, 1, inputs=[self.res_buckets, self.res_sq])
+        return float(self.res_sq.numpy()[0])
+
     def _eval_nonlinear(self, u_arr: wp.array[Any]) -> bool:
         self.trial_fint.zero_()
         self.bad.zero_()
         if self.law_name == "NEOHC":
             wp.launch(
-                _solid_eval_neohc,
+                _neohc_kernel(),
                 (self.n_elem, self.nq),
                 inputs=[
                     self.cells,
@@ -1310,7 +1678,7 @@ class WarpSolidEngine:
             )
         elif self.law_name == "EPCHA":
             wp.launch(
-                _solid_eval_epcha,
+                _epcha_kernel(),
                 (self.n_elem, self.nq),
                 inputs=[
                     self.cells,
@@ -1326,7 +1694,7 @@ class WarpSolidEngine:
                     self.trial_stress,
                     self.trial_state,
                     self.trial_work,
-                    self.tang81,
+                    self.tang21,
                     self.trial_fint,
                     self.bad,
                 ],
@@ -1334,19 +1702,35 @@ class WarpSolidEngine:
         elif self.law_name == "EPICP":
             bulk = self.props[0] / (3.0 * (1.0 - 2.0 * self.props[1]))
             shear = self.props[0] / (2.0 * (1.0 + self.props[1]))
+            strength = (
+                float(self.props[_EPICP_STRENGTH_IDX])
+                if len(self.props) > _EPICP_STRENGTH_IDX
+                else 0.0
+            )
+            hardening = (
+                float(self.props[_EPICP_HARDENING_IDX])
+                if len(self.props) > _EPICP_HARDENING_IDX
+                else 0.0
+            )
+            root = (
+                bool(self.props[_EPICP_EXPONENT_IDX] == _ROOT_HARDENING_EXPONENT)
+                if len(self.props) > _EPICP_EXPONENT_IDX
+                else False
+            )
             wp.launch(
-                _epicp_kernel(self.epicp_point),
+                _epicp_kernel(self.epicp_point, pass_props=self.epicp_pass_props),
                 (self.n_elem, self.nq),
                 inputs=[
                     self.cells,
                     self.grad,
                     self.weight,
                     u_arr,
+                    self.d_props,
                     Float64(bulk),
                     Float64(shear),
-                    Float64(self.props[3]),
-                    Float64(self.props[4]),
-                    bool(self.props[5] == _ROOT_HARDENING_EXPONENT),
+                    Float64(strength),
+                    Float64(hardening),
+                    root,
                     self.old_strain,
                     self.old_stress,
                     self.old_state,
@@ -1355,7 +1739,7 @@ class WarpSolidEngine:
                     self.trial_stress,
                     self.trial_state,
                     self.trial_work,
-                    self.tang81,
+                    self.tang21,
                     self.trial_fint,
                     self.bad,
                 ],
@@ -1385,12 +1769,134 @@ class WarpSolidEngine:
         wp.launch(_solid_finish_sum, 1, inputs=[self.fint_buckets, self.fint_sq])
         if int(self.bad.numpy()[0]):
             return False, float("inf")
-        error, _ = force_error(
+        error, scale = force_error(
             float(self.res_sq.numpy()[0]),
             float(self.fint_sq.numpy()[0]),
             self.force_scale,
         )
+        if math.isfinite(scale):
+            self._last_force_scale = scale
         return math.isfinite(error), error
+
+    def _assemble_and_solve_tangent(
+        self,
+        tangent: wp.array[Any],
+        *,
+        is_sym21: bool,
+        rtol: float,
+        abs_tol: float,
+    ) -> None:
+        if self.stencil is not None:
+            self._cached_iso_key = None
+            if is_sym21:
+                self.stencil.assemble_sym21(self.cells, self.grad, self.weight, tangent)
+            else:
+                self.stencil.assemble_gen81(self.cells, self.grad, self.weight, tangent)
+            iters, rel_err = self.stencil.solve(
+                self.rhs,
+                self.free,
+                self.du,
+                rtol=rtol,
+                abs_tol=abs_tol,
+                maxiter=max(1000, 4 * self.n_nodes),
+            )
+            if not math.isfinite(rel_err):
+                msg = f"3D Warp stencil CG failed after {iters} iterations ({rel_err})"
+                raise RuntimeError(msg)
+            return
+
+        if is_sym21:
+            wp.launch(
+                _solid_assemble_sym21,
+                (self.n_elem, self.width, self.width),
+                inputs=[
+                    self.cells,
+                    self.grad,
+                    self.weight,
+                    self.free,
+                    tangent,
+                    self.rows,
+                    self.cols,
+                    self.blocks,
+                ],
+            )
+        else:
+            wp.launch(
+                _solid_assemble_general,
+                (self.n_elem, self.width, self.width),
+                inputs=[
+                    self.cells,
+                    self.grad,
+                    self.weight,
+                    self.free,
+                    tangent,
+                    self.rows,
+                    self.cols,
+                    self.blocks,
+                ],
+            )
+        stiffness = bsr_from_triplets(
+            self.n_nodes, self.n_nodes, self.rows, self.cols, self.blocks
+        )
+        preconditioner_op = self.grid_pre or preconditioner(stiffness, "diag")
+        self._linear_solve(
+            stiffness, preconditioner_op, self.rhs, tol=rtol, atol=abs_tol
+        )
+
+    def _solve_isotropic(
+        self,
+        mask_key: bytes,
+        bulk: float,
+        shear: float,
+        *,
+        rtol: float = 1e-11,
+        abs_tol: float = 0.0,
+    ) -> None:
+        key = (mask_key, round(bulk, 12), round(shear, 12))
+        if self.stencil is not None:
+            if self._cached_iso_key != key:
+                self.stencil.assemble_isotropic(
+                    self.cells, self.grad, self.weight, bulk, shear
+                )
+                self._cached_iso_key = key
+            iters, rel_err = self.stencil.solve(
+                self.rhs,
+                self.free,
+                self.du,
+                rtol=rtol,
+                abs_tol=abs_tol,
+                maxiter=max(1000, 4 * self.n_nodes),
+            )
+            if not math.isfinite(rel_err):
+                msg = f"3D Warp stencil CG failed after {iters} iterations ({rel_err})"
+                raise RuntimeError(msg)
+            return
+        stiffness, preconditioner_op = self._get_iso_bsr(mask_key, bulk, shear)
+        self._linear_solve(
+            stiffness, preconditioner_op, self.rhs, tol=rtol, atol=abs_tol
+        )
+
+    def _eval_and_residual(self) -> tuple[bool, float]:
+        if not self._eval_nonlinear(self.trial_u):
+            return False, float("inf")
+        return self._compute_residual()
+
+    def _line_search_step(
+        self, last_err: float, tol_nr: float, w0: float
+    ) -> tuple[bool, float]:
+        def evaluate(step: float) -> tuple[bool, float, float]:
+            wp.launch(
+                _solid_set_trial_u,
+                self.n_nodes,
+                inputs=[self._u_prev, self.du, self.free, Float64(step), self.trial_u],
+            )
+            valid, error = self._eval_and_residual()
+            return valid, error, self._last_force_scale
+
+        valid, error, _ = search_direction(
+            evaluate, lambda: self._dot_free(self.rhs, self.du), last_err, tol_nr, w0
+        )
+        return valid, error
 
     def _get_iso_bsr(
         self, mask_key: bytes, bulk: float, shear: float
@@ -1419,6 +1925,108 @@ class WarpSolidEngine:
             self._cached_iso_key = key
         return self._cached_bsr, self._cached_pre
 
+    def _advance_linear(
+        self, mask_key: bytes, dt: float, tol_nr: float
+    ) -> tuple[bool, int, float]:
+        if self.law_name == "ELISO":
+            bulk = float(self.props[0] / (3.0 * (1.0 - 2.0 * self.props[1])))
+            shear = float(self.props[0] / (2.0 * (1.0 + self.props[1])))
+        else:
+            _, (bulk_val, shear_val) = visco_coefficients(self.law_name, dt, self.props)
+            bulk, shear = float(bulk_val), float(shear_val)
+        wp.launch(
+            _solid_apply_bc_delta,
+            self.n_nodes,
+            inputs=[self.u, self.u_bc, self.free, self.trial_u, self.du_bc],
+        )
+
+        def eval_linear(write_trial: int) -> tuple[bool, float]:
+            self.trial_fint.zero_()
+            if self.law_name == "ELISO":
+                wp.launch(
+                    _eliso_kernel(),
+                    (self.n_elem, self.nq),
+                    inputs=[
+                        self.cells,
+                        self.grad,
+                        self.weight,
+                        self.trial_u,
+                        Float64(bulk),
+                        Float64(shear),
+                        self.old_strain,
+                        self.old_stress,
+                        self.old_work,
+                        self.trial_strain,
+                        self.trial_stress,
+                        self.trial_work,
+                        self.trial_fint,
+                    ],
+                )
+            else:
+                z = 1 if self.law_name == "ZENER_closed" else 0
+                wp.launch(
+                    _visco_kernel(),
+                    (self.n_elem, self.nq),
+                    inputs=[
+                        self.cells,
+                        self.grad,
+                        self.weight,
+                        self.trial_u,
+                        self.visco_mat_dev,
+                        z,
+                        Float64(dt),
+                        self.ev_old,
+                        self.ev_new,
+                        self.acc_old,
+                        self.acc_new,
+                        self.prev_strain_m,
+                        self.prev_stress_m,
+                        self.trial_strain_m,
+                        self.trial_stress_m,
+                        self.old_work,
+                        self.trial_work,
+                        self.trial_fint,
+                        write_trial,
+                    ],
+                )
+            self.bad.zero_()
+            return self._compute_residual()
+
+        ok, residual_error = eval_linear(0)
+        if not ok:
+            return False, 0, float("inf")
+        n_iter = 0
+        if residual_error > tol_nr:
+            if self.stencil is not None:
+                for _ in range(3):
+                    self._solve_isotropic(
+                        mask_key,
+                        bulk,
+                        shear,
+                        rtol=1e-5,
+                        abs_tol=0.01 * tol_nr * self._last_force_scale,
+                    )
+                    wp.launch(
+                        _solid_add_du,
+                        self.n_nodes,
+                        inputs=[self.trial_u, self.du, self.free],
+                    )
+                    n_iter = 1
+                    ok, residual_error = eval_linear(0)
+                    if not ok or residual_error <= tol_nr:
+                        break
+            else:
+                self._solve_isotropic(mask_key, bulk, shear, rtol=1e-11)
+                wp.launch(
+                    _solid_add_du,
+                    self.n_nodes,
+                    inputs=[self.trial_u, self.du, self.free],
+                )
+                n_iter = 1
+        ok, residual_error = eval_linear(1)
+        self.has_trial = ok and residual_error <= tol_nr
+        return self.has_trial, n_iter, residual_error
+
     def advance(
         self,
         *,
@@ -1446,134 +2054,7 @@ class WarpSolidEngine:
 
             # Fast linear single-solve path for ELISO, ZENER_closed and PRONK_closed
             if self.law_name in {"ELISO", "ZENER_closed", "PRONK_closed"}:
-                if self.law_name == "ELISO":
-                    bulk = self.props[0] / (3.0 * (1.0 - 2.0 * self.props[1]))
-                    shear = self.props[0] / (2.0 * (1.0 + self.props[1]))
-                else:
-                    _, (bulk, shear) = visco_coefficients(self.law_name, dt, self.props)
-                stiffness, preconditioner_op = self._get_iso_bsr(
-                    mask_key, float(bulk), float(shear)
-                )
-                # Evaluate internal force at u_trial = u_old with new BCs applied
-                wp.launch(
-                    _solid_apply_bc_delta,
-                    self.n_nodes,
-                    inputs=[self.u, self.u_bc, self.free, self.trial_u, self.du_bc],
-                )
-                self.trial_fint.zero_()
-                if self.law_name == "ELISO":
-                    wp.launch(
-                        _solid_eval_eliso,
-                        (self.n_elem, self.nq),
-                        inputs=[
-                            self.cells,
-                            self.grad,
-                            self.weight,
-                            self.trial_u,
-                            Float64(bulk),
-                            Float64(shear),
-                            self.old_strain,
-                            self.old_stress,
-                            self.old_work,
-                            self.trial_strain,
-                            self.trial_stress,
-                            self.trial_work,
-                            self.trial_fint,
-                        ],
-                    )
-                else:
-                    z = 1 if self.law_name == "ZENER_closed" else 0
-                    wp.launch(
-                        _solid_eval_visco,
-                        (self.n_elem, self.nq),
-                        inputs=[
-                            self.cells,
-                            self.grad,
-                            self.weight,
-                            self.trial_u,
-                            self.visco_mat_dev,
-                            z,
-                            Float64(dt),
-                            self.ev_old,
-                            self.ev_new,
-                            self.acc_old,
-                            self.acc_new,
-                            self.prev_strain_m,
-                            self.prev_stress_m,
-                            self.trial_strain_m,
-                            self.trial_stress_m,
-                            self.old_work,
-                            self.trial_work,
-                            self.trial_fint,
-                            0,
-                        ],
-                    )
-                self.bad.zero_()
-                ok, residual_error = self._compute_residual()
-                if not ok:
-                    return False, 0, float("inf")
-                n_iter = 0
-                if residual_error > tol_nr:
-                    self._linear_solve(
-                        stiffness, preconditioner_op, self.rhs, tol=1e-11
-                    )
-                    wp.launch(
-                        _solid_add_du,
-                        self.n_nodes,
-                        inputs=[self.trial_u, self.du, self.free],
-                    )
-                    n_iter = 1
-                self.trial_fint.zero_()
-                if self.law_name == "ELISO":
-                    wp.launch(
-                        _solid_eval_eliso,
-                        (self.n_elem, self.nq),
-                        inputs=[
-                            self.cells,
-                            self.grad,
-                            self.weight,
-                            self.trial_u,
-                            Float64(bulk),
-                            Float64(shear),
-                            self.old_strain,
-                            self.old_stress,
-                            self.old_work,
-                            self.trial_strain,
-                            self.trial_stress,
-                            self.trial_work,
-                            self.trial_fint,
-                        ],
-                    )
-                else:
-                    z = 1 if self.law_name == "ZENER_closed" else 0
-                    wp.launch(
-                        _solid_eval_visco,
-                        (self.n_elem, self.nq),
-                        inputs=[
-                            self.cells,
-                            self.grad,
-                            self.weight,
-                            self.trial_u,
-                            self.visco_mat_dev,
-                            z,
-                            Float64(dt),
-                            self.ev_old,
-                            self.ev_new,
-                            self.acc_old,
-                            self.acc_new,
-                            self.prev_strain_m,
-                            self.prev_stress_m,
-                            self.trial_strain_m,
-                            self.trial_stress_m,
-                            self.old_work,
-                            self.trial_work,
-                            self.trial_fint,
-                            1,
-                        ],
-                    )
-                ok, residual_error = self._compute_residual()
-                self.has_trial = ok and residual_error <= tol_nr
-                return self.has_trial, n_iter, residual_error
+                return self._advance_linear(mask_key, dt, tol_nr)
 
             # Nonlinear 3D Newton (NEOHC, EPCHA, EPICP) with tangent BC predictor
             wp.launch(
@@ -1581,13 +2062,15 @@ class WarpSolidEngine:
                 self.n_nodes,
                 inputs=[self.u, self.u_bc, self.free, self.trial_u, self.du_bc],
             )
+            wp.copy(self._u_prev, self.trial_u)
+            is_sym21 = self.tang21 is not None
+            predictor_tol = 5e-4 if self.stencil is not None else 1e-11
             # Fedoo can request the elastic predictor, notably at reversal.
             # The subsequent Newton iterations still use the plastic tangent.
             if elastic_initial_guess and self.law_name in {"EPICP", "EPCHA"}:
                 young, poisson_ratio = self.props[:2]
                 bulk = float(young / (3.0 * (1.0 - 2.0 * poisson_ratio)))
                 shear = float(young / (2.0 * (1.0 + poisson_ratio)))
-                stiffness, preconditioner_op = self._get_iso_bsr(mask_key, bulk, shear)
                 wp.copy(self.trial_fint, self.fint)
                 self.bad.zero_()
                 self._compute_residual()
@@ -1605,92 +2088,102 @@ class WarpSolidEngine:
                         self.rhs,
                     ],
                 )
+                self._solve_isotropic(mask_key, bulk, shear, rtol=predictor_tol)
             else:
                 # At yield, a zero strain increment may pick the elastic branch.
                 # Use the actual tangent and force from the last accepted J2 step.
                 if self._accepted_tangent is None:
                     if not self._eval_nonlinear(self.u):
                         return False, 0, float("inf")
-                    predictor_tangent = self.tang81
+                    predictor_tangent = self.tang21 if is_sym21 else self.tang81
                 else:
                     predictor_tangent = self._accepted_tangent
                     wp.copy(self.trial_fint, self.fint)
-                wp.launch(
-                    _solid_assemble_general,
-                    (self.n_elem, self.width, self.width),
-                    inputs=[
-                        self.cells,
-                        self.grad,
-                        self.weight,
-                        self.free,
-                        predictor_tangent,
-                        self.rows,
-                        self.cols,
-                        self.blocks,
-                    ],
-                )
-                stiffness = bsr_from_triplets(
-                    self.n_nodes, self.n_nodes, self.rows, self.cols, self.blocks
-                )
-                preconditioner_op = self.grid_pre or preconditioner(stiffness, "diag")
                 self.bad.zero_()
                 self._compute_residual()
+                if is_sym21:
+                    wp.launch(
+                        _solid_bc_rhs_sym21,
+                        (self.n_elem, self.nq),
+                        inputs=[
+                            self.cells,
+                            self.grad,
+                            self.weight,
+                            self.free,
+                            predictor_tangent,
+                            self.du_bc,
+                            self.rhs,
+                        ],
+                    )
+                else:
+                    wp.launch(
+                        _solid_bc_rhs,
+                        (self.n_elem, self.nq),
+                        inputs=[
+                            self.cells,
+                            self.grad,
+                            self.weight,
+                            self.free,
+                            predictor_tangent,
+                            self.du_bc,
+                            self.rhs,
+                        ],
+                    )
+                self._assemble_and_solve_tangent(
+                    predictor_tangent,
+                    is_sym21=is_sym21,
+                    rtol=predictor_tol,
+                    abs_tol=0.0,
+                )
+
+            # Safeguard predictor step against invalid kinematics (e.g. det F <= 0).
+            pred_alpha = 1.0
+            ok = False
+            last_err = float("inf")
+            for _ in range(MAX_BACKTRACKS + 1):
                 wp.launch(
-                    _solid_bc_rhs,
-                    (self.n_elem, self.nq),
+                    _solid_set_trial_u,
+                    self.n_nodes,
                     inputs=[
-                        self.cells,
-                        self.grad,
-                        self.weight,
+                        self._u_prev,
+                        self.du,
                         self.free,
-                        predictor_tangent,
-                        self.du_bc,
-                        self.rhs,
+                        Float64(pred_alpha),
+                        self.trial_u,
                     ],
                 )
-            self._linear_solve(stiffness, preconditioner_op, self.rhs, tol=1e-11)
-            wp.launch(
-                _solid_add_du, self.n_nodes, inputs=[self.trial_u, self.du, self.free]
-            )
+                ok, last_err = self._eval_and_residual()
+                if ok:
+                    break
+                pred_alpha *= 0.5
+            if not ok:
+                self.has_trial = False
+                return False, 1, float("inf")
+            if last_err <= tol_nr:
+                self.has_trial = True
+                return True, 1, last_err
 
-            last_err = float("inf")
-            for iteration in range(1, max_subiter + 1):
-                if not self._eval_nonlinear(self.trial_u):
-                    self.has_trial = False
-                    return False, iteration, float("inf")
-                ok, last_err = self._compute_residual()
+            active_tangent = self.tang21 if is_sym21 else self.tang81
+            for iteration in range(1, max_subiter):
+                cg_rtol, cg_abs = 1e-11, 0.0
+                if self.stencil is not None:
+                    cg_rtol = min(5e-3, max(1e-5, 0.02 * last_err))
+                    cg_abs = 0.01 * tol_nr * self._last_force_scale
+                self._assemble_and_solve_tangent(
+                    active_tangent,
+                    is_sym21=is_sym21,
+                    rtol=cg_rtol,
+                    abs_tol=cg_abs,
+                )
+                w0 = self._dot_free(self.rhs, self.du)
+                wp.copy(self._u_prev, self.trial_u)
+                ok, last_err = self._line_search_step(last_err, tol_nr, w0)
                 if not ok:
                     self.has_trial = False
-                    return False, iteration, float("inf")
+                    return False, iteration + 1, float("inf")
                 if last_err <= tol_nr:
                     self.has_trial = True
-                    return True, iteration, last_err
-                if iteration == max_subiter:
-                    break
-                wp.launch(
-                    _solid_assemble_general,
-                    (self.n_elem, self.width, self.width),
-                    inputs=[
-                        self.cells,
-                        self.grad,
-                        self.weight,
-                        self.free,
-                        self.tang81,
-                        self.rows,
-                        self.cols,
-                        self.blocks,
-                    ],
-                )
-                stiffness = bsr_from_triplets(
-                    self.n_nodes, self.n_nodes, self.rows, self.cols, self.blocks
-                )
-                preconditioner_op = self.grid_pre or preconditioner(stiffness, "diag")
-                self._linear_solve(stiffness, preconditioner_op, self.rhs, tol=1e-11)
-                wp.launch(
-                    _solid_add_du,
-                    self.n_nodes,
-                    inputs=[self.trial_u, self.du, self.free],
-                )
+                    return True, iteration + 1, last_err
             self.has_trial = False
             return False, max_subiter, last_err
 
@@ -1703,8 +2196,8 @@ class WarpSolidEngine:
                 # Keep the predictor intact across failed trials and retries.
                 scratch = self._accepted_tangent
                 if scratch is None:
-                    scratch = wp.empty_like(self.tang81)
-                self._accepted_tangent, self.tang81 = self.tang81, scratch
+                    scratch = wp.empty_like(self.tang21)
+                self._accepted_tangent, self.tang21 = self.tang21, scratch
             wp.copy(self.u, self.trial_u)
             wp.copy(self.fint, self.trial_fint)
             wp.copy(self.old_work, self.trial_work)

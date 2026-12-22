@@ -257,6 +257,22 @@ def _extract_solid_material(law: Any, nlgeom: Any) -> tuple[str, np.ndarray] | N
             return None
         return "ELISO", props[:2].copy()
     if name == "EPICP":
+        provider = getattr(law, "umat", None)
+        if (
+            isinstance(provider, SolidJ2)
+            and provider.property_count is not None
+            and len(props) != provider.property_count
+        ):
+            return None
+        if isinstance(provider, SolidJ2) and provider.pass_props:
+            if (
+                len(props) < 2
+                or props[0] <= 0
+                or not -1 < props[1] < 0.5
+                or (len(props) >= 3 and props[2] != 0.0)
+            ):
+                return None
+            return "EPICP", props.copy()
         if (
             len(props) != 6
             or props[2] != 0.0
@@ -610,6 +626,7 @@ class WarpSolidExecutionBackend:
         *,
         device: str = "cuda:0",
         verify: Literal["backend", "cpu"] = "backend",
+        mixed_precision: bool = False,
     ) -> None:
         self.problem = problem
         self.assembly = problem.assembly
@@ -654,7 +671,11 @@ class WarpSolidExecutionBackend:
             self.law_name,
             props,
             device=device,
+            mixed_precision=mixed_precision,
             epicp_point=provider.point if isinstance(provider, SolidJ2) else None,
+            epicp_pass_props=bool(
+                isinstance(provider, SolidJ2) and provider.pass_props
+            ),
         )
         self._fixed_mask = np.zeros(self.n_dof, dtype=bool)
         self._u_committed_host: np.ndarray | None = None
@@ -885,11 +906,15 @@ def _select_engine(
         return None
 
 
+_MIXED_PRECISION_ERROR = "mixed_precision applies to structured 3D solids only"
+
+
 def verified_solver(
     problem: Any,
     *,
     device: str = "cuda:0",
     fallback: Literal["raise", "cpu"] = "raise",
+    mixed_precision: bool = False,
 ) -> _VerifiedTrial | None:
     """Build a trial solver for the small Fedoo increment API.
 
@@ -907,6 +932,14 @@ def verified_solver(
         engine = _select_engine(problem, fallback)
         if engine is None:
             return None
+        if mixed_precision and engine is not WarpSolidExecutionBackend:
+            raise ValueError(_MIXED_PRECISION_ERROR)
+        if mixed_precision:
+            return _VerifiedTrial(
+                WarpSolidExecutionBackend(
+                    problem, device=device, verify="cpu", mixed_precision=True
+                )
+            )
         return _VerifiedTrial(engine(problem, device=device, verify="cpu"))
     except ModuleNotFoundError as exc:
         if exc.name is None or exc.name.partition(".")[0] != "simcoon_warp":

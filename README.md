@@ -113,6 +113,56 @@ The plane solver assumes hardening energy \(H p^2 / 2\). The 3D point returns it
 
 The [plane](examples/plane_j2.py) and [solid](examples/solid_j2.py) examples raise yield stress by 25% in both functions. Run them as modules from the checkout.
 
+## Load reversals and custom J2 updates
+
+For a difficult load reversal, first run Fedoo with its energy line search.
+It scales the Newton correction by looking at the work of the residual force
+along the update direction. The load history and force tolerance stay fixed.
+
+```python
+problem.set_nr_criterion("Force")
+problem.add_line_search(mode="minimize", method="Energy")
+problem.nlsolve(dt=0.25, tmax=1.0, update_dt=False, tol_nr=1e-8, max_subiter=30)
+```
+
+On a fresh problem, `wp_newton` checks the full correction and backtracks if
+needed. It recomputes each trial from committed history. The 3D solver uses
+double precision by default. To accelerate a regular CUDA Hex8 cube, opt into
+FP32 assembly and preconditioned CG. Stress, history and the final equilibrium
+check still use FP64. Check your fields against a double-precision run.
+
+```python
+problem.set_nr_criterion("Force")
+problem.nlsolve(
+    dt=0.25,
+    tmax=1.0,
+    update_dt=False,
+    tol_nr=1e-8,
+    max_subiter=30,
+    increment_solver="wp_newton",
+    increment_solver_options={"mixed_precision": True},
+)
+```
+
+The mixed solver expects a Cartesian grid in Fedoo box order with the same
+odd number of nodes on each edge (at least nine) and an aspect ratio up to
+two. Unsupported meshes raise an error. Leave out the option for other solids.
+
+To change the material in Python, write one Warp point function and pass
+`umat=fw.SolidJ2.from_point(point)` or `umat=fw.PlaneJ2.from_point(point)`.
+Fedoo can use the generated batch with its ordinary solver. The resident
+solver calls the same point during Newton iteration. The batch runs on
+`cuda:0` by default. Pass `device="cpu"` to run the batch through Warp on CPU.
+
+For custom hardening parameters the 3D point can take six arguments
+`(strain, previous_strain, previous_stress, equivalent, plastic_strain, props)`.
+Set `property_count` to check the length of the property vector before launch.
+Use the same eight state variables, four work increments and symmetric
+algorithmic tangent as EPICP. The Voce example checks the saturating law
+against Simcoon EPCHA with both backstresses disabled.
+
+[Run the Voce example](examples/solid_voce.py) with `uv run -m examples.solid_voce` from the checkout.
+
 ## Other interfaces
 
 Periodic homogenization helpers live in `fedoo_warp.periodic`. The hybrid solvers and `attach` in `fedoo_warp.experimental` require the separate Fedoo execution fork. Existing explicit imports from `fedoo_warp` still work.

@@ -13,6 +13,8 @@ import warp as wp
 import fedoo_warp as fw
 from examples.plane_j2 import experiment as plane
 from examples.solid_j2 import experiment as solid
+from examples.solid_j2 import raised_yield_3d
+from examples.solid_voce import voce_law
 from fedoo_warp.backend import _extract_plane_material, _extract_solid_material
 from fedoo_warp.solid_kernels import WarpSolidEngine
 
@@ -183,3 +185,225 @@ def test_plastic_predictor_survives_rejected_trial() -> None:
                 rtol=0,
                 atol=max(1e-12, 1e-8 * np.max(abs(ref))),
             )
+
+
+def _run_solid_case(
+    law: fd.constitutivelaw.Simcoon,
+    side: int,
+    *,
+    resident: bool,
+    reverse: bool = False,
+    nlgeom: bool | str = False,
+) -> list[tuple[np.ndarray, ...]]:
+    fd.Assembly.delete_memory()
+    fd.ModelingSpace("3D")
+    mesh = fd.mesh.box_mesh(nx=side, ny=side, nz=side, elm_type="hex8")
+    assembly = fd.Assembly.create(
+        fd.weakform.StressEquilibrium(law, nlgeom=nlgeom), mesh
+    )
+    problem = fd.problem.NonLinear(assembly)
+    problem.bc.add("Dirichlet", mesh.node_sets["bottom"], "Disp", 0.0)
+
+    def loading(time: float) -> float:
+        return 2 * time if time <= 0.5 else 1 - 3 * (time - 0.5)
+
+    problem.bc.add(
+        "Dirichlet",
+        mesh.node_sets["top"],
+        "Disp",
+        [0.006, 0.002, 0.0],
+        time_func=loading if reverse else None,
+    )
+    problem.set_nr_criterion("Force")
+    if not resident and reverse:
+        problem.add_line_search(mode="minimize", method="Energy")
+    solver = fw.resident_solver(problem, mixed_precision=True) if resident else None
+    if resident:
+        assert solver is not None
+        assert solver.trial.backend.engine.stencil is not None
+    frames = []
+
+    def save(pb: fd.problem.NonLinear) -> None:
+        state = np.array(assembly.sv["Statev"])
+        frames.append((
+            pb.get_disp().copy(),
+            np.array(assembly.sv["Stress"]),
+            state[:8],
+            np.array(assembly.sv["Wm"]),
+            np.array(pb.get_ext_forces()),
+        ))
+
+    solve = cast("Callable[..., None]", problem.nlsolve)
+    solve(
+        dt=0.25,
+        tmax=1.0,
+        tol_nr=1e-8,
+        max_subiter=30,
+        update_dt=False,
+        **({"increment_solver": solver} if resident else {}),
+        callback=save,
+        print_info=0,
+    )
+    return frames
+
+
+@pytest.mark.skipif(
+    "umat" not in inspect.signature(fd.constitutivelaw.Simcoon).parameters
+    or not hasattr(fd.problem.NonLinear, "check_increment_solver")
+    or not wp.is_cuda_available(),
+    reason="requires both Fedoo hooks and CUDA",
+)
+def test_solid_from_point_and_voce_match_native_simcoon() -> None:
+    make_law = cast(
+        "Callable[..., fd.constitutivelaw.Simcoon]", fd.constitutivelaw.Simcoon
+    )
+    # 10-arg epicp_3d_point signature via from_point
+    ref_epicp = _run_solid_case(
+        make_law("EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 0.5], tangent_mode=2),
+        side=9,
+        resident=False,
+    )
+    paired_epicp = fw.SolidJ2.from_point(raised_yield_3d)
+    assert not paired_epicp.pass_props
+    for resident in (False, True):
+        frames = _run_solid_case(
+            make_law(
+                "EPICP",
+                [210000.0, 0.3, 0.0, 200.0, 1000.0, 0.5],
+                tangent_mode=2,
+                umat=paired_epicp,
+            ),
+            side=9,
+            resident=resident,
+        )
+        for actual, expected in zip(frames, ref_epicp, strict=True):
+            for value, ref in zip(actual, expected, strict=True):
+                np.testing.assert_allclose(
+                    value, ref, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(ref)))
+                )
+
+    # Voce hardening matches native EPCHA with both backstresses disabled.
+    ref_voce = _run_solid_case(
+        make_law(
+            "EPCHA",
+            [210000.0, 0.3, 0.0, 250.0, 150.0, 20.0, 0.0, 0.0, 0.0, 0.0],
+            tangent_mode=2,
+        ),
+        side=9,
+        resident=False,
+        reverse=True,
+    )
+    paired_voce = voce_law()
+    assert paired_voce.pass_props
+    for resident in (False, True):
+        frames = _run_solid_case(
+            make_law(
+                "EPICP",
+                [210000.0, 0.3, 0.0, 250.0, 150.0, 20.0],
+                tangent_mode=2,
+                umat=paired_voce,
+            ),
+            side=9,
+            resident=resident,
+            reverse=True,
+        )
+        for actual, expected in zip(frames, ref_voce, strict=True):
+            for value, ref in zip(actual, expected, strict=True):
+                np.testing.assert_allclose(
+                    value, ref, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(ref)))
+                )
+
+
+@pytest.mark.skipif(
+    not hasattr(fd.problem.NonLinear, "check_increment_solver")
+    or not wp.is_cuda_available(),
+    reason="requires Fedoo increment hook and CUDA",
+)
+def test_linear_hardening_reversal_converges_on_4096_hex8() -> None:
+    """Reproduce and verify the previously failing 4,096-Hex8 linear reversal."""
+    make_law = cast(
+        "Callable[..., fd.constitutivelaw.Simcoon]", fd.constitutivelaw.Simcoon
+    )
+    ref_energy = _run_solid_case(
+        make_law("EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0], tangent_mode=2),
+        side=17,
+        resident=False,
+        reverse=True,
+    )
+    gpu_frames = _run_solid_case(
+        make_law("EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0], tangent_mode=2),
+        side=17,
+        resident=True,
+        reverse=True,
+    )
+    assert len(gpu_frames) == 4
+    assert gpu_frames[-1][2][1].max() > 0.02
+    for actual, expected in zip(gpu_frames, ref_energy, strict=True):
+        for value, ref in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(
+                value, ref, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(ref)))
+            )
+
+
+@pytest.mark.skipif(
+    not hasattr(fd.problem.NonLinear, "check_increment_solver")
+    or not wp.is_cuda_available(),
+    reason="requires Fedoo increment hook and CUDA",
+)
+@pytest.mark.parametrize(
+    ("name", "props", "nlgeom"),
+    [
+        ("ELISO", [210000.0, 0.3, 0.0], False),
+        ("NEOHC", [80000.0, 175000.0], "TL"),
+        (
+            "EPCHA",
+            [210000.0, 0.3, 0.0, 250.0, 100.0, 10.0, 2000.0, 5.0, 0.0, 0.0],
+            False,
+        ),
+        ("ZENER_closed", [3000.0, 0.3, 0.0, 1000.0, 0.25, 200.0, 100.0], False),
+    ],
+)
+def test_structured_solid_cg_matches_cpu_across_laws(
+    name: str, props: list[float], *, nlgeom: bool | str
+) -> None:
+    make_law = cast(
+        "Callable[..., fd.constitutivelaw.Simcoon]", fd.constitutivelaw.Simcoon
+    )
+    ref = _run_solid_case(
+        make_law(name, props, tangent_mode=2),
+        side=9,
+        resident=False,
+        nlgeom=nlgeom,
+    )
+    gpu = _run_solid_case(
+        make_law(name, props, tangent_mode=2),
+        side=9,
+        resident=True,
+        nlgeom=nlgeom,
+    )
+    for actual, expected in zip(gpu, ref, strict=True):
+        for value, target in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(
+                value, target, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(target)))
+            )
+
+
+def test_material_batch_rejects_malformed_history_before_launch() -> None:
+    law = voce_law()
+    strain = np.zeros((6, 2))
+    empty = np.empty(0)
+    rotation = np.repeat(np.eye(3)[:, :, None], 2, axis=2)
+    args = ("EPICP", strain, strain, empty, empty, strain, rotation)
+    props = np.array([210000.0, 0.3, 0.0, 250.0, 150.0, 20.0])
+    material = SimpleNamespace(umat_name="EPICP", umat=law, tangent_mode=2, props=props)
+    assert _extract_solid_material(material, nlgeom=False) is not None
+    material.props = props[:-1]
+    assert _extract_solid_material(material, nlgeom=False) is None
+    state = np.zeros((8, 2))
+    work = np.zeros((4, 2))
+    with pytest.raises(ValueError, match="material field"):
+        law(*args, props, state[:7], 0.0, 0.0, work)
+    with pytest.raises(ValueError, match="6 properties"):
+        law(*args, props[:-1], state, 0.0, 0.0, work)
+    with pytest.raises(NotImplementedError, match="integrator"):
+        law(*args, props, state, 0.0, 0.0, work, integrator="unknown")

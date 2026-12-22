@@ -151,8 +151,8 @@ class _ResidentAssembly(AssemblyBase):
             if not backend.is_eliso:
                 fields["Statev"] = partial(self._state)
         else:
-            if backend.law_name != "ELISO":
-                fields["Statev"] = partial(engine.download_statev)
+            # Simcoon exposes one state row and four work rows even for ELISO.
+            fields["Statev"] = partial(engine.download_statev)
             if backend.law_name == "NEOHC":
                 fields["F"] = partial(engine.download_F)
                 fields["PK2"] = partial(self._pk2)
@@ -187,6 +187,7 @@ def resident_solver(
     *,
     device: str = "cuda:0",
     fallback: Literal["raise", "cpu"] = "raise",
+    mixed_precision: bool = False,
 ) -> _ResidentAssembly | None:
     """Install a Warp assembly on a fresh problem and return its increment solver.
 
@@ -194,7 +195,9 @@ def resident_solver(
     Warp's internal forces. Use verified_solver for independent CPU material checks.
     Reset the problem before switching back to ordinary CPU assembly.
     """
-    trial = verified_solver(problem, device=device, fallback=fallback)
+    trial = verified_solver(
+        problem, device=device, fallback=fallback, mixed_precision=mixed_precision
+    )
     if trial is None:
         return None
     assembly = _ResidentAssembly(trial)
@@ -208,11 +211,16 @@ def newton_solver(
     device: str = "cuda:0",
     verify: Literal["device", "cpu"] = "device",
     fallback: Literal["raise", "cpu"] = "raise",
+    mixed_precision: bool = False,
 ) -> _ResidentAssembly | _VerifiedTrial | None:
     """Build wp_newton using device internal forces or a CPU material check."""
     if verify == "device":
-        return resident_solver(problem, device=device, fallback=fallback)
+        return resident_solver(
+            problem, device=device, fallback=fallback, mixed_precision=mixed_precision
+        )
     if verify == "cpu":
-        return verified_solver(problem, device=device, fallback=fallback)
+        return verified_solver(
+            problem, device=device, fallback=fallback, mixed_precision=mixed_precision
+        )
     msg = "verify must be 'device' or 'cpu'"
     raise ValueError(msg)
