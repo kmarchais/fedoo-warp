@@ -67,7 +67,7 @@ runtime-evaluated-decorators = ["warp.kernel", "warp.func", "fedoo_warp._typing.
 "benchmarks/*.py" = ["import-outside-top-level", "undocumented-public-package"]
 # Warp compiles flat, positional kernels. Splitting their register-local stages
 # can add launches. Keep explicit indexed writes since += can emit atomic adds.
-"src/fedoo_warp/{plane_kernels,solid_kernels,periodic}.py" = [
+"src/fedoo_warp/{plane_kernels,solid_kernels,solid_cg,periodic}.py" = [
     "too-many-parameters",
     "too-many-positional-parameters",
     "too-many-locals",
@@ -86,14 +86,14 @@ runtime-evaluated-decorators = ["warp.kernel", "warp.func", "fedoo_warp._typing.
 ]
 # Warp specializes scalar types at launch. Host callbacks also use optional
 # attributes specific to each of the two experimental Fedoo branches.
-"src/fedoo_warp/{periodic,point_law,backend,experimental,resident,solid_kernels,plane_accel}.py" = ["any-type"]
+"src/fedoo_warp/{periodic,point_law,backend,experimental,resident,solid_kernels,solid_cg,plane_accel}.py" = ["any-type"]
 # Preserve the NumPy and Fedoo callback arguments, including unused context.
 "src/fedoo_warp/{backend,resident,point_law}.py" = ["unused-method-parameter"]
 "tests/test_warp_backend.py" = ["unused-method-parameter"]
 # Element dimension, tensor rank and material property counts follow Fedoo and
 # Simcoon. Exact zeros select boundary conditions and constitutive branches.
-"src/fedoo_warp/{backend,experimental,periodic,plane_accel,plane_kernels,solid_grid}.py" = ["magic-value-comparison"]
-"src/fedoo_warp/{backend,periodic,plane_kernels,solid_kernels}.py" = ["float-equality-comparison"]
+"src/fedoo_warp/{backend,experimental,periodic,plane_accel,plane_kernels,solid_grid,solid_cg}.py" = ["magic-value-comparison"]
+"src/fedoo_warp/{backend,periodic,plane_kernels,solid_kernels,solid_cg}.py" = ["float-equality-comparison"]
 # Fedoo adapters access assembly internals and defer imports until dispatch.
 "src/fedoo_warp/{backend,experimental}.py" = [
     "private-member-access",
