@@ -553,40 +553,73 @@ def _solid_bc_rhs_iso(
         wp.atomic_add(rhs, i, out)
 
 
+def piola_tangent(
+    scalar: Callable[..., Any], finite: Callable[..., Any]
+) -> Callable[..., bool]:
+    r"""Pack the total Lagrangian neo-Hookean tangent :math:`\partial P/\partial F`.
+
+    For :math:`P=s F + h F^{-\mathsf{T}}`, differentiate both stress
+    factors and the inverse transpose. Rows and columns use row-major order.
+    """
+
+    def store(
+        gradient: Any,
+        inverse_t: Any,
+        shear: Any,
+        shift: Any,
+        curvature: Any,
+        packed: Any,
+        point: int,
+    ) -> bool:
+        factor = scalar(2.0) * shear / scalar(3.0)
+        for i in range(3):
+            for j in range(3):
+                for k in range(3):
+                    for m in range(3):
+                        x = inverse_t[i, j]
+                        y = inverse_t[k, m]
+                        entry = (
+                            (shear if i == k and j == m else scalar(0.0))
+                            - factor * (x * gradient[k, m] + y * gradient[i, j])
+                            + curvature * x * y
+                            - shift * inverse_t[i, m] * inverse_t[k, j]
+                        )
+                        if not finite(entry):
+                            return False
+                        packed[point, 9 * (3 * i + j) + 3 * k + m] = entry
+        return True
+
+    return store
+
+
 @lru_cache(maxsize=1)
 def _neohc_kernel() -> wp.Kernel:
-    """Compile the finite-strain neo-Hookean kernel lazily on first use."""
-    material_kernel = cast(
-        "Callable[[Callable[..., None]], wp.Kernel]",
-        wp.kernel(module="unique", enable_backward=False),
-    )
+    """Compile the finite-strain point update only for a neo-Hookean solve."""
+    compile_point = wp.func(module="unique")
+    tangent = compile_point(piola_tangent(Float64, wp.isfinite))
 
-    @material_kernel
-    def _solid_eval_neohc(
+    @compile_point
+    def integrate(
+        element: int,
+        quadrature: int,
         cells: IndexField,
         grad: VectorField3D,
         weight: ScalarField,
         displacement: VectorArray,
-        shear_modulus: Float64,
-        bulk_modulus: Float64,
-        old_f: TensorArray,
+        props: ScalarArray,
         old_strain: ScalarField,
+        _old_stress: ScalarField,
+        old_f: TensorArray,
         old_work: ScalarField,
-        trial_f: TensorArray,
         trial_strain: ScalarField,
         trial_stress: ScalarField,
+        trial_f: TensorArray,
         trial_work: ScalarField,
         full_tangent: ScalarField,
         internal_force: VectorArray,
-        failure_flag: IndexArray,
-    ) -> None:
-        r"""Assemble a total Lagrangian neo-Hookean trial.
-
-        For :math:`F=I+\sum_a u_a\otimes\nabla_X N_a`, the force contribution
-        at node :math:`a` is :math:`w\,P(F)\nabla_X N_a`. Here :math:`w` includes
-        the reference volume and :math:`P` is the first Piola stress.
-        """
-        element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    ) -> bool:
+        shear_modulus = props[0]
+        bulk_modulus = props[1]
         element_count = cells.shape[0]
         width = cells.shape[1]
         point = quadrature * element_count + element
@@ -607,17 +640,9 @@ def _neohc_kernel() -> wp.Kernel:
             trace,
         ) = neohc_cauchy_and_pk1(shear_modulus, bulk_modulus, def_grad)
         if ok == 0:
-            wp.atomic_max(failure_flag, 0, 1)
-            return
+            return False
         e_new = hencky_log_strain(def_grad)
-        delta_strain = VoigtVector(
-            e_new[0] - old_strain[0, point],
-            e_new[1] - old_strain[1, point],
-            e_new[2] - old_strain[2, point],
-            e_new[3] - old_strain[3, point],
-            e_new[4] - old_strain[4, point],
-            e_new[5] - old_strain[5, point],
-        )
+        delta_strain = e_new - load_voigt(old_strain, 0, point)
         work_increment = neohc_work_increment(
             shear_modulus,
             bulk_modulus,
@@ -640,28 +665,16 @@ def _neohc_kernel() -> wp.Kernel:
             + Float64(2.0) * scaled_shear * trace / Float64(9.0)
         )
         c_iso = volumetric_stress - scaled_shear * trace / Float64(3.0)
-        for i in range(3):
-            for j in range(3):
-                x = inverse_transpose[i, j]
-                row9 = 3 * i + j
-                for k in range(3):
-                    for tensor_column in range(3):
-                        y = inverse_transpose[k, tensor_column]
-                        col9 = 3 * k + tensor_column
-                        val = (
-                            (
-                                scaled_shear
-                                if (i == k and j == tensor_column)
-                                else Float64(0.0)
-                            )
-                            - (Float64(2.0) * scaled_shear / Float64(3.0))
-                            * (x * def_grad[k, tensor_column] + y * def_grad[i, j])
-                            + c_bulk * x * y
-                            - c_iso
-                            * inverse_transpose[i, tensor_column]
-                            * inverse_transpose[k, j]
-                        )
-                        full_tangent[point, 9 * row9 + col9] = val
+        if not tangent(
+            def_grad,
+            inverse_transpose,
+            scaled_shear,
+            c_iso,
+            c_bulk,
+            full_tangent,
+            point,
+        ):
+            return False
 
         point_weight = weight[element, quadrature]
         for local_node in range(width):
@@ -671,7 +684,9 @@ def _neohc_kernel() -> wp.Kernel:
                 (pk1 * grad[element, quadrature, local_node]) * point_weight,
             )
 
-    return _solid_eval_neohc
+        return True
+
+    return solid_kernel(integrate)
 
 
 def plastic_quadrature(
@@ -1438,6 +1453,7 @@ class WarpSolidEngine:
             self._mask_key: bytes | None = None
 
             if law_name == "NEOHC":
+                self.d_props = wp.array(self.props, dtype=Float64)
                 eye = np.broadcast_to(
                     np.eye(3, dtype=np.float64), (self.n_gp, 3, 3)
                 ).copy()
@@ -1529,54 +1545,37 @@ class WarpSolidEngine:
     def _eval_nonlinear(self, u_arr: wp.array[Any]) -> bool:
         self.trial_fint.zero_()
         self.bad.zero_()
-        if self.law_name == "NEOHC":
-            wp.launch(
-                _neohc_kernel(),
-                (self.n_elem, self.nq),
-                inputs=[
-                    self.cells,
-                    self.grad,
-                    self.weight,
-                    u_arr,
-                    Float64(self.props[0]),
-                    Float64(self.props[1]),
-                    self.old_f,
-                    self.old_strain,
-                    self.old_work,
-                    self.trial_f,
-                    self.trial_strain,
-                    self.trial_stress,
-                    self.trial_work,
-                    self.tang81,
-                    self.trial_fint,
-                    self.bad,
-                ],
-            )
+        finite_strain = self.law_name == "NEOHC"
+        if finite_strain:
+            evaluate = _neohc_kernel()
         elif self.law_name in {"EPCHA", "EPICP"}:
-            wp.launch(
-                _plastic_kernel(self.law_name, self.epicp_point, self.epicp_pass_props),
-                (self.n_elem, self.nq),
-                inputs=[
-                    self.cells,
-                    self.grad,
-                    self.weight,
-                    u_arr,
-                    self.d_props,
-                    self.old_strain,
-                    self.old_stress,
-                    self.old_state,
-                    self.old_work,
-                    self.trial_strain,
-                    self.trial_stress,
-                    self.trial_state,
-                    self.trial_work,
-                    self.tang21,
-                    self.trial_fint,
-                    self.bad,
-                ],
+            evaluate = _plastic_kernel(
+                self.law_name, self.epicp_point, self.epicp_pass_props
             )
         else:
             raise ValueError(self.law_name)
+        wp.launch(
+            evaluate,
+            (self.n_elem, self.nq),
+            inputs=[
+                self.cells,
+                self.grad,
+                self.weight,
+                u_arr,
+                self.d_props,
+                self.old_strain,
+                self.old_stress,
+                self.old_f if finite_strain else self.old_state,
+                self.old_work,
+                self.trial_strain,
+                self.trial_stress,
+                self.trial_f if finite_strain else self.trial_state,
+                self.trial_work,
+                self.tang81 if finite_strain else self.tang21,
+                self.trial_fint,
+                self.bad,
+            ],
+        )
         return int(self.bad.numpy()[0]) == 0
 
     def _compute_residual(self) -> tuple[bool, float]:
