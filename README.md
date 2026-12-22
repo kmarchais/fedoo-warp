@@ -9,7 +9,7 @@ problem.set_solver(fedoo_warp.solve, device="cuda:0")
 problem.solve()
 ```
 
-Install the package from this checkout with `uv pip install .`. The basic solver works without the plasticity extra. To exercise the nonlinear solvers and run the test suite, clone the private [simcoon-warp](https://github.com/kmarchais/simcoon-warp) repository next to this checkout and use a Python 3.12 environment.
+Install the package from this checkout with `uv pip install .`. The basic solver works without the plasticity extra. To exercise the nonlinear solvers and run the test suite, clone [simcoon-warp](https://github.com/kmarchais/simcoon-warp) next to this checkout and use a Python 3.12 environment.
 
 ```sh
 uv venv --python 3.12
@@ -19,7 +19,13 @@ uv run --no-sync python -m pytest -q
 
 ## Verified static increments
 
-This API needs the [Fedoo increment proposal](https://github.com/kmarchais/fedoo-private/compare/upstream-base...feat/verified-increments). Install that branch of Fedoo in the same environment. Set the loads and force convergence criterion on a fresh nonlinear problem before creating the solver.
+Both nonlinear providers use the external solver hook in [Fedoo #123](https://github.com/3MAH/fedoo/pull/123). Install the tested Fedoo revision in the same environment. The other Fedoo performance changes are optional.
+
+```sh
+uv pip install "fedoo @ git+https://github.com/3MAH/fedoo.git@dd5fb454ebbecd25151259b22e892da6aa0d2c21"
+```
+
+Set the loads and force convergence criterion on a fresh nonlinear problem before creating the solver.
 
 ```python
 provider = fedoo_warp.verified_solver(problem, fallback="cpu")
