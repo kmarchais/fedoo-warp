@@ -5,155 +5,212 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import warp as wp
 
-D = wp.float64
-Vec: Any = wp.vec2d
+Float64 = wp.float64
+Vector2D: Any = wp.vec2d
 TILE = 256
 if TYPE_CHECKING:
-    A = B = I = J = M = V = Any
+    ScalarArray = ScalarField = IndexArray = IndexField = BlockField = VectorArray = Any
 else:
-    A = wp.array[D]
-    B = wp.array2d[D]
-    I = wp.array[wp.int32]
-    J = wp.array2d[wp.int32]
-    M = wp.array2d[wp.mat22d]
-    V = wp.array[wp.vec2d]
+    ScalarArray = wp.array[Float64]
+    ScalarField = wp.array2d[Float64]
+    IndexArray = wp.array[wp.int32]
+    IndexField = wp.array2d[wp.int32]
+    BlockField = wp.array2d[wp.mat22d]
+    VectorArray = wp.array[wp.vec2d]
 
 
 @wp.kernel
-def assemble(offset: I, links: I, tri: J, grad: B, area: A, c: B, cols: J, blocks: M):
+def assemble(
+    offset: IndexArray,
+    links: IndexArray,
+    triangles: IndexField,
+    grad: ScalarField,
+    area: ScalarArray,
+    tangent: ScalarField,
+    cols: IndexField,
+    blocks: BlockField,
+):
     # One thread owns a row, accumulating B_i^T C B_j once per Newton solve.
-    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    row = int(wp.tid())  # ty: ignore[invalid-argument-type]
     count = wp.int32(0)
-    for k in range(offset[i], offset[i + 1]):
+    for k in range(offset[row], offset[row + 1]):
         code = links[k]
-        e = code // 3
-        a = code % 3
-        x = area[e] * grad[a, e]
-        y = area[e] * grad[a + 3, e]
-        xx = x * c[0, e] + y * c[2, e]
-        xy = x * c[1, e] + y * c[4, e]
-        xt = x * c[2, e] + y * c[5, e]
-        yx = y * c[1, e] + x * c[2, e]
-        yy = y * c[3, e] + x * c[4, e]
-        yt = y * c[4, e] + x * c[5, e]
+        element = code // 3
+        local_row = code % 3
+        weighted_dx = area[element] * grad[local_row, element]
+        weighted_dy = area[element] * grad[local_row + 3, element]
+        xx = weighted_dx * tangent[0, element] + weighted_dy * tangent[2, element]
+        xy = weighted_dx * tangent[1, element] + weighted_dy * tangent[4, element]
+        xt = weighted_dx * tangent[2, element] + weighted_dy * tangent[5, element]
+        yx = weighted_dy * tangent[1, element] + weighted_dx * tangent[2, element]
+        yy = weighted_dy * tangent[3, element] + weighted_dx * tangent[4, element]
+        yt = weighted_dy * tangent[4, element] + weighted_dx * tangent[5, element]
         for j in range(3):
-            col = tri[e, j]
+            col = triangles[element, j]
             slot = wp.int32(0)
             while slot < count:
-                if cols[slot, i] == col:
+                if cols[slot, row] == col:
                     break
                 slot += 1
-            u = grad[j, e]
-            v = grad[j + 3, e]
-            b = wp.mat22d(
-                xx * u + xt * v, xy * v + xt * u, yx * u + yt * v, yy * v + yt * u
+            gradient_x = grad[j, element]
+            gradient_y = grad[j + 3, element]
+            block = wp.mat22d(
+                xx * gradient_x + xt * gradient_y,
+                xy * gradient_y + xt * gradient_x,
+                yx * gradient_x + yt * gradient_y,
+                yy * gradient_y + yt * gradient_x,
             )
             if slot == count:
-                cols[slot, i] = col
+                cols[slot, row] = col
                 count += 1
             else:
-                b += blocks[slot, i]
-            blocks[slot, i] = b
-    cols[count, i] = -1
+                block += blocks[slot, row]
+            blocks[slot, row] = block
+    cols[count, row] = -1
 
 
 @wp.kernel
-def action(n: int, cols: J, blocks: M, mask: A, p: A, ap: A, partial: A, done: I):
-    if done[0] != 0:
-        return
-    bid, tid = wp.tid()  # ty: ignore[invalid-assignment,not-iterable]
-    i = bid * TILE + tid
-    dot = D(0.0)
-    if i < n:
-        acc = Vec()
-        for k in range(cols.shape[0]):
-            j = cols[k, i]
-            if j < 0:
-                break
-            acc += blocks[k, i] * wp.vec2d(p[j], p[n + j])
-        x = acc[0] if mask[i] != D(0.0) else p[i]
-        y = acc[1] if mask[n + i] != D(0.0) else p[n + i]
-        ap[i] = x
-        ap[n + i] = y
-        dot = p[i] * x + p[n + i] * y
-    wp.tile_store(partial, wp.tile_sum(wp.tile(dot)), offset=bid)  # ty: ignore[no-matching-overload]
-
-
-@wp.kernel
-def scatter(n: int, m: int, base: I, w: B, r: A, coarse: V, done: I):
-    if done[0] != 0:
-        return
-    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    v = wp.vec2d(r[i], r[n + i])
-    for j in range(4):
-        wp.atomic_add(coarse, base[i] + (j % 2) + (j // 2) * m, v * w[j, i])
-
-
-@wp.kernel
-def restrict(m: int, fine: V, coarse: V, done: I):
-    if done[0] != 0:
-        return
-    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    n = 2 * m - 1
-    val = wp.vec2d()
-    for j in range(3):
-        y = 2 * (i // m) + j - 1
-        for k in range(3):
-            x = 2 * (i % m) + k - 1
-            if x >= 0 and x < n and y >= 0 and y < n:
-                a = (2 - wp.abs(j - 1)) * (2 - wp.abs(k - 1))
-                val += fine[y * n + x] * (D(a) * D(0.25))
-    coarse[i] = val
-
-
-@wp.kernel
-def add_level(n: int, mask: V, level: V, coarse: V, done: I):
-    if done[0] != 0:
-        return
-    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    val = wp.cw_mul(level[i], mask[i])
-    if n > 2:
-        m = (n + 1) // 2
-        y = i // n
-        x = i % n
-        p = (y // 2) * m + x // 2
-        dx = x % 2
-        dy = (y % 2) * m
-        val += (coarse[p] + coarse[p + dx] + coarse[p + dy] + coarse[p + dx + dy]) * D(
-            0.25
-        )
-    level[i] = val
-
-
-@wp.kernel
-def prolong(
-    n: int,
-    m: int,
-    base: I,
-    w: B,
-    mask: A,
-    coarse: V,
-    r: A,
-    inv: B,
-    z: A,
-    partial: A,
-    done: I,
+def action(
+    node_count: int,
+    cols: IndexField,
+    blocks: BlockField,
+    mask: ScalarArray,
+    direction: ScalarArray,
+    matrix_product: ScalarArray,
+    partial: ScalarArray,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment,not-iterable]
     i = bid * TILE + tid
-    dot = D(0.0)
-    if i < n:
-        v = wp.vec2d()
+    dot = Float64(0.0)
+    if i < node_count:
+        row_sum = Vector2D()
+        for k in range(cols.shape[0]):
+            j = cols[k, i]
+            if j < 0:
+                break
+            row_sum += blocks[k, i] * wp.vec2d(direction[j], direction[node_count + j])
+        x = row_sum[0] if mask[i] != Float64(0.0) else direction[i]
+        y = (
+            row_sum[1]
+            if mask[node_count + i] != Float64(0.0)
+            else direction[node_count + i]
+        )
+        matrix_product[i] = x
+        matrix_product[node_count + i] = y
+        dot = direction[i] * x + direction[node_count + i] * y
+    wp.tile_store(partial, wp.tile_sum(wp.tile(dot)), offset=bid)  # ty: ignore[no-matching-overload]
+
+
+@wp.kernel
+def scatter(
+    node_count: int,
+    grid_side: int,
+    base: IndexArray,
+    weights: ScalarField,
+    residual: ScalarArray,
+    coarse: VectorArray,
+    done: IndexArray,
+):
+    if done[0] != 0:
+        return
+    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    node_residual = wp.vec2d(residual[i], residual[node_count + i])
+    for j in range(4):
+        wp.atomic_add(
+            coarse,
+            base[i] + (j % 2) + (j // 2) * grid_side,
+            node_residual * weights[j, i],
+        )
+
+
+@wp.kernel
+def restrict(
+    coarse_side: int, fine: VectorArray, coarse: VectorArray, done: IndexArray
+):
+    if done[0] != 0:
+        return
+    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    fine_side = 2 * coarse_side - 1
+    weighted_sum = wp.vec2d()
+    for j in range(3):
+        y = 2 * (i // coarse_side) + j - 1
+        for k in range(3):
+            x = 2 * (i % coarse_side) + k - 1
+            if x >= 0 and x < fine_side and y >= 0 and y < fine_side:
+                weight = (2 - wp.abs(j - 1)) * (2 - wp.abs(k - 1))
+                weighted_sum += fine[y * fine_side + x] * (
+                    Float64(weight) * Float64(0.25)
+                )
+    coarse[i] = weighted_sum
+
+
+@wp.kernel
+def add_level(
+    fine_side: int,
+    mask: VectorArray,
+    level: VectorArray,
+    coarse: VectorArray,
+    done: IndexArray,
+):
+    if done[0] != 0:
+        return
+    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    correction = wp.cw_mul(level[i], mask[i])
+    if fine_side > 2:
+        coarse_side = (fine_side + 1) // 2
+        y = i // fine_side
+        x = i % fine_side
+        p = (y // 2) * coarse_side + x // 2
+        dx = x % 2
+        dy = (y % 2) * coarse_side
+        correction += (
+            coarse[p] + coarse[p + dx] + coarse[p + dy] + coarse[p + dx + dy]
+        ) * Float64(0.25)
+    level[i] = correction
+
+
+@wp.kernel
+def prolong(
+    node_count: int,
+    grid_side: int,
+    base: IndexArray,
+    weights: ScalarField,
+    mask: ScalarArray,
+    coarse: VectorArray,
+    residual: ScalarArray,
+    inverse_diagonal: ScalarField,
+    preconditioned: ScalarArray,
+    partial: ScalarArray,
+    done: IndexArray,
+):
+    if done[0] != 0:
+        return
+    bid, tid = wp.tid()  # ty: ignore[invalid-assignment,not-iterable]
+    i = bid * TILE + tid
+    dot = Float64(0.0)
+    if i < node_count:
+        correction = wp.vec2d()
         for j in range(4):
-            v += coarse[base[i] + (j % 2) + (j // 2) * m] * w[j, i]
-        rx = r[i]
-        ry = r[n + i]
-        zx = inv[0, i] * rx + inv[1, i] * ry + mask[i] * v[0]
-        zy = inv[1, i] * rx + inv[2, i] * ry + mask[n + i] * v[1]
-        z[i] = zx
-        z[n + i] = zy
+            correction += (
+                coarse[base[i] + (j % 2) + (j // 2) * grid_side] * weights[j, i]
+            )
+        rx = residual[i]
+        ry = residual[node_count + i]
+        zx = (
+            inverse_diagonal[0, i] * rx
+            + inverse_diagonal[1, i] * ry
+            + mask[i] * correction[0]
+        )
+        zy = (
+            inverse_diagonal[1, i] * rx
+            + inverse_diagonal[2, i] * ry
+            + mask[node_count + i] * correction[1]
+        )
+        preconditioned[i] = zx
+        preconditioned[node_count + i] = zy
         dot = rx * zx + ry * zy
     wp.tile_store(partial, wp.tile_sum(wp.tile(dot)), offset=bid)  # ty: ignore[no-matching-overload]
 
@@ -165,62 +222,83 @@ class PlaneGrid:
         self.young = young
         xy = nodes[:, :2]
         self.coords = (xy - xy.min(axis=0)) / np.ptp(xy, axis=0)
-        m = 2 ** round(np.log2(np.sqrt(len(nodes)) / 2)) + 1
-        self.side = m
-        loc = self.coords * (m - 1)
-        ix = np.minimum(loc.astype(np.int32), m - 2)
-        x, y = (loc - ix).T
-        self.base = wp.array(ix[:, 0] + ix[:, 1] * m, dtype=wp.int32)
-        self.w = wp.array(
-            np.array([(1 - x) * (1 - y), x * (1 - y), (1 - x) * y, x * y]), dtype=D
+        side = 2 ** round(np.log2(np.sqrt(len(nodes)) / 2)) + 1
+        self.side = side
+        grid_coordinates = self.coords * (side - 1)
+        cell_indices = np.minimum(grid_coordinates.astype(np.int32), side - 2)
+        x, y = (grid_coordinates - cell_indices).T
+        self.base = wp.array(
+            cell_indices[:, 0] + cell_indices[:, 1] * side, dtype=wp.int32
+        )
+        self.interpolation_weights = wp.array(
+            np.array([(1 - x) * (1 - y), x * (1 - y), (1 - x) * y, x * y]),
+            dtype=Float64,
         )
         self.levels = []
-        while m > 1:
+        while side > 1:
             self.levels.append(
-                (m, wp.zeros(m * m, dtype=wp.vec2d), wp.zeros(m * m, dtype=wp.vec2d))
+                (
+                    side,
+                    wp.zeros(side * side, dtype=wp.vec2d),
+                    wp.zeros(side * side, dtype=wp.vec2d),
+                )
             )
-            m = (m + 1) // 2
+            side = (side + 1) // 2
 
     def set_mask(self, fixed):
         # Drop coarse basis functions centred on constrained nodes. The
         # exact constraint projection still acts on every fine-grid update.
-        idx, comp = np.nonzero(np.asarray(fixed).reshape(2, -1).T)
-        for m, _, mask in self.levels:
-            x, y = np.rint(self.coords[idx] * (m - 1)).astype(int).T
-            weights = np.full((m * m, 2), 0.7 / self.young)
-            weights[x + y * m, comp] = 0.0
+        indices, component = np.nonzero(np.asarray(fixed).reshape(2, -1).T)
+        for side, _, mask in self.levels:
+            x, y = np.rint(self.coords[indices] * (side - 1)).astype(int).T
+            weights = np.full((side * side, 2), 0.7 / self.young)
+            weights[x + y * side, component] = 0.0
             mask.assign(weights)
 
-    def apply(self, e):
+    def apply(self, engine):
         levels = self.levels
         first = levels[0][1]
         first.zero_()
         wp.launch(
             scatter,
-            e.N,
-            inputs=[e.N, self.side, self.base, self.w, e.r64, first, e.done],
-        )
-        for j, (m, v, _) in enumerate(levels[1:]):
-            wp.launch(restrict, m * m, inputs=[m, levels[j][1], v, e.done])
-        prev = levels[-1][1]
-        for m, v, mask in reversed(levels):
-            wp.launch(add_level, m * m, inputs=[m, mask, v, prev, e.done])
-            prev = v
-        wp.launch_tiled(
-            prolong,
-            dim=[e.n_blocks_n],
+            engine.node_count,
             inputs=[
-                e.N,
+                engine.node_count,
                 self.side,
                 self.base,
-                self.w,
-                e.mask64,
+                self.interpolation_weights,
+                engine.r64,
                 first,
-                e.r64,
-                e.inv_diag,
-                e.z64,
-                e.rho_partial,
-                e.done,
+                engine.done,
+            ],
+        )
+        for j, (side, values, _) in enumerate(levels[1:]):
+            wp.launch(
+                restrict, side * side, inputs=[side, levels[j][1], values, engine.done]
+            )
+        previous_level = levels[-1][1]
+        for side, values, mask in reversed(levels):
+            wp.launch(
+                add_level,
+                side * side,
+                inputs=[side, mask, values, previous_level, engine.done],
+            )
+            previous_level = values
+        wp.launch_tiled(
+            prolong,
+            dim=[engine.n_blocks_n],
+            inputs=[
+                engine.node_count,
+                self.side,
+                self.base,
+                self.interpolation_weights,
+                engine.mask64,
+                first,
+                engine.r64,
+                engine.inv_diag,
+                engine.z64,
+                engine.rho_partial,
+                engine.done,
             ],
             block_dim=TILE,
         )

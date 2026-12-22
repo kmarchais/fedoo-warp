@@ -11,23 +11,25 @@ from simcoon_warp.plasticity import epicp_plane_point
 
 from . import plane_accel
 
-D64 = wp.float64
-F32 = wp.float32
-I32 = wp.int32
-U8 = wp.uint8
+Float64 = wp.float64
+Float32 = wp.float32
+Int32 = wp.int32
+UInt8 = wp.uint8
 _BUCKETS = 256
 _WARMED_STRUCTURED: set[str] = set()
 
 if TYPE_CHECKING:
-    Arr64 = Arr32 = ArrI = ArrU8 = Arr2D64 = Arr2D32 = Arr2DI = Any
+    ScalarArray64 = ScalarArray32 = IndexArray = FlagArray = Field64 = Field32 = (
+        IndexField
+    ) = Any
 else:
-    Arr64 = wp.array[D64]
-    Arr32 = wp.array[F32]
-    ArrI = wp.array[I32]
-    ArrU8 = wp.array[U8]
-    Arr2D64 = wp.array2d[D64]
-    Arr2D32 = wp.array2d[F32]
-    Arr2DI = wp.array2d[I32]
+    ScalarArray64 = wp.array[Float64]
+    ScalarArray32 = wp.array[Float32]
+    IndexArray = wp.array[Int32]
+    FlagArray = wp.array[UInt8]
+    Field64 = wp.array2d[Float64]
+    Field32 = wp.array2d[Float32]
+    IndexField = wp.array2d[Int32]
 
 
 # ---------------------------------------------------------------------------
@@ -36,94 +38,142 @@ else:
 
 
 @wp.kernel
-def _sp_apply_bc(u: Arr64, trial_u: Arr64, u_bc: Arr64, mask64: Arr64, has_bc: int):
-    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    if has_bc != 0 and mask64[i] == D64(0.0):
-        trial_u[i] = u_bc[i]
+def _sp_apply_bc(
+    displacement: ScalarArray64,
+    trial_displacement: ScalarArray64,
+    prescribed_displacement: ScalarArray64,
+    mask64: ScalarArray64,
+    has_bc: int,
+):
+    dof = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    if has_bc != 0 and mask64[dof] == Float64(0.0):
+        trial_displacement[dof] = prescribed_displacement[dof]
     else:
-        trial_u[i] = u[i]
+        trial_displacement[dof] = displacement[dof]
 
 
 @wp.kernel
 def _sp_eval_mat(
-    n: int,
-    s: int,
-    N: int,
-    ix: D64,
-    iy: D64,
-    g: D64,
-    k: D64,
-    sy: D64,
-    h: D64,
+    nodes_per_side: int,
+    cells_per_side: int,
+    node_count: int,
+    inverse_dx: Float64,
+    inverse_dy: Float64,
+    shear_modulus: Float64,
+    bulk_modulus: Float64,
+    yield_stress: Float64,
+    hardening_modulus: Float64,
     is_eliso: int,
-    pred_mode: int,
-    u_old: Arr64,
-    u_trial: Arr64,
-    old_stress: Arr2D64,
-    old_state: Arr2D64,
-    trial_stress: Arr2D64,
-    trial_state: Arr2D64,
-    c32: Arr2D32,
-    el_flag: ArrU8,
+    predictor_mode: int,
+    previous_displacement: ScalarArray64,
+    trial_displacement: ScalarArray64,
+    old_stress: Field64,
+    old_state: Field64,
+    trial_stress: Field64,
+    trial_state: Field64,
+    tangent32: Field32,
+    elastic_flag: FlagArray,
 ):
-    e = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    row_pair = e // s
-    c = e - row_pair * s
-    r = row_pair >> 1
+    element = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    row_pair = element // cells_per_side
+    column = element - row_pair * cells_per_side
+    row = row_pair >> 1
     upper = row_pair & 1
     if upper == 0:
-        v0 = r * n + c
-        v1 = v0 + 1
-        v2 = v0 + n
-        ex = ix * (u_trial[v1] - u_trial[v0])
-        ey = iy * (u_trial[N + v2] - u_trial[N + v0])
-        gam = iy * (u_trial[v2] - u_trial[v0]) + ix * (
-            u_trial[N + v1] - u_trial[N + v0]
+        vertex_0 = row * nodes_per_side + column
+        vertex_1 = vertex_0 + 1
+        vertex_2 = vertex_0 + nodes_per_side
+        strain_xx = inverse_dx * (
+            trial_displacement[vertex_1] - trial_displacement[vertex_0]
+        )
+        strain_yy = inverse_dy * (
+            trial_displacement[node_count + vertex_2]
+            - trial_displacement[node_count + vertex_0]
+        )
+        shear_strain = inverse_dy * (
+            trial_displacement[vertex_2] - trial_displacement[vertex_0]
+        ) + inverse_dx * (
+            trial_displacement[node_count + vertex_1]
+            - trial_displacement[node_count + vertex_0]
         )
     else:
-        v0 = r * n + c + 1
-        v1 = v0 + n
-        v2 = v1 - 1
-        ex = ix * (u_trial[v1] - u_trial[v2])
-        ey = iy * (u_trial[N + v1] - u_trial[N + v0])
-        gam = iy * (u_trial[v1] - u_trial[v0]) + ix * (
-            u_trial[N + v1] - u_trial[N + v2]
+        vertex_0 = row * nodes_per_side + column + 1
+        vertex_1 = vertex_0 + nodes_per_side
+        vertex_2 = vertex_1 - 1
+        strain_xx = inverse_dx * (
+            trial_displacement[vertex_1] - trial_displacement[vertex_2]
+        )
+        strain_yy = inverse_dy * (
+            trial_displacement[node_count + vertex_1]
+            - trial_displacement[node_count + vertex_0]
+        )
+        shear_strain = inverse_dy * (
+            trial_displacement[vertex_1] - trial_displacement[vertex_0]
+        ) + inverse_dx * (
+            trial_displacement[node_count + vertex_1]
+            - trial_displacement[node_count + vertex_2]
         )
 
-    if pred_mode == 1:
+    if predictor_mode == 1:
         if upper == 0:
-            ex0 = ix * (u_old[v1] - u_old[v0])
-            ey0 = iy * (u_old[N + v2] - u_old[N + v0])
-            gam0 = iy * (u_old[v2] - u_old[v0]) + ix * (u_old[N + v1] - u_old[N + v0])
+            previous_xx = inverse_dx * (
+                previous_displacement[vertex_1] - previous_displacement[vertex_0]
+            )
+            previous_yy = inverse_dy * (
+                previous_displacement[node_count + vertex_2]
+                - previous_displacement[node_count + vertex_0]
+            )
+            previous_xy = inverse_dy * (
+                previous_displacement[vertex_2] - previous_displacement[vertex_0]
+            ) + inverse_dx * (
+                previous_displacement[node_count + vertex_1]
+                - previous_displacement[node_count + vertex_0]
+            )
         else:
-            ex0 = ix * (u_old[v1] - u_old[v2])
-            ey0 = iy * (u_old[N + v1] - u_old[N + v0])
-            gam0 = iy * (u_old[v1] - u_old[v0]) + ix * (u_old[N + v1] - u_old[N + v2])
-        dex = ex - ex0
-        dey = ey - ey0
-        dgam = gam - gam0
-        lam = k - D64(2.0) * g / D64(3.0)
-        c11 = lam + D64(2.0) * g
-        trial_stress[0, e] = old_stress[0, e] + c11 * dex + lam * dey
-        trial_stress[1, e] = old_stress[1, e] + lam * dex + c11 * dey
-        trial_stress[2, e] = old_stress[2, e] + lam * (dex + dey)
-        trial_stress[3, e] = old_stress[3, e] + g * dgam
-        for m in range(5):
-            trial_state[m, e] = old_state[m, e]
-        el_flag[e] = U8(1)
+            previous_xx = inverse_dx * (
+                previous_displacement[vertex_1] - previous_displacement[vertex_2]
+            )
+            previous_yy = inverse_dy * (
+                previous_displacement[node_count + vertex_1]
+                - previous_displacement[node_count + vertex_0]
+            )
+            previous_xy = inverse_dy * (
+                previous_displacement[vertex_1] - previous_displacement[vertex_0]
+            ) + inverse_dx * (
+                previous_displacement[node_count + vertex_1]
+                - previous_displacement[node_count + vertex_2]
+            )
+        increment_xx = strain_xx - previous_xx
+        increment_yy = strain_yy - previous_yy
+        increment_xy = shear_strain - previous_xy
+        lame_lambda = bulk_modulus - Float64(2.0) * shear_modulus / Float64(3.0)
+        c11 = lame_lambda + Float64(2.0) * shear_modulus
+        trial_stress[0, element] = (
+            old_stress[0, element] + c11 * increment_xx + lame_lambda * increment_yy
+        )
+        trial_stress[1, element] = (
+            old_stress[1, element] + lame_lambda * increment_xx + c11 * increment_yy
+        )
+        trial_stress[2, element] = old_stress[2, element] + lame_lambda * (
+            increment_xx + increment_yy
+        )
+        trial_stress[3, element] = old_stress[3, element] + shear_modulus * increment_xy
+        for component in range(5):
+            trial_state[component, element] = old_state[component, element]
+        elastic_flag[element] = UInt8(1)
         return
 
-    p0 = old_state[0, e]
+    previous_equivalent_strain = old_state[0, element]
     (
-        p1,
-        ep_xx,
-        ep_yy,
-        ep_zz,
-        ep_xy,
-        sxx,
-        syy,
-        szz,
-        sxy,
+        equivalent_strain,
+        plastic_xx,
+        plastic_yy,
+        plastic_zz,
+        plastic_xy,
+        stress_xx,
+        stress_yy,
+        stress_zz,
+        stress_xy,
         c11,
         c12,
         c16,
@@ -131,296 +181,376 @@ def _sp_eval_mat(
         c26,
         c66,
     ) = epicp_plane_point(
-        g,
-        k,
-        sy,
-        h,
-        ex,
-        ey,
-        gam,
-        p0,
-        old_state[1, e],
-        old_state[2, e],
-        old_state[3, e],
-        old_state[4, e],
+        shear_modulus,
+        bulk_modulus,
+        yield_stress,
+        hardening_modulus,
+        strain_xx,
+        strain_yy,
+        shear_strain,
+        previous_equivalent_strain,
+        old_state[1, element],
+        old_state[2, element],
+        old_state[3, element],
+        old_state[4, element],
         is_eliso,
     )
-    trial_state[0, e] = p1
-    trial_state[1, e] = ep_xx
-    trial_state[2, e] = ep_yy
-    trial_state[3, e] = ep_zz
-    trial_state[4, e] = ep_xy
-    trial_stress[0, e] = sxx
-    trial_stress[1, e] = syy
-    trial_stress[2, e] = szz
-    trial_stress[3, e] = sxy
-    if is_eliso != 0 or p1 == p0:
-        el_flag[e] = U8(1)
+    trial_state[0, element] = equivalent_strain
+    trial_state[1, element] = plastic_xx
+    trial_state[2, element] = plastic_yy
+    trial_state[3, element] = plastic_zz
+    trial_state[4, element] = plastic_xy
+    trial_stress[0, element] = stress_xx
+    trial_stress[1, element] = stress_yy
+    trial_stress[2, element] = stress_zz
+    trial_stress[3, element] = stress_xy
+    if is_eliso != 0 or equivalent_strain == previous_equivalent_strain:
+        elastic_flag[element] = UInt8(1)
     else:
-        el_flag[e] = U8(0)
-        c32[0, e] = F32(c11)
-        c32[1, e] = F32(c12)
-        c32[2, e] = F32(c16)
-        c32[3, e] = F32(c22)
-        c32[4, e] = F32(c26)
-        c32[5, e] = F32(c66)
+        elastic_flag[element] = UInt8(0)
+        tangent32[0, element] = Float32(c11)
+        tangent32[1, element] = Float32(c12)
+        tangent32[2, element] = Float32(c16)
+        tangent32[3, element] = Float32(c22)
+        tangent32[4, element] = Float32(c26)
+        tangent32[5, element] = Float32(c66)
 
 
 @wp.kernel
 def _sp_gather_fint(
-    n: int,
-    s: int,
-    N: int,
-    ax: D64,
-    ay: D64,
-    stress: Arr2D64,
-    u_trial: Arr64,
-    ext_force: Arr64,
-    mask64: Arr64,
-    fint: Arr64,
-    r32: Arr32,
-    res_buckets: Arr64,
-    fint_buckets: Arr64,
-    bad: ArrI,
+    nodes_per_side: int,
+    cells_per_side: int,
+    node_count: int,
+    half_dy: Float64,
+    half_dx: Float64,
+    stress: Field64,
+    trial_displacement: ScalarArray64,
+    ext_force: ScalarArray64,
+    mask64: ScalarArray64,
+    internal_force: ScalarArray64,
+    residual32: ScalarArray32,
+    res_buckets: ScalarArray64,
+    fint_buckets: ScalarArray64,
+    bad: IndexArray,
 ):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    r = i // n
-    c = i - r * n
-    fx = D64(0.0)
-    fy = D64(0.0)
-    if r < s and c < s:
-        e = (2 * r) * s + c
-        fx -= ax * stress[0, e] + ay * stress[3, e]
-        fy -= ax * stress[3, e] + ay * stress[1, e]
-    if r < s and c > 0:
-        e = (2 * r) * s + (c - 1)
-        fx += ax * stress[0, e]
-        fy += ax * stress[3, e]
-        e2 = (2 * r + 1) * s + (c - 1)
-        fx -= ay * stress[3, e2]
-        fy -= ay * stress[1, e2]
-    if r > 0 and c < s:
-        e = (2 * (r - 1)) * s + c
-        fx += ay * stress[3, e]
-        fy += ay * stress[1, e]
-        e2 = (2 * (r - 1) + 1) * s + c
-        fx -= ax * stress[0, e2]
-        fy -= ax * stress[3, e2]
-    if r > 0 and c > 0:
-        e = (2 * (r - 1) + 1) * s + (c - 1)
-        fx += ax * stress[0, e] + ay * stress[3, e]
-        fy += ax * stress[3, e] + ay * stress[1, e]
+    row = i // nodes_per_side
+    column = i - row * nodes_per_side
+    force_x = Float64(0.0)
+    force_y = Float64(0.0)
+    if row < cells_per_side and column < cells_per_side:
+        element = (2 * row) * cells_per_side + column
+        force_x -= half_dy * stress[0, element] + half_dx * stress[3, element]
+        force_y -= half_dy * stress[3, element] + half_dx * stress[1, element]
+    if row < cells_per_side and column > 0:
+        element = (2 * row) * cells_per_side + (column - 1)
+        force_x += half_dy * stress[0, element]
+        force_y += half_dy * stress[3, element]
+        paired_element = (2 * row + 1) * cells_per_side + (column - 1)
+        force_x -= half_dx * stress[3, paired_element]
+        force_y -= half_dx * stress[1, paired_element]
+    if row > 0 and column < cells_per_side:
+        element = (2 * (row - 1)) * cells_per_side + column
+        force_x += half_dx * stress[3, element]
+        force_y += half_dx * stress[1, element]
+        paired_element = (2 * (row - 1) + 1) * cells_per_side + column
+        force_x -= half_dy * stress[0, paired_element]
+        force_y -= half_dy * stress[3, paired_element]
+    if row > 0 and column > 0:
+        element = (2 * (row - 1) + 1) * cells_per_side + (column - 1)
+        force_x += half_dy * stress[0, element] + half_dx * stress[3, element]
+        force_y += half_dy * stress[3, element] + half_dx * stress[1, element]
 
-    fint[i] = fx
-    fint[N + i] = fy
+    internal_force[i] = force_x
+    internal_force[node_count + i] = force_y
     if not (
-        wp.isfinite(u_trial[i])
-        and wp.isfinite(u_trial[N + i])
-        and wp.isfinite(fx)
-        and wp.isfinite(fy)
+        wp.isfinite(trial_displacement[i])
+        and wp.isfinite(trial_displacement[node_count + i])
+        and wp.isfinite(force_x)
+        and wp.isfinite(force_y)
     ):
         wp.atomic_max(bad, 0, 1)
-    rx = mask64[i] * (ext_force[i] - fx)
-    ry = mask64[N + i] * (ext_force[N + i] - fy)
-    r32[i] = F32(rx)
-    r32[N + i] = F32(ry)
+    rx = mask64[i] * (ext_force[i] - force_x)
+    ry = mask64[node_count + i] * (ext_force[node_count + i] - force_y)
+    residual32[i] = Float32(rx)
+    residual32[node_count + i] = Float32(ry)
     b = i & (_BUCKETS - 1)
     wp.atomic_add(res_buckets, b, rx * rx + ry * ry)
-    wp.atomic_add(fint_buckets, b, fx * fx + fy * fy)
+    wp.atomic_add(fint_buckets, b, force_x * force_x + force_y * force_y)
 
 
 @wp.kernel
-def _finish_sum64(buckets: Arr64, out: Arr64):
+def _finish_sum64(buckets: ScalarArray64, out: ScalarArray64):
     k = int(wp.tid())  # ty: ignore[invalid-argument-type]
     v = buckets[k]
-    buckets[k] = D64(0.0)
+    buckets[k] = Float64(0.0)
     wp.atomic_add(out, 0, v)
 
 
 @wp.kernel
-def _finish_sum32(buckets: Arr32, out: Arr32):
+def _finish_sum32(buckets: ScalarArray32, out: ScalarArray32):
     k = int(wp.tid())  # ty: ignore[invalid-argument-type]
     v = buckets[k]
-    buckets[k] = F32(0.0)
+    buckets[k] = Float32(0.0)
     wp.atomic_add(out, 0, v)
 
 
 @wp.kernel
-def _zero_scalar32(out: Arr32, done: ArrI):
+def _zero_scalar32(out: ScalarArray32, done: IndexArray):
     if done[0] != 0:
         return
-    out[0] = F32(0.0)
+    out[0] = Float32(0.0)
 
 
 @wp.kernel
-def _zero_scalar64(out: Arr64):
-    out[0] = D64(0.0)
+def _zero_scalar64(out: ScalarArray64):
+    out[0] = Float64(0.0)
 
 
 _TILE_DIM = 256
 
 
 @wp.kernel
-def _tile_finish_f32(partial: Arr32, n_blocks: int, out: Arr32, done: ArrI):
+def _tile_finish_f32(
+    partial: ScalarArray32, n_blocks: int, out: ScalarArray32, done: IndexArray
+):
     if done[0] != 0:
         return
     _bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    acc = F32(0.0)
+    subtotal = Float32(0.0)
     k = tid
     while k < n_blocks:
-        acc += partial[k]
+        subtotal += partial[k]
         k += _TILE_DIM
-    s = wp.tile_sum(wp.tile(acc))
-    wp.tile_store(out, s, offset=0)  # ty: ignore[no-matching-overload]
+    tile_sum = wp.tile_sum(wp.tile(subtotal))
+    wp.tile_store(out, tile_sum, offset=0)  # ty: ignore[no-matching-overload]
 
 
 @wp.kernel
 def _sp_action_dot_tiled_f32(
-    n: int,
-    s: int,
-    N: int,
-    ix: F32,
-    iy: F32,
-    ax: F32,
-    ay: F32,
-    f_diag: F32,
-    f_lam: F32,
-    f_g: F32,
-    c32: Arr2D32,
-    el_flag: ArrU8,
-    mask32: Arr32,
-    p: Arr32,
-    ap: Arr32,
-    pap_partial: Arr32,
-    done: ArrI,
+    nodes_per_side: int,
+    cells_per_side: int,
+    node_count: int,
+    inverse_dx: Float32,
+    inverse_dy: Float32,
+    half_dy: Float32,
+    half_dx: Float32,
+    f_diag: Float32,
+    f_lam: Float32,
+    f_g: Float32,
+    tangent32: Field32,
+    el_flag: FlagArray,
+    mask32: ScalarArray32,
+    direction: ScalarArray32,
+    matrix_product: ScalarArray32,
+    pap_partial: ScalarArray32,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     i = bid * _TILE_DIM + tid
-    dot = F32(0.0)
-    if i < N:
-        r = i // n
-        c = i - r * n
-        cx = p[i]
-        cy = p[N + i]
-        mx = mask32[i]
-        my = mask32[N + i]
+    dot = Float32(0.0)
+    if i < node_count:
+        row = i // nodes_per_side
+        column = i - row * nodes_per_side
+        cx = direction[i]
+        cy = direction[node_count + i]
+        mask_x = mask32[i]
+        mask_y = mask32[node_count + i]
         # Preload at most 6 unique neighbors into registers (p is already 0 on fixed DOFs)
-        ex_p = p[i + 1] if c < s else F32(0.0)
-        ey_p = p[N + i + 1] if c < s else F32(0.0)
-        wx_p = p[i - 1] if c > 0 else F32(0.0)
-        wy_p = p[N + i - 1] if c > 0 else F32(0.0)
-        nx_p = p[i + n] if r < s else F32(0.0)
-        ny_p = p[N + i + n] if r < s else F32(0.0)
-        sx_p = p[i - n] if r > 0 else F32(0.0)
-        sy_p = p[N + i - n] if r > 0 else F32(0.0)
-        nwx_p = p[i + n - 1] if (r < s and c > 0) else F32(0.0)
-        nwy_p = p[N + i + n - 1] if (r < s and c > 0) else F32(0.0)
-        sex_p = p[i - n + 1] if (r > 0 and c < s) else F32(0.0)
-        sey_p = p[N + i - n + 1] if (r > 0 and c < s) else F32(0.0)
+        ex_p = direction[i + 1] if column < cells_per_side else Float32(0.0)
+        ey_p = (
+            direction[node_count + i + 1] if column < cells_per_side else Float32(0.0)
+        )
+        wx_p = direction[i - 1] if column > 0 else Float32(0.0)
+        wy_p = direction[node_count + i - 1] if column > 0 else Float32(0.0)
+        nx_p = direction[i + nodes_per_side] if row < cells_per_side else Float32(0.0)
+        ny_p = (
+            direction[node_count + i + nodes_per_side]
+            if row < cells_per_side
+            else Float32(0.0)
+        )
+        sx_p = direction[i - nodes_per_side] if row > 0 else Float32(0.0)
+        sy_p = direction[node_count + i - nodes_per_side] if row > 0 else Float32(0.0)
+        nwx_p = (
+            direction[i + nodes_per_side - 1]
+            if (row < cells_per_side and column > 0)
+            else Float32(0.0)
+        )
+        nwy_p = (
+            direction[node_count + i + nodes_per_side - 1]
+            if (row < cells_per_side and column > 0)
+            else Float32(0.0)
+        )
+        sex_p = (
+            direction[i - nodes_per_side + 1]
+            if (row > 0 and column < cells_per_side)
+            else Float32(0.0)
+        )
+        sey_p = (
+            direction[node_count + i - nodes_per_side + 1]
+            if (row > 0 and column < cells_per_side)
+            else Float32(0.0)
+        )
 
-        fx = F32(0.0)
-        fy = F32(0.0)
-        if r < s and c < s:
-            e = (2 * r) * s + c
-            ex = ix * (ex_p - cx)
-            ey = iy * (ny_p - cy)
-            gam = iy * (nx_p - cx) + ix * (ey_p - cy)
-            sx = F32(0.0)
-            sy = F32(0.0)
-            sxy = F32(0.0)
-            if el_flag[e] != U8(0):
-                sx = f_diag * ex + f_lam * ey
-                sy = f_lam * ex + f_diag * ey
-                sxy = f_g * gam
+        force_x = Float32(0.0)
+        force_y = Float32(0.0)
+        if row < cells_per_side and column < cells_per_side:
+            element = (2 * row) * cells_per_side + column
+            strain_xx = inverse_dx * (ex_p - cx)
+            strain_yy = inverse_dy * (ny_p - cy)
+            shear_strain = inverse_dy * (nx_p - cx) + inverse_dx * (ey_p - cy)
+            stress_xx = Float32(0.0)
+            stress_yy = Float32(0.0)
+            stress_xy = Float32(0.0)
+            if el_flag[element] != UInt8(0):
+                stress_xx = f_diag * strain_xx + f_lam * strain_yy
+                stress_yy = f_lam * strain_xx + f_diag * strain_yy
+                stress_xy = f_g * shear_strain
             else:
-                sx = c32[0, e] * ex + c32[1, e] * ey + c32[2, e] * gam
-                sy = c32[1, e] * ex + c32[3, e] * ey + c32[4, e] * gam
-                sxy = c32[2, e] * ex + c32[4, e] * ey + c32[5, e] * gam
-            fx -= ax * sx + ay * sxy
-            fy -= ax * sxy + ay * sy
-        if r < s and c > 0:
-            e = (2 * r) * s + (c - 1)
-            ex = ix * (cx - wx_p)
-            ey = iy * (nwy_p - wy_p)
-            gam = iy * (nwx_p - wx_p) + ix * (cy - wy_p)
-            sx = F32(0.0)
-            sxy = F32(0.0)
-            if el_flag[e] != U8(0):
-                sx = f_diag * ex + f_lam * ey
-                sxy = f_g * gam
+                stress_xx = (
+                    tangent32[0, element] * strain_xx
+                    + tangent32[1, element] * strain_yy
+                    + tangent32[2, element] * shear_strain
+                )
+                stress_yy = (
+                    tangent32[1, element] * strain_xx
+                    + tangent32[3, element] * strain_yy
+                    + tangent32[4, element] * shear_strain
+                )
+                stress_xy = (
+                    tangent32[2, element] * strain_xx
+                    + tangent32[4, element] * strain_yy
+                    + tangent32[5, element] * shear_strain
+                )
+            force_x -= half_dy * stress_xx + half_dx * stress_xy
+            force_y -= half_dy * stress_xy + half_dx * stress_yy
+        if row < cells_per_side and column > 0:
+            element = (2 * row) * cells_per_side + (column - 1)
+            strain_xx = inverse_dx * (cx - wx_p)
+            strain_yy = inverse_dy * (nwy_p - wy_p)
+            shear_strain = inverse_dy * (nwx_p - wx_p) + inverse_dx * (cy - wy_p)
+            stress_xx = Float32(0.0)
+            stress_xy = Float32(0.0)
+            if el_flag[element] != UInt8(0):
+                stress_xx = f_diag * strain_xx + f_lam * strain_yy
+                stress_xy = f_g * shear_strain
             else:
-                sx = c32[0, e] * ex + c32[1, e] * ey + c32[2, e] * gam
-                sxy = c32[2, e] * ex + c32[4, e] * ey + c32[5, e] * gam
-            fx += ax * sx
-            fy += ax * sxy
-            e2 = (2 * r + 1) * s + (c - 1)
-            ex2 = ix * (nx_p - nwx_p)
-            ey2 = iy * (ny_p - cy)
-            gam2 = iy * (nx_p - cx) + ix * (ny_p - nwy_p)
-            sy2 = F32(0.0)
-            sxy2 = F32(0.0)
-            if el_flag[e2] != U8(0):
+                stress_xx = (
+                    tangent32[0, element] * strain_xx
+                    + tangent32[1, element] * strain_yy
+                    + tangent32[2, element] * shear_strain
+                )
+                stress_xy = (
+                    tangent32[2, element] * strain_xx
+                    + tangent32[4, element] * strain_yy
+                    + tangent32[5, element] * shear_strain
+                )
+            force_x += half_dy * stress_xx
+            force_y += half_dy * stress_xy
+            paired_element = (2 * row + 1) * cells_per_side + (column - 1)
+            ex2 = inverse_dx * (nx_p - nwx_p)
+            ey2 = inverse_dy * (ny_p - cy)
+            gam2 = inverse_dy * (nx_p - cx) + inverse_dx * (ny_p - nwy_p)
+            sy2 = Float32(0.0)
+            sxy2 = Float32(0.0)
+            if el_flag[paired_element] != UInt8(0):
                 sy2 = f_lam * ex2 + f_diag * ey2
                 sxy2 = f_g * gam2
             else:
-                sy2 = c32[1, e2] * ex2 + c32[3, e2] * ey2 + c32[4, e2] * gam2
-                sxy2 = c32[2, e2] * ex2 + c32[4, e2] * ey2 + c32[5, e2] * gam2
-            fx -= ay * sxy2
-            fy -= ay * sy2
-        if r > 0 and c < s:
-            e = (2 * (r - 1)) * s + c
-            ex = ix * (sex_p - sx_p)
-            ey = iy * (cy - sy_p)
-            gam = iy * (cx - sx_p) + ix * (sey_p - sy_p)
-            sy = F32(0.0)
-            sxy = F32(0.0)
-            if el_flag[e] != U8(0):
-                sy = f_lam * ex + f_diag * ey
-                sxy = f_g * gam
+                sy2 = (
+                    tangent32[1, paired_element] * ex2
+                    + tangent32[3, paired_element] * ey2
+                    + tangent32[4, paired_element] * gam2
+                )
+                sxy2 = (
+                    tangent32[2, paired_element] * ex2
+                    + tangent32[4, paired_element] * ey2
+                    + tangent32[5, paired_element] * gam2
+                )
+            force_x -= half_dx * sxy2
+            force_y -= half_dx * sy2
+        if row > 0 and column < cells_per_side:
+            element = (2 * (row - 1)) * cells_per_side + column
+            strain_xx = inverse_dx * (sex_p - sx_p)
+            strain_yy = inverse_dy * (cy - sy_p)
+            shear_strain = inverse_dy * (cx - sx_p) + inverse_dx * (sey_p - sy_p)
+            stress_yy = Float32(0.0)
+            stress_xy = Float32(0.0)
+            if el_flag[element] != UInt8(0):
+                stress_yy = f_lam * strain_xx + f_diag * strain_yy
+                stress_xy = f_g * shear_strain
             else:
-                sy = c32[1, e] * ex + c32[3, e] * ey + c32[4, e] * gam
-                sxy = c32[2, e] * ex + c32[4, e] * ey + c32[5, e] * gam
-            fx += ay * sxy
-            fy += ay * sy
-            e2 = (2 * (r - 1) + 1) * s + c
-            ex2 = ix * (ex_p - cx)
-            ey2 = iy * (ey_p - sey_p)
-            gam2 = iy * (ex_p - sex_p) + ix * (ey_p - cy)
-            sx2 = F32(0.0)
-            sxy2 = F32(0.0)
-            if el_flag[e2] != U8(0):
+                stress_yy = (
+                    tangent32[1, element] * strain_xx
+                    + tangent32[3, element] * strain_yy
+                    + tangent32[4, element] * shear_strain
+                )
+                stress_xy = (
+                    tangent32[2, element] * strain_xx
+                    + tangent32[4, element] * strain_yy
+                    + tangent32[5, element] * shear_strain
+                )
+            force_x += half_dx * stress_xy
+            force_y += half_dx * stress_yy
+            paired_element = (2 * (row - 1) + 1) * cells_per_side + column
+            ex2 = inverse_dx * (ex_p - cx)
+            ey2 = inverse_dy * (ey_p - sey_p)
+            gam2 = inverse_dy * (ex_p - sex_p) + inverse_dx * (ey_p - cy)
+            sx2 = Float32(0.0)
+            sxy2 = Float32(0.0)
+            if el_flag[paired_element] != UInt8(0):
                 sx2 = f_diag * ex2 + f_lam * ey2
                 sxy2 = f_g * gam2
             else:
-                sx2 = c32[0, e2] * ex2 + c32[1, e2] * ey2 + c32[2, e2] * gam2
-                sxy2 = c32[2, e2] * ex2 + c32[4, e2] * ey2 + c32[5, e2] * gam2
-            fx -= ax * sx2
-            fy -= ax * sxy2
-        if r > 0 and c > 0:
-            e = (2 * (r - 1) + 1) * s + (c - 1)
-            ex = ix * (cx - wx_p)
-            ey = iy * (cy - sy_p)
-            gam = iy * (cx - sx_p) + ix * (cy - wy_p)
-            sx = F32(0.0)
-            sy = F32(0.0)
-            sxy = F32(0.0)
-            if el_flag[e] != U8(0):
-                sx = f_diag * ex + f_lam * ey
-                sy = f_lam * ex + f_diag * ey
-                sxy = f_g * gam
+                sx2 = (
+                    tangent32[0, paired_element] * ex2
+                    + tangent32[1, paired_element] * ey2
+                    + tangent32[2, paired_element] * gam2
+                )
+                sxy2 = (
+                    tangent32[2, paired_element] * ex2
+                    + tangent32[4, paired_element] * ey2
+                    + tangent32[5, paired_element] * gam2
+                )
+            force_x -= half_dy * sx2
+            force_y -= half_dy * sxy2
+        if row > 0 and column > 0:
+            element = (2 * (row - 1) + 1) * cells_per_side + (column - 1)
+            strain_xx = inverse_dx * (cx - wx_p)
+            strain_yy = inverse_dy * (cy - sy_p)
+            shear_strain = inverse_dy * (cx - sx_p) + inverse_dx * (cy - wy_p)
+            stress_xx = Float32(0.0)
+            stress_yy = Float32(0.0)
+            stress_xy = Float32(0.0)
+            if el_flag[element] != UInt8(0):
+                stress_xx = f_diag * strain_xx + f_lam * strain_yy
+                stress_yy = f_lam * strain_xx + f_diag * strain_yy
+                stress_xy = f_g * shear_strain
             else:
-                sx = c32[0, e] * ex + c32[1, e] * ey + c32[2, e] * gam
-                sy = c32[1, e] * ex + c32[3, e] * ey + c32[4, e] * gam
-                sxy = c32[2, e] * ex + c32[4, e] * ey + c32[5, e] * gam
-            fx += ax * sx + ay * sxy
-            fy += ax * sxy + ay * sy
+                stress_xx = (
+                    tangent32[0, element] * strain_xx
+                    + tangent32[1, element] * strain_yy
+                    + tangent32[2, element] * shear_strain
+                )
+                stress_yy = (
+                    tangent32[1, element] * strain_xx
+                    + tangent32[3, element] * strain_yy
+                    + tangent32[4, element] * shear_strain
+                )
+                stress_xy = (
+                    tangent32[2, element] * strain_xx
+                    + tangent32[4, element] * strain_yy
+                    + tangent32[5, element] * shear_strain
+                )
+            force_x += half_dy * stress_xx + half_dx * stress_xy
+            force_y += half_dy * stress_xy + half_dx * stress_yy
 
-        ax_out = fx if mx != F32(0.0) else cx
-        ay_out = fy if my != F32(0.0) else cy
-        ap[i] = ax_out
-        ap[N + i] = ay_out
+        ax_out = force_x if mask_x != Float32(0.0) else cx
+        ay_out = force_y if mask_y != Float32(0.0) else cy
+        matrix_product[i] = ax_out
+        matrix_product[node_count + i] = ay_out
         dot = cx * ax_out + cy * ay_out
 
     s_blk = wp.tile_sum(wp.tile(dot))
@@ -429,66 +559,74 @@ def _sp_action_dot_tiled_f32(
 
 @wp.kernel
 def _bpx_prolong_dot_tiled_f32(
-    D: int,
-    coarse: Arr32,
-    r_vec: Arr32,
-    z_vec: Arr32,
-    mask: Arr32,
-    n: int,
-    rho_partial: Arr32,
-    done: ArrI,
+    dof_count: int,
+    coarse: ScalarArray32,
+    r_vec: ScalarArray32,
+    z_vec: ScalarArray32,
+    mask: ScalarArray32,
+    fine_side: int,
+    rho_partial: ScalarArray32,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     i = bid * _TILE_DIM + tid
-    dot = F32(0.0)
-    if i < D:
-        m = (n + 1) // 2
-        n2 = n * n
-        comp = i // n2
-        rem = i - comp * n2
-        row = rem // n
-        col = rem - row * n
-        base = comp * m * m + (row >> 1) * m + (col >> 1)
-        right = base + (col & 1)
-        down = (row & 1) * m
-        v = coarse[base] + coarse[right] + coarse[base + down] + coarse[right + down]
-        ew = (F32(1.5) if (row == 0 or row == n - 1) else F32(1.0)) * (
-            F32(1.5) if (col == 0 or col == n - 1) else F32(1.0)
+    dot = Float32(0.0)
+    if i < dof_count:
+        coarse_side = (fine_side + 1) // 2
+        fine_size = fine_side * fine_side
+        component = i // fine_size
+        offset = i - component * fine_size
+        row = offset // fine_side
+        col = offset - row * fine_side
+        base = (
+            component * coarse_side * coarse_side
+            + (row >> 1) * coarse_side
+            + (col >> 1)
         )
-        ri = r_vec[i]
-        zi = ew * ri + F32(0.25) * mask[i] * v
-        z_vec[i] = zi
-        dot = ri * zi
+        right = base + (col & 1)
+        down = (row & 1) * coarse_side
+        coarse_sum = (
+            coarse[base] + coarse[right] + coarse[base + down] + coarse[right + down]
+        )
+        edge_weight = (
+            Float32(1.5) if (row == 0 or row == fine_side - 1) else Float32(1.0)
+        ) * (Float32(1.5) if (col == 0 or col == fine_side - 1) else Float32(1.0))
+        residual_entry = r_vec[i]
+        correction_entry = (
+            edge_weight * residual_entry + Float32(0.25) * mask[i] * coarse_sum
+        )
+        z_vec[i] = correction_entry
+        dot = residual_entry * correction_entry
     s_blk = wp.tile_sum(wp.tile(dot))
     wp.tile_store(rho_partial, s_blk, offset=bid)  # ty: ignore[no-matching-overload]
 
 
 @wp.kernel
 def _cg_step_tiled_f32(
-    D: int,
-    r: Arr32,
-    ap: Arr32,
-    rho: Arr32,
-    pap: Arr32,
-    err_partial: Arr32,
+    dof_count: int,
+    residual: ScalarArray32,
+    matrix_product: ScalarArray32,
+    rho: ScalarArray32,
+    curvature: ScalarArray32,
+    err_partial: ScalarArray32,
     compute_err: int,
-    done: ArrI,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     i = bid * _TILE_DIM + tid
-    val = F32(0.0)
-    if i < D:
-        denom = pap[0]
-        if denom > F32(0.0):
+    val = Float32(0.0)
+    if i < dof_count:
+        denom = curvature[0]
+        if denom > Float32(0.0):
             alpha = rho[0] / denom
-            ri = r[i] - alpha * ap[i]
-            r[i] = ri
+            residual_entry = residual[i] - alpha * matrix_product[i]
+            residual[i] = residual_entry
             if compute_err != 0:
-                val = ri * ri
+                val = residual_entry * residual_entry
     if compute_err != 0:
         s_blk = wp.tile_sum(wp.tile(val))
         wp.tile_store(err_partial, s_blk, offset=bid)  # ty: ignore[no-matching-overload]
@@ -496,579 +634,886 @@ def _cg_step_tiled_f32(
 
 @wp.kernel
 def _cg_dir_x_f32(
-    x: Arr32, p: Arr32, z: Arr32, next_rho: Arr32, rho: Arr32, pap: Arr32, done: ArrI
+    solution: ScalarArray32,
+    direction: ScalarArray32,
+    preconditioned: ScalarArray32,
+    next_rho: ScalarArray32,
+    rho: ScalarArray32,
+    curvature: ScalarArray32,
+    done: IndexArray,
 ):
     """Fused x += alpha * p and p = z + beta * p (loads p once)."""
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    denom = pap[0]
-    r0 = rho[0]
-    if denom <= F32(0.0):
+    denom = curvature[0]
+    previous_rho = rho[0]
+    if denom <= Float32(0.0):
         return
-    pi = p[i]
-    x[i] = x[i] + (r0 / denom) * pi
-    beta = (next_rho[0] / r0) if r0 > F32(0.0) else F32(0.0)
-    p[i] = z[i] + beta * pi
+    direction_entry = direction[i]
+    solution[i] = solution[i] + (previous_rho / denom) * direction_entry
+    beta = (next_rho[0] / previous_rho) if previous_rho > Float32(0.0) else Float32(0.0)
+    direction[i] = preconditioned[i] + beta * direction_entry
 
 
 @wp.kernel
 def _sp_action_dot_f32(
-    n: int,
-    s: int,
-    N: int,
-    ix: F32,
-    iy: F32,
-    ax: F32,
-    ay: F32,
-    c32: Arr2D32,
-    mask32: Arr32,
-    p: Arr32,
-    ap: Arr32,
-    pap_buckets: Arr32,
-    done: ArrI,
+    nodes_per_side: int,
+    cells_per_side: int,
+    node_count: int,
+    inverse_dx: Float32,
+    inverse_dy: Float32,
+    half_dy: Float32,
+    half_dx: Float32,
+    tangent32: Field32,
+    mask32: ScalarArray32,
+    direction: ScalarArray32,
+    matrix_product: ScalarArray32,
+    pap_buckets: ScalarArray32,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    r = i // n
-    c = i - r * n
-    px = p[i]
-    py = p[N + i]
-    mx = mask32[i]
-    my = mask32[N + i]
-    fx = F32(0.0)
-    fy = F32(0.0)
+    row = i // nodes_per_side
+    column = i - row * nodes_per_side
+    px = direction[i]
+    py = direction[node_count + i]
+    mask_x = mask32[i]
+    mask_y = mask32[node_count + i]
+    force_x = Float32(0.0)
+    force_y = Float32(0.0)
 
-    if r < s and c < s:
-        e = (2 * r) * s + c
-        v0 = i
-        v1 = i + 1
-        v2 = i + n
-        u0x = mask32[v0] * p[v0]
-        u0y = mask32[N + v0] * p[N + v0]
-        u1x = mask32[v1] * p[v1]
-        u1y = mask32[N + v1] * p[N + v1]
-        u2x = mask32[v2] * p[v2]
-        u2y = mask32[N + v2] * p[N + v2]
-        ex = ix * (u1x - u0x)
-        ey = iy * (u2y - u0y)
-        gam = iy * (u2x - u0x) + ix * (u1y - u0y)
-        sx = c32[0, e] * ex + c32[1, e] * ey + c32[2, e] * gam
-        sy = c32[1, e] * ex + c32[3, e] * ey + c32[4, e] * gam
-        sxy = c32[2, e] * ex + c32[4, e] * ey + c32[5, e] * gam
-        fx -= ax * sx + ay * sxy
-        fy -= ax * sxy + ay * sy
+    if row < cells_per_side and column < cells_per_side:
+        element = (2 * row) * cells_per_side + column
+        vertex_0 = i
+        vertex_1 = i + 1
+        vertex_2 = i + nodes_per_side
+        u0x = mask32[vertex_0] * direction[vertex_0]
+        u0y = mask32[node_count + vertex_0] * direction[node_count + vertex_0]
+        u1x = mask32[vertex_1] * direction[vertex_1]
+        u1y = mask32[node_count + vertex_1] * direction[node_count + vertex_1]
+        u2x = mask32[vertex_2] * direction[vertex_2]
+        u2y = mask32[node_count + vertex_2] * direction[node_count + vertex_2]
+        strain_xx = inverse_dx * (u1x - u0x)
+        strain_yy = inverse_dy * (u2y - u0y)
+        shear_strain = inverse_dy * (u2x - u0x) + inverse_dx * (u1y - u0y)
+        stress_xx = (
+            tangent32[0, element] * strain_xx
+            + tangent32[1, element] * strain_yy
+            + tangent32[2, element] * shear_strain
+        )
+        stress_yy = (
+            tangent32[1, element] * strain_xx
+            + tangent32[3, element] * strain_yy
+            + tangent32[4, element] * shear_strain
+        )
+        stress_xy = (
+            tangent32[2, element] * strain_xx
+            + tangent32[4, element] * strain_yy
+            + tangent32[5, element] * shear_strain
+        )
+        force_x -= half_dy * stress_xx + half_dx * stress_xy
+        force_y -= half_dy * stress_xy + half_dx * stress_yy
 
-    if r < s and c > 0:
-        e = (2 * r) * s + (c - 1)
-        v0 = i - 1
-        v1 = i
-        v2 = i - 1 + n
-        u0x = mask32[v0] * p[v0]
-        u0y = mask32[N + v0] * p[N + v0]
-        u1x = mask32[v1] * p[v1]
-        u1y = mask32[N + v1] * p[N + v1]
-        u2x = mask32[v2] * p[v2]
-        u2y = mask32[N + v2] * p[N + v2]
-        ex = ix * (u1x - u0x)
-        ey = iy * (u2y - u0y)
-        gam = iy * (u2x - u0x) + ix * (u1y - u0y)
-        sx = c32[0, e] * ex + c32[1, e] * ey + c32[2, e] * gam
-        sxy = c32[2, e] * ex + c32[4, e] * ey + c32[5, e] * gam
-        fx += ax * sx
-        fy += ax * sxy
+    if row < cells_per_side and column > 0:
+        element = (2 * row) * cells_per_side + (column - 1)
+        vertex_0 = i - 1
+        vertex_1 = i
+        vertex_2 = i - 1 + nodes_per_side
+        u0x = mask32[vertex_0] * direction[vertex_0]
+        u0y = mask32[node_count + vertex_0] * direction[node_count + vertex_0]
+        u1x = mask32[vertex_1] * direction[vertex_1]
+        u1y = mask32[node_count + vertex_1] * direction[node_count + vertex_1]
+        u2x = mask32[vertex_2] * direction[vertex_2]
+        u2y = mask32[node_count + vertex_2] * direction[node_count + vertex_2]
+        strain_xx = inverse_dx * (u1x - u0x)
+        strain_yy = inverse_dy * (u2y - u0y)
+        shear_strain = inverse_dy * (u2x - u0x) + inverse_dx * (u1y - u0y)
+        stress_xx = (
+            tangent32[0, element] * strain_xx
+            + tangent32[1, element] * strain_yy
+            + tangent32[2, element] * shear_strain
+        )
+        stress_xy = (
+            tangent32[2, element] * strain_xx
+            + tangent32[4, element] * strain_yy
+            + tangent32[5, element] * shear_strain
+        )
+        force_x += half_dy * stress_xx
+        force_y += half_dy * stress_xy
 
-        e2 = (2 * r + 1) * s + (c - 1)
+        paired_element = (2 * row + 1) * cells_per_side + (column - 1)
         u0x2 = u1x
         u0y2 = u1y
-        v1u = i + n
-        u1x2 = mask32[v1u] * p[v1u]
-        u1y2 = mask32[N + v1u] * p[N + v1u]
+        v1u = i + nodes_per_side
+        u1x2 = mask32[v1u] * direction[v1u]
+        u1y2 = mask32[node_count + v1u] * direction[node_count + v1u]
         u2x2 = u2x
         u2y2 = u2y
-        ex2 = ix * (u1x2 - u2x2)
-        ey2 = iy * (u1y2 - u0y2)
-        gam2 = iy * (u1x2 - u0x2) + ix * (u1y2 - u2y2)
-        sy2 = c32[1, e2] * ex2 + c32[3, e2] * ey2 + c32[4, e2] * gam2
-        sxy2 = c32[2, e2] * ex2 + c32[4, e2] * ey2 + c32[5, e2] * gam2
-        fx -= ay * sxy2
-        fy -= ay * sy2
+        ex2 = inverse_dx * (u1x2 - u2x2)
+        ey2 = inverse_dy * (u1y2 - u0y2)
+        gam2 = inverse_dy * (u1x2 - u0x2) + inverse_dx * (u1y2 - u2y2)
+        sy2 = (
+            tangent32[1, paired_element] * ex2
+            + tangent32[3, paired_element] * ey2
+            + tangent32[4, paired_element] * gam2
+        )
+        sxy2 = (
+            tangent32[2, paired_element] * ex2
+            + tangent32[4, paired_element] * ey2
+            + tangent32[5, paired_element] * gam2
+        )
+        force_x -= half_dx * sxy2
+        force_y -= half_dx * sy2
 
-    if r > 0 and c < s:
-        e = (2 * (r - 1)) * s + c
-        v0 = i - n
-        v1 = v0 + 1
-        v2 = i
-        u0x = mask32[v0] * p[v0]
-        u0y = mask32[N + v0] * p[N + v0]
-        u1x = mask32[v1] * p[v1]
-        u1y = mask32[N + v1] * p[N + v1]
-        u2x = mask32[v2] * p[v2]
-        u2y = mask32[N + v2] * p[N + v2]
-        ex = ix * (u1x - u0x)
-        ey = iy * (u2y - u0y)
-        gam = iy * (u2x - u0x) + ix * (u1y - u0y)
-        sy = c32[1, e] * ex + c32[3, e] * ey + c32[4, e] * gam
-        sxy = c32[2, e] * ex + c32[4, e] * ey + c32[5, e] * gam
-        fx += ay * sxy
-        fy += ay * sy
+    if row > 0 and column < cells_per_side:
+        element = (2 * (row - 1)) * cells_per_side + column
+        vertex_0 = i - nodes_per_side
+        vertex_1 = vertex_0 + 1
+        vertex_2 = i
+        u0x = mask32[vertex_0] * direction[vertex_0]
+        u0y = mask32[node_count + vertex_0] * direction[node_count + vertex_0]
+        u1x = mask32[vertex_1] * direction[vertex_1]
+        u1y = mask32[node_count + vertex_1] * direction[node_count + vertex_1]
+        u2x = mask32[vertex_2] * direction[vertex_2]
+        u2y = mask32[node_count + vertex_2] * direction[node_count + vertex_2]
+        strain_xx = inverse_dx * (u1x - u0x)
+        strain_yy = inverse_dy * (u2y - u0y)
+        shear_strain = inverse_dy * (u2x - u0x) + inverse_dx * (u1y - u0y)
+        stress_yy = (
+            tangent32[1, element] * strain_xx
+            + tangent32[3, element] * strain_yy
+            + tangent32[4, element] * shear_strain
+        )
+        stress_xy = (
+            tangent32[2, element] * strain_xx
+            + tangent32[4, element] * strain_yy
+            + tangent32[5, element] * shear_strain
+        )
+        force_x += half_dx * stress_xy
+        force_y += half_dx * stress_yy
 
-        e2 = (2 * (r - 1) + 1) * s + c
+        paired_element = (2 * (row - 1) + 1) * cells_per_side + column
         v1u = i + 1
-        u1x2 = mask32[v1u] * p[v1u]
-        u1y2 = mask32[N + v1u] * p[N + v1u]
-        ex2 = ix * (u1x2 - u2x)
-        ey2 = iy * (u1y2 - u1y)
-        gam2 = iy * (u1x2 - u1x) + ix * (u1y2 - u2y)
-        sx2 = c32[0, e2] * ex2 + c32[1, e2] * ey2 + c32[2, e2] * gam2
-        sxy2 = c32[2, e2] * ex2 + c32[4, e2] * ey2 + c32[5, e2] * gam2
-        fx -= ax * sx2
-        fy -= ax * sxy2
+        u1x2 = mask32[v1u] * direction[v1u]
+        u1y2 = mask32[node_count + v1u] * direction[node_count + v1u]
+        ex2 = inverse_dx * (u1x2 - u2x)
+        ey2 = inverse_dy * (u1y2 - u1y)
+        gam2 = inverse_dy * (u1x2 - u1x) + inverse_dx * (u1y2 - u2y)
+        sx2 = (
+            tangent32[0, paired_element] * ex2
+            + tangent32[1, paired_element] * ey2
+            + tangent32[2, paired_element] * gam2
+        )
+        sxy2 = (
+            tangent32[2, paired_element] * ex2
+            + tangent32[4, paired_element] * ey2
+            + tangent32[5, paired_element] * gam2
+        )
+        force_x -= half_dy * sx2
+        force_y -= half_dy * sxy2
 
-    if r > 0 and c > 0:
-        e = (2 * (r - 1) + 1) * s + (c - 1)
-        v0 = i - n
-        v1 = i
-        v2 = i - 1
-        u0x = mask32[v0] * p[v0]
-        u0y = mask32[N + v0] * p[N + v0]
-        u1x = mask32[v1] * p[v1]
-        u1y = mask32[N + v1] * p[N + v1]
-        u2x = mask32[v2] * p[v2]
-        u2y = mask32[N + v2] * p[N + v2]
-        ex = ix * (u1x - u2x)
-        ey = iy * (u1y - u0y)
-        gam = iy * (u1x - u0x) + ix * (u1y - u2y)
-        sx = c32[0, e] * ex + c32[1, e] * ey + c32[2, e] * gam
-        sy = c32[1, e] * ex + c32[3, e] * ey + c32[4, e] * gam
-        sxy = c32[2, e] * ex + c32[4, e] * ey + c32[5, e] * gam
-        fx += ax * sx + ay * sxy
-        fy += ax * sxy + ay * sy
+    if row > 0 and column > 0:
+        element = (2 * (row - 1) + 1) * cells_per_side + (column - 1)
+        vertex_0 = i - nodes_per_side
+        vertex_1 = i
+        vertex_2 = i - 1
+        u0x = mask32[vertex_0] * direction[vertex_0]
+        u0y = mask32[node_count + vertex_0] * direction[node_count + vertex_0]
+        u1x = mask32[vertex_1] * direction[vertex_1]
+        u1y = mask32[node_count + vertex_1] * direction[node_count + vertex_1]
+        u2x = mask32[vertex_2] * direction[vertex_2]
+        u2y = mask32[node_count + vertex_2] * direction[node_count + vertex_2]
+        strain_xx = inverse_dx * (u1x - u2x)
+        strain_yy = inverse_dy * (u1y - u0y)
+        shear_strain = inverse_dy * (u1x - u0x) + inverse_dx * (u1y - u2y)
+        stress_xx = (
+            tangent32[0, element] * strain_xx
+            + tangent32[1, element] * strain_yy
+            + tangent32[2, element] * shear_strain
+        )
+        stress_yy = (
+            tangent32[1, element] * strain_xx
+            + tangent32[3, element] * strain_yy
+            + tangent32[4, element] * shear_strain
+        )
+        stress_xy = (
+            tangent32[2, element] * strain_xx
+            + tangent32[4, element] * strain_yy
+            + tangent32[5, element] * shear_strain
+        )
+        force_x += half_dy * stress_xx + half_dx * stress_xy
+        force_y += half_dy * stress_xy + half_dx * stress_yy
 
-    ax_out = fx if mx != F32(0.0) else px
-    ay_out = fy if my != F32(0.0) else py
-    ap[i] = ax_out
-    ap[N + i] = ay_out
+    ax_out = force_x if mask_x != Float32(0.0) else px
+    ay_out = force_y if mask_y != Float32(0.0) else py
+    matrix_product[i] = ax_out
+    matrix_product[node_count + i] = ay_out
     wp.atomic_add(pap_buckets, i & (_BUCKETS - 1), px * ax_out + py * ay_out)
 
 
 @wp.kernel
-def _bpx_restrict_f32(fine: Arr32, coarse: Arr32, mask: Arr32, m: int, done: ArrI):
+def _bpx_restrict_f32(
+    fine: ScalarArray32,
+    coarse: ScalarArray32,
+    mask: ScalarArray32,
+    coarse_side: int,
+    done: IndexArray,
+):
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    n = 2 * m - 1
-    m2 = m * m
-    comp = i // m2
-    rem = i - comp * m2
-    row = rem // m
-    col = rem - row * m
-    start = comp * n * n
-    total = F32(0.0)
+    fine_side = 2 * coarse_side - 1
+    coarse_size = coarse_side * coarse_side
+    component = i // coarse_size
+    offset = i - component * coarse_size
+    row = offset // coarse_side
+    col = offset - row * coarse_side
+    start = component * fine_side * fine_side
+    total = Float32(0.0)
     for j in range(3):
         y = 2 * row + j - 1
-        if y >= 0 and y < n:
-            wy = F32(2 - wp.abs(j - 1))
-            row_off = start + y * n
+        if y >= 0 and y < fine_side:
+            wy = Float32(2 - wp.abs(j - 1))
+            row_off = start + y * fine_side
             for k in range(3):
                 u = 2 * col + k - 1
-                if u >= 0 and u < n:
-                    w = wy * F32(2 - wp.abs(k - 1)) * F32(0.25)
+                if u >= 0 and u < fine_side:
+                    w = wy * Float32(2 - wp.abs(k - 1)) * Float32(0.25)
                     total += w * fine[row_off + u]
-    scale = F32(4.5) if m == 2 else F32(1.0)
+    scale = Float32(4.5) if coarse_side == 2 else Float32(1.0)
     coarse[i] = total * mask[i] * scale
 
 
 @wp.kernel
 def _bpx_prolong_f32(
-    coarse: Arr32, src: Arr32, dst: Arr32, mask: Arr32, n: int, done: ArrI
+    coarse: ScalarArray32,
+    src: ScalarArray32,
+    dst: ScalarArray32,
+    mask: ScalarArray32,
+    fine_side: int,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    m = (n + 1) // 2
-    n2 = n * n
-    comp = i // n2
-    rem = i - comp * n2
-    row = rem // n
-    col = rem - row * n
-    base = comp * m * m + (row >> 1) * m + (col >> 1)
+    coarse_side = (fine_side + 1) // 2
+    fine_size = fine_side * fine_side
+    component = i // fine_size
+    offset = i - component * fine_size
+    row = offset // fine_side
+    col = offset - row * fine_side
+    base = component * coarse_side * coarse_side + (row >> 1) * coarse_side + (col >> 1)
     right = base + (col & 1)
-    down = (row & 1) * m
-    v = coarse[base] + coarse[right] + coarse[base + down] + coarse[right + down]
-    ew = (F32(1.5) if (row == 0 or row == n - 1) else F32(1.0)) * (
-        F32(1.5) if (col == 0 or col == n - 1) else F32(1.0)
+    down = (row & 1) * coarse_side
+    coarse_sum = (
+        coarse[base] + coarse[right] + coarse[base + down] + coarse[right + down]
     )
-    dst[i] = ew * src[i] + F32(0.25) * mask[i] * v
+    edge_weight = (
+        Float32(1.5) if (row == 0 or row == fine_side - 1) else Float32(1.0)
+    ) * (Float32(1.5) if (col == 0 or col == fine_side - 1) else Float32(1.0))
+    dst[i] = edge_weight * src[i] + Float32(0.25) * mask[i] * coarse_sum
 
 
 @wp.kernel
 def _bpx_prolong_dot_f32(
-    coarse: Arr32,
-    r_vec: Arr32,
-    z_vec: Arr32,
-    mask: Arr32,
-    n: int,
-    rho_buckets: Arr32,
-    done: ArrI,
+    coarse: ScalarArray32,
+    r_vec: ScalarArray32,
+    z_vec: ScalarArray32,
+    mask: ScalarArray32,
+    fine_side: int,
+    rho_buckets: ScalarArray32,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    m = (n + 1) // 2
-    n2 = n * n
-    comp = i // n2
-    rem = i - comp * n2
-    row = rem // n
-    col = rem - row * n
-    base = comp * m * m + (row >> 1) * m + (col >> 1)
+    coarse_side = (fine_side + 1) // 2
+    fine_size = fine_side * fine_side
+    component = i // fine_size
+    offset = i - component * fine_size
+    row = offset // fine_side
+    col = offset - row * fine_side
+    base = component * coarse_side * coarse_side + (row >> 1) * coarse_side + (col >> 1)
     right = base + (col & 1)
-    down = (row & 1) * m
-    v = coarse[base] + coarse[right] + coarse[base + down] + coarse[right + down]
-    ew = (F32(1.5) if (row == 0 or row == n - 1) else F32(1.0)) * (
-        F32(1.5) if (col == 0 or col == n - 1) else F32(1.0)
+    down = (row & 1) * coarse_side
+    coarse_sum = (
+        coarse[base] + coarse[right] + coarse[base + down] + coarse[right + down]
     )
-    ri = r_vec[i]
-    zi = ew * ri + F32(0.25) * mask[i] * v
-    z_vec[i] = zi
-    wp.atomic_add(rho_buckets, i & (_BUCKETS - 1), ri * zi)
+    edge_weight = (
+        Float32(1.5) if (row == 0 or row == fine_side - 1) else Float32(1.0)
+    ) * (Float32(1.5) if (col == 0 or col == fine_side - 1) else Float32(1.0))
+    residual_entry = r_vec[i]
+    correction_entry = (
+        edge_weight * residual_entry + Float32(0.25) * mask[i] * coarse_sum
+    )
+    z_vec[i] = correction_entry
+    wp.atomic_add(rho_buckets, i & (_BUCKETS - 1), residual_entry * correction_entry)
 
 
 @wp.kernel
 def _cg_step_f32(
-    x: Arr32,
-    r: Arr32,
-    p: Arr32,
-    ap: Arr32,
-    rho: Arr32,
-    pap: Arr32,
-    err_buckets: Arr32,
+    solution: ScalarArray32,
+    residual: ScalarArray32,
+    direction: ScalarArray32,
+    matrix_product: ScalarArray32,
+    rho: ScalarArray32,
+    curvature: ScalarArray32,
+    err_buckets: ScalarArray32,
     compute_err: int,
-    done: ArrI,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    denom = pap[0]
-    if denom <= F32(0.0):
+    denom = curvature[0]
+    if denom <= Float32(0.0):
         return
     alpha = rho[0] / denom
-    x[i] = x[i] + alpha * p[i]
-    ri = r[i] - alpha * ap[i]
-    r[i] = ri
+    solution[i] = solution[i] + alpha * direction[i]
+    residual_entry = residual[i] - alpha * matrix_product[i]
+    residual[i] = residual_entry
     if compute_err != 0:
-        wp.atomic_add(err_buckets, i & (_BUCKETS - 1), ri * ri)
+        wp.atomic_add(err_buckets, i & (_BUCKETS - 1), residual_entry * residual_entry)
 
 
 @wp.kernel
-def _cg_dir_f32(p: Arr32, z: Arr32, next_rho: Arr32, rho: Arr32, done: ArrI):
+def _cg_dir_f32(
+    direction: ScalarArray32,
+    preconditioned: ScalarArray32,
+    next_rho: ScalarArray32,
+    rho: ScalarArray32,
+    done: IndexArray,
+):
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    r0 = rho[0]
-    beta = (next_rho[0] / r0) if r0 > F32(0.0) else F32(0.0)
-    p[i] = z[i] + beta * p[i]
+    previous_rho = rho[0]
+    beta = (next_rho[0] / previous_rho) if previous_rho > Float32(0.0) else Float32(0.0)
+    direction[i] = preconditioned[i] + beta * direction[i]
 
 
 @wp.kernel
 def _cg_check_f32(
-    err_sq: Arr32, tol_sq: Arr32, pap: Arr32, done: ArrI, iters: ArrI, stride: int
+    err_sq: ScalarArray32,
+    tol_sq: ScalarArray32,
+    curvature: ScalarArray32,
+    done: IndexArray,
+    iters: IndexArray,
+    stride: int,
 ):
     if done[0] != 0:
         return
     iters[0] = iters[0] + stride
-    if err_sq[0] <= tol_sq[0] or pap[0] <= F32(0.0) or not wp.isfinite(err_sq[0]):
+    if (
+        err_sq[0] <= tol_sq[0]
+        or curvature[0] <= Float32(0.0)
+        or not wp.isfinite(err_sq[0])
+    ):
         done[0] = 1
 
 
 @wp.kernel
-def _add_f32_to_f64(u: Arr64, dx: Arr32, mask64: Arr64):
+def _add_f32_to_f64(u: ScalarArray64, dx: ScalarArray32, mask64: ScalarArray64):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    u[i] = u[i] + mask64[i] * D64(dx[i])
+    u[i] = u[i] + mask64[i] * Float64(dx[i])
 
 
 @wp.kernel
-def _add_scaled_f32_to_f64(u: Arr64, pred: Arr32, scale: D64, mask64: Arr64):
+def _add_scaled_f32_to_f64(
+    u: ScalarArray64, pred: ScalarArray32, scale: Float64, mask64: ScalarArray64
+):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    u[i] = u[i] + mask64[i] * (D64(pred[i]) * scale)
+    u[i] = u[i] + mask64[i] * (Float64(pred[i]) * scale)
 
 
 @wp.kernel
-def _save_predictor_from_x32(x32: Arr32, inv_scale: F32, pred: Arr32):
+def _save_predictor_from_x32(
+    x32: ScalarArray32, inv_scale: Float32, pred: ScalarArray32
+):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     pred[i] = x32[i] * inv_scale
 
 
 @wp.kernel
 def _sp_update_work(
-    n: int,
-    s: int,
-    N: int,
-    ix: D64,
-    iy: D64,
-    h: D64,
-    u_old: Arr64,
-    u_trial: Arr64,
-    old_stress: Arr2D64,
-    trial_stress: Arr2D64,
-    old_state: Arr2D64,
-    trial_state: Arr2D64,
-    wm: Arr2D64,
+    nodes_per_side: int,
+    cells_per_side: int,
+    node_count: int,
+    inverse_dx: Float64,
+    inverse_dy: Float64,
+    hardening_modulus: Float64,
+    previous_displacement: ScalarArray64,
+    trial_displacement: ScalarArray64,
+    old_stress: Field64,
+    trial_stress: Field64,
+    old_state: Field64,
+    trial_state: Field64,
+    work: Field64,
 ):
-    e = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    row_pair = e // s
-    c = e - row_pair * s
-    r = row_pair >> 1
+    element = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    row_pair = element // cells_per_side
+    column = element - row_pair * cells_per_side
+    row = row_pair >> 1
     upper = row_pair & 1
     if upper == 0:
-        v0 = r * n + c
-        v1 = v0 + 1
-        v2 = v0 + n
-        dex = ix * ((u_trial[v1] - u_old[v1]) - (u_trial[v0] - u_old[v0]))
-        dey = iy * (
-            (u_trial[N + v2] - u_old[N + v2]) - (u_trial[N + v0] - u_old[N + v0])
+        vertex_0 = row * nodes_per_side + column
+        vertex_1 = vertex_0 + 1
+        vertex_2 = vertex_0 + nodes_per_side
+        increment_xx = inverse_dx * (
+            (trial_displacement[vertex_1] - previous_displacement[vertex_1])
+            - (trial_displacement[vertex_0] - previous_displacement[vertex_0])
         )
-        dgam = iy * ((u_trial[v2] - u_old[v2]) - (u_trial[v0] - u_old[v0])) + ix * (
-            (u_trial[N + v1] - u_old[N + v1]) - (u_trial[N + v0] - u_old[N + v0])
+        increment_yy = inverse_dy * (
+            (
+                trial_displacement[node_count + vertex_2]
+                - previous_displacement[node_count + vertex_2]
+            )
+            - (
+                trial_displacement[node_count + vertex_0]
+                - previous_displacement[node_count + vertex_0]
+            )
+        )
+        increment_xy = inverse_dy * (
+            (trial_displacement[vertex_2] - previous_displacement[vertex_2])
+            - (trial_displacement[vertex_0] - previous_displacement[vertex_0])
+        ) + inverse_dx * (
+            (
+                trial_displacement[node_count + vertex_1]
+                - previous_displacement[node_count + vertex_1]
+            )
+            - (
+                trial_displacement[node_count + vertex_0]
+                - previous_displacement[node_count + vertex_0]
+            )
         )
     else:
-        v0 = r * n + c + 1
-        v1 = v0 + n
-        v2 = v1 - 1
-        dex = ix * ((u_trial[v1] - u_old[v1]) - (u_trial[v2] - u_old[v2]))
-        dey = iy * (
-            (u_trial[N + v1] - u_old[N + v1]) - (u_trial[N + v0] - u_old[N + v0])
+        vertex_0 = row * nodes_per_side + column + 1
+        vertex_1 = vertex_0 + nodes_per_side
+        vertex_2 = vertex_1 - 1
+        increment_xx = inverse_dx * (
+            (trial_displacement[vertex_1] - previous_displacement[vertex_1])
+            - (trial_displacement[vertex_2] - previous_displacement[vertex_2])
         )
-        dgam = iy * ((u_trial[v1] - u_old[v1]) - (u_trial[v0] - u_old[v0])) + ix * (
-            (u_trial[N + v1] - u_old[N + v1]) - (u_trial[N + v2] - u_old[N + v2])
+        increment_yy = inverse_dy * (
+            (
+                trial_displacement[node_count + vertex_1]
+                - previous_displacement[node_count + vertex_1]
+            )
+            - (
+                trial_displacement[node_count + vertex_0]
+                - previous_displacement[node_count + vertex_0]
+            )
         )
-    s0 = D64(0.5) * (old_stress[0, e] + trial_stress[0, e])
-    s1 = D64(0.5) * (old_stress[1, e] + trial_stress[1, e])
-    s2 = D64(0.5) * (old_stress[2, e] + trial_stress[2, e])
-    s3 = D64(0.5) * (old_stress[3, e] + trial_stress[3, e])
-    total = s0 * dex + s1 * dey + s3 * dgam
-    plastic = (
-        s0 * (trial_state[1, e] - old_state[1, e])
-        + s1 * (trial_state[2, e] - old_state[2, e])
-        + s2 * (trial_state[3, e] - old_state[3, e])
-        + s3 * (trial_state[4, e] - old_state[4, e])
+        increment_xy = inverse_dy * (
+            (trial_displacement[vertex_1] - previous_displacement[vertex_1])
+            - (trial_displacement[vertex_0] - previous_displacement[vertex_0])
+        ) + inverse_dx * (
+            (
+                trial_displacement[node_count + vertex_1]
+                - previous_displacement[node_count + vertex_1]
+            )
+            - (
+                trial_displacement[node_count + vertex_2]
+                - previous_displacement[node_count + vertex_2]
+            )
+        )
+    average_xx = Float64(0.5) * (old_stress[0, element] + trial_stress[0, element])
+    average_yy = Float64(0.5) * (old_stress[1, element] + trial_stress[1, element])
+    average_zz = Float64(0.5) * (old_stress[2, element] + trial_stress[2, element])
+    average_xy = Float64(0.5) * (old_stress[3, element] + trial_stress[3, element])
+    total = (
+        average_xx * increment_xx
+        + average_yy * increment_yy
+        + average_xy * increment_xy
     )
-    dp = trial_state[0, e] - old_state[0, e]
-    stored = D64(0.5) * h * (trial_state[0, e] + old_state[0, e]) * dp
-    wm[0, e] = wm[0, e] + total
-    wm[1, e] = wm[1, e] + total - plastic
-    wm[2, e] = wm[2, e] + stored
-    wm[3, e] = wm[3, e] + plastic - stored
+    plastic = (
+        average_xx * (trial_state[1, element] - old_state[1, element])
+        + average_yy * (trial_state[2, element] - old_state[2, element])
+        + average_zz * (trial_state[3, element] - old_state[3, element])
+        + average_xy * (trial_state[4, element] - old_state[4, element])
+    )
+    plastic_increment = trial_state[0, element] - old_state[0, element]
+    stored = (
+        Float64(0.5)
+        * hardening_modulus
+        * (trial_state[0, element] + old_state[0, element])
+        * plastic_increment
+    )
+    work[0, element] = work[0, element] + total
+    work[1, element] = work[1, element] + total - plastic
+    work[2, element] = work[2, element] + stored
+    work[3, element] = work[3, element] + plastic - stored
 
 
 @wp.kernel
-def _sp_strain6(n: int, s: int, N: int, ix: D64, iy: D64, u: Arr64, strain6: Arr2D64):
-    e = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    row_pair = e // s
-    c = e - row_pair * s
-    r = row_pair >> 1
+def _sp_strain6(
+    nodes_per_side: int,
+    cells_per_side: int,
+    node_count: int,
+    inverse_dx: Float64,
+    inverse_dy: Float64,
+    displacement: ScalarArray64,
+    strain6: Field64,
+):
+    element = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    row_pair = element // cells_per_side
+    column = element - row_pair * cells_per_side
+    row = row_pair >> 1
     upper = row_pair & 1
     if upper == 0:
-        v0 = r * n + c
-        v1 = v0 + 1
-        v2 = v0 + n
-        ex = ix * (u[v1] - u[v0])
-        ey = iy * (u[N + v2] - u[N + v0])
-        gam = iy * (u[v2] - u[v0]) + ix * (u[N + v1] - u[N + v0])
+        vertex_0 = row * nodes_per_side + column
+        vertex_1 = vertex_0 + 1
+        vertex_2 = vertex_0 + nodes_per_side
+        strain_xx = inverse_dx * (displacement[vertex_1] - displacement[vertex_0])
+        strain_yy = inverse_dy * (
+            displacement[node_count + vertex_2] - displacement[node_count + vertex_0]
+        )
+        shear_strain = inverse_dy * (
+            displacement[vertex_2] - displacement[vertex_0]
+        ) + inverse_dx * (
+            displacement[node_count + vertex_1] - displacement[node_count + vertex_0]
+        )
     else:
-        v0 = r * n + c + 1
-        v1 = v0 + n
-        v2 = v1 - 1
-        ex = ix * (u[v1] - u[v2])
-        ey = iy * (u[N + v1] - u[N + v0])
-        gam = iy * (u[v1] - u[v0]) + ix * (u[N + v1] - u[N + v2])
-    strain6[0, e] = ex
-    strain6[1, e] = ey
-    strain6[2, e] = D64(0.0)
-    strain6[3, e] = gam
-    strain6[4, e] = D64(0.0)
-    strain6[5, e] = D64(0.0)
+        vertex_0 = row * nodes_per_side + column + 1
+        vertex_1 = vertex_0 + nodes_per_side
+        vertex_2 = vertex_1 - 1
+        strain_xx = inverse_dx * (displacement[vertex_1] - displacement[vertex_2])
+        strain_yy = inverse_dy * (
+            displacement[node_count + vertex_1] - displacement[node_count + vertex_0]
+        )
+        shear_strain = inverse_dy * (
+            displacement[vertex_1] - displacement[vertex_0]
+        ) + inverse_dx * (
+            displacement[node_count + vertex_1] - displacement[node_count + vertex_2]
+        )
+    strain6[0, element] = strain_xx
+    strain6[1, element] = strain_yy
+    strain6[2, element] = Float64(0.0)
+    strain6[3, element] = shear_strain
+    strain6[4, element] = Float64(0.0)
+    strain6[5, element] = Float64(0.0)
 
 
 @wp.kernel
-def _sp_grad4(n: int, s: int, N: int, ix: D64, iy: D64, u: Arr64, out4: Arr2D64):
-    e = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    row_pair = e // s
-    c = e - row_pair * s
-    r = row_pair >> 1
+def _sp_grad4(
+    nodes_per_side: int,
+    cells_per_side: int,
+    node_count: int,
+    inverse_dx: Float64,
+    inverse_dy: Float64,
+    displacement: ScalarArray64,
+    out4: Field64,
+):
+    element = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    row_pair = element // cells_per_side
+    column = element - row_pair * cells_per_side
+    row = row_pair >> 1
     upper = row_pair & 1
     if upper == 0:
-        v0 = r * n + c
-        v1 = v0 + 1
-        v2 = v0 + n
-        out4[0, e] = ix * (u[v1] - u[v0])
-        out4[1, e] = iy * (u[v2] - u[v0])
-        out4[2, e] = ix * (u[N + v1] - u[N + v0])
-        out4[3, e] = iy * (u[N + v2] - u[N + v0])
+        vertex_0 = row * nodes_per_side + column
+        vertex_1 = vertex_0 + 1
+        vertex_2 = vertex_0 + nodes_per_side
+        out4[0, element] = inverse_dx * (
+            displacement[vertex_1] - displacement[vertex_0]
+        )
+        out4[1, element] = inverse_dy * (
+            displacement[vertex_2] - displacement[vertex_0]
+        )
+        out4[2, element] = inverse_dx * (
+            displacement[node_count + vertex_1] - displacement[node_count + vertex_0]
+        )
+        out4[3, element] = inverse_dy * (
+            displacement[node_count + vertex_2] - displacement[node_count + vertex_0]
+        )
     else:
-        v0 = r * n + c + 1
-        v1 = v0 + n
-        v2 = v1 - 1
-        out4[0, e] = ix * (u[v1] - u[v2])
-        out4[1, e] = iy * (u[v1] - u[v0])
-        out4[2, e] = ix * (u[N + v1] - u[N + v2])
-        out4[3, e] = iy * (u[N + v1] - u[N + v0])
+        vertex_0 = row * nodes_per_side + column + 1
+        vertex_1 = vertex_0 + nodes_per_side
+        vertex_2 = vertex_1 - 1
+        out4[0, element] = inverse_dx * (
+            displacement[vertex_1] - displacement[vertex_2]
+        )
+        out4[1, element] = inverse_dy * (
+            displacement[vertex_1] - displacement[vertex_0]
+        )
+        out4[2, element] = inverse_dx * (
+            displacement[node_count + vertex_1] - displacement[node_count + vertex_2]
+        )
+        out4[3, element] = inverse_dy * (
+            displacement[node_count + vertex_1] - displacement[node_count + vertex_0]
+        )
 
 
 @wp.kernel
-def _sp_vec_from_s3(n: int, s: int, N: int, ax: D64, ay: D64, s3: Arr2D64, out: Arr64):
+def _sp_vec_from_s3(
+    nodes_per_side: int,
+    cells_per_side: int,
+    node_count: int,
+    half_dy: Float64,
+    half_dx: Float64,
+    plane_stress: Field64,
+    out: ScalarArray64,
+):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    r = i // n
-    c = i - r * n
-    fx = D64(0.0)
-    fy = D64(0.0)
-    if r < s and c < s:
-        e = (2 * r) * s + c
-        fx -= ax * s3[0, e] + ay * s3[2, e]
-        fy -= ax * s3[2, e] + ay * s3[1, e]
-    if r < s and c > 0:
-        e = (2 * r) * s + (c - 1)
-        fx += ax * s3[0, e]
-        fy += ax * s3[2, e]
-        e2 = (2 * r + 1) * s + (c - 1)
-        fx -= ay * s3[2, e2]
-        fy -= ay * s3[1, e2]
-    if r > 0 and c < s:
-        e = (2 * (r - 1)) * s + c
-        fx += ay * s3[2, e]
-        fy += ay * s3[1, e]
-        e2 = (2 * (r - 1) + 1) * s + c
-        fx -= ax * s3[0, e2]
-        fy -= ax * s3[2, e2]
-    if r > 0 and c > 0:
-        e = (2 * (r - 1) + 1) * s + (c - 1)
-        fx += ax * s3[0, e] + ay * s3[2, e]
-        fy += ax * s3[2, e] + ay * s3[1, e]
-    out[i] = fx
-    out[N + i] = fy
+    row = i // nodes_per_side
+    column = i - row * nodes_per_side
+    force_x = Float64(0.0)
+    force_y = Float64(0.0)
+    if row < cells_per_side and column < cells_per_side:
+        element = (2 * row) * cells_per_side + column
+        force_x -= (
+            half_dy * plane_stress[0, element] + half_dx * plane_stress[2, element]
+        )
+        force_y -= (
+            half_dy * plane_stress[2, element] + half_dx * plane_stress[1, element]
+        )
+    if row < cells_per_side and column > 0:
+        element = (2 * row) * cells_per_side + (column - 1)
+        force_x += half_dy * plane_stress[0, element]
+        force_y += half_dy * plane_stress[2, element]
+        paired_element = (2 * row + 1) * cells_per_side + (column - 1)
+        force_x -= half_dx * plane_stress[2, paired_element]
+        force_y -= half_dx * plane_stress[1, paired_element]
+    if row > 0 and column < cells_per_side:
+        element = (2 * (row - 1)) * cells_per_side + column
+        force_x += half_dx * plane_stress[2, element]
+        force_y += half_dx * plane_stress[1, element]
+        paired_element = (2 * (row - 1) + 1) * cells_per_side + column
+        force_x -= half_dy * plane_stress[0, paired_element]
+        force_y -= half_dy * plane_stress[2, paired_element]
+    if row > 0 and column > 0:
+        element = (2 * (row - 1) + 1) * cells_per_side + (column - 1)
+        force_x += (
+            half_dy * plane_stress[0, element] + half_dx * plane_stress[2, element]
+        )
+        force_y += (
+            half_dy * plane_stress[2, element] + half_dx * plane_stress[1, element]
+        )
+    out[i] = force_x
+    out[node_count + i] = force_y
 
 
 @wp.kernel
 def _sp_action_f64(
-    n: int,
-    s: int,
-    N: int,
-    ix: D64,
-    iy: D64,
-    ax: D64,
-    ay: D64,
-    c64: Arr2D64,
-    mask64: Arr64,
-    x: Arr64,
-    rhs: Arr64,
-    r32: Arr32,
-    res_buckets: Arr64,
+    nodes_per_side: int,
+    cells_per_side: int,
+    node_count: int,
+    inverse_dx: Float64,
+    inverse_dy: Float64,
+    half_dy: Float64,
+    half_dx: Float64,
+    tangent64: Field64,
+    mask64: ScalarArray64,
+    input_vector: ScalarArray64,
+    rhs: ScalarArray64,
+    residual32: ScalarArray32,
+    res_buckets: ScalarArray64,
 ):
     """Compute FP64 residual r = rhs - K_free * x for iterative refinement."""
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    r = i // n
-    c = i - r * n
-    mx = mask64[i]
-    my = mask64[N + i]
-    fx = D64(0.0)
-    fy = D64(0.0)
-    if r < s and c < s:
-        e = (2 * r) * s + c
-        v0, v1, v2 = i, i + 1, i + n
-        u0x, u0y = mask64[v0] * x[v0], mask64[N + v0] * x[N + v0]
-        u1x, u1y = mask64[v1] * x[v1], mask64[N + v1] * x[N + v1]
-        u2x, u2y = mask64[v2] * x[v2], mask64[N + v2] * x[N + v2]
-        ex = ix * (u1x - u0x)
-        ey = iy * (u2y - u0y)
-        gam = iy * (u2x - u0x) + ix * (u1y - u0y)
-        sx = c64[0, e] * ex + c64[1, e] * ey + c64[2, e] * gam
-        sy = c64[1, e] * ex + c64[3, e] * ey + c64[4, e] * gam
-        sxy = c64[2, e] * ex + c64[4, e] * ey + c64[5, e] * gam
-        fx -= ax * sx + ay * sxy
-        fy -= ax * sxy + ay * sy
-    if r < s and c > 0:
-        e = (2 * r) * s + (c - 1)
-        v0, v1, v2 = i - 1, i, i - 1 + n
-        u0x, u0y = mask64[v0] * x[v0], mask64[N + v0] * x[N + v0]
-        u1x, u1y = mask64[v1] * x[v1], mask64[N + v1] * x[N + v1]
-        u2x, u2y = mask64[v2] * x[v2], mask64[N + v2] * x[N + v2]
-        ex = ix * (u1x - u0x)
-        ey = iy * (u2y - u0y)
-        gam = iy * (u2x - u0x) + ix * (u1y - u0y)
-        sx = c64[0, e] * ex + c64[1, e] * ey + c64[2, e] * gam
-        sxy = c64[2, e] * ex + c64[4, e] * ey + c64[5, e] * gam
-        fx += ax * sx
-        fy += ax * sxy
-        e2 = (2 * r + 1) * s + (c - 1)
-        v1u = i + n
-        u1x2, u1y2 = mask64[v1u] * x[v1u], mask64[N + v1u] * x[N + v1u]
-        ex2 = ix * (u1x2 - u2x)
-        ey2 = iy * (u1y2 - u1y)
-        gam2 = iy * (u1x2 - u1x) + ix * (u1y2 - u2y)
-        sy2 = c64[1, e2] * ex2 + c64[3, e2] * ey2 + c64[4, e2] * gam2
-        sxy2 = c64[2, e2] * ex2 + c64[4, e2] * ey2 + c64[5, e2] * gam2
-        fx -= ay * sxy2
-        fy -= ay * sy2
-    if r > 0 and c < s:
-        e = (2 * (r - 1)) * s + c
-        v0, v1, v2 = i - n, i - n + 1, i
-        u0x, u0y = mask64[v0] * x[v0], mask64[N + v0] * x[N + v0]
-        u1x, u1y = mask64[v1] * x[v1], mask64[N + v1] * x[N + v1]
-        u2x, u2y = mask64[v2] * x[v2], mask64[N + v2] * x[N + v2]
-        ex = ix * (u1x - u0x)
-        ey = iy * (u2y - u0y)
-        gam = iy * (u2x - u0x) + ix * (u1y - u0y)
-        sy = c64[1, e] * ex + c64[3, e] * ey + c64[4, e] * gam
-        sxy = c64[2, e] * ex + c64[4, e] * ey + c64[5, e] * gam
-        fx += ay * sxy
-        fy += ay * sy
-        e2 = (2 * (r - 1) + 1) * s + c
+    row = i // nodes_per_side
+    column = i - row * nodes_per_side
+    mask_x = mask64[i]
+    mask_y = mask64[node_count + i]
+    force_x = Float64(0.0)
+    force_y = Float64(0.0)
+    if row < cells_per_side and column < cells_per_side:
+        element = (2 * row) * cells_per_side + column
+        vertex_0, vertex_1, vertex_2 = i, i + 1, i + nodes_per_side
+        u0x, u0y = (
+            mask64[vertex_0] * input_vector[vertex_0],
+            mask64[node_count + vertex_0] * input_vector[node_count + vertex_0],
+        )
+        u1x, u1y = (
+            mask64[vertex_1] * input_vector[vertex_1],
+            mask64[node_count + vertex_1] * input_vector[node_count + vertex_1],
+        )
+        u2x, u2y = (
+            mask64[vertex_2] * input_vector[vertex_2],
+            mask64[node_count + vertex_2] * input_vector[node_count + vertex_2],
+        )
+        strain_xx = inverse_dx * (u1x - u0x)
+        strain_yy = inverse_dy * (u2y - u0y)
+        shear_strain = inverse_dy * (u2x - u0x) + inverse_dx * (u1y - u0y)
+        stress_xx = (
+            tangent64[0, element] * strain_xx
+            + tangent64[1, element] * strain_yy
+            + tangent64[2, element] * shear_strain
+        )
+        stress_yy = (
+            tangent64[1, element] * strain_xx
+            + tangent64[3, element] * strain_yy
+            + tangent64[4, element] * shear_strain
+        )
+        stress_xy = (
+            tangent64[2, element] * strain_xx
+            + tangent64[4, element] * strain_yy
+            + tangent64[5, element] * shear_strain
+        )
+        force_x -= half_dy * stress_xx + half_dx * stress_xy
+        force_y -= half_dy * stress_xy + half_dx * stress_yy
+    if row < cells_per_side and column > 0:
+        element = (2 * row) * cells_per_side + (column - 1)
+        vertex_0, vertex_1, vertex_2 = i - 1, i, i - 1 + nodes_per_side
+        u0x, u0y = (
+            mask64[vertex_0] * input_vector[vertex_0],
+            mask64[node_count + vertex_0] * input_vector[node_count + vertex_0],
+        )
+        u1x, u1y = (
+            mask64[vertex_1] * input_vector[vertex_1],
+            mask64[node_count + vertex_1] * input_vector[node_count + vertex_1],
+        )
+        u2x, u2y = (
+            mask64[vertex_2] * input_vector[vertex_2],
+            mask64[node_count + vertex_2] * input_vector[node_count + vertex_2],
+        )
+        strain_xx = inverse_dx * (u1x - u0x)
+        strain_yy = inverse_dy * (u2y - u0y)
+        shear_strain = inverse_dy * (u2x - u0x) + inverse_dx * (u1y - u0y)
+        stress_xx = (
+            tangent64[0, element] * strain_xx
+            + tangent64[1, element] * strain_yy
+            + tangent64[2, element] * shear_strain
+        )
+        stress_xy = (
+            tangent64[2, element] * strain_xx
+            + tangent64[4, element] * strain_yy
+            + tangent64[5, element] * shear_strain
+        )
+        force_x += half_dy * stress_xx
+        force_y += half_dy * stress_xy
+        paired_element = (2 * row + 1) * cells_per_side + (column - 1)
+        v1u = i + nodes_per_side
+        u1x2, u1y2 = (
+            mask64[v1u] * input_vector[v1u],
+            mask64[node_count + v1u] * input_vector[node_count + v1u],
+        )
+        ex2 = inverse_dx * (u1x2 - u2x)
+        ey2 = inverse_dy * (u1y2 - u1y)
+        gam2 = inverse_dy * (u1x2 - u1x) + inverse_dx * (u1y2 - u2y)
+        sy2 = (
+            tangent64[1, paired_element] * ex2
+            + tangent64[3, paired_element] * ey2
+            + tangent64[4, paired_element] * gam2
+        )
+        sxy2 = (
+            tangent64[2, paired_element] * ex2
+            + tangent64[4, paired_element] * ey2
+            + tangent64[5, paired_element] * gam2
+        )
+        force_x -= half_dx * sxy2
+        force_y -= half_dx * sy2
+    if row > 0 and column < cells_per_side:
+        element = (2 * (row - 1)) * cells_per_side + column
+        vertex_0, vertex_1, vertex_2 = i - nodes_per_side, i - nodes_per_side + 1, i
+        u0x, u0y = (
+            mask64[vertex_0] * input_vector[vertex_0],
+            mask64[node_count + vertex_0] * input_vector[node_count + vertex_0],
+        )
+        u1x, u1y = (
+            mask64[vertex_1] * input_vector[vertex_1],
+            mask64[node_count + vertex_1] * input_vector[node_count + vertex_1],
+        )
+        u2x, u2y = (
+            mask64[vertex_2] * input_vector[vertex_2],
+            mask64[node_count + vertex_2] * input_vector[node_count + vertex_2],
+        )
+        strain_xx = inverse_dx * (u1x - u0x)
+        strain_yy = inverse_dy * (u2y - u0y)
+        shear_strain = inverse_dy * (u2x - u0x) + inverse_dx * (u1y - u0y)
+        stress_yy = (
+            tangent64[1, element] * strain_xx
+            + tangent64[3, element] * strain_yy
+            + tangent64[4, element] * shear_strain
+        )
+        stress_xy = (
+            tangent64[2, element] * strain_xx
+            + tangent64[4, element] * strain_yy
+            + tangent64[5, element] * shear_strain
+        )
+        force_x += half_dx * stress_xy
+        force_y += half_dx * stress_yy
+        paired_element = (2 * (row - 1) + 1) * cells_per_side + column
         v1u = i + 1
-        u1x2, u1y2 = mask64[v1u] * x[v1u], mask64[N + v1u] * x[N + v1u]
-        ex2 = ix * (u1x2 - u2x)
-        ey2 = iy * (u1y2 - u1y)
-        gam2 = iy * (u1x2 - u1x) + ix * (u1y2 - u2y)
-        sx2 = c64[0, e2] * ex2 + c64[1, e2] * ey2 + c64[2, e2] * gam2
-        sxy2 = c64[2, e2] * ex2 + c64[4, e2] * ey2 + c64[5, e2] * gam2
-        fx -= ax * sx2
-        fy -= ax * sxy2
-    if r > 0 and c > 0:
-        e = (2 * (r - 1) + 1) * s + (c - 1)
-        v0, v1, v2 = i - n, i, i - 1
-        u0x, u0y = mask64[v0] * x[v0], mask64[N + v0] * x[N + v0]
-        u1x, u1y = mask64[v1] * x[v1], mask64[N + v1] * x[N + v1]
-        u2x, u2y = mask64[v2] * x[v2], mask64[N + v2] * x[N + v2]
-        ex = ix * (u1x - u2x)
-        ey = iy * (u1y - u0y)
-        gam = iy * (u1x - u0x) + ix * (u1y - u2y)
-        sx = c64[0, e] * ex + c64[1, e] * ey + c64[2, e] * gam
-        sy = c64[1, e] * ex + c64[3, e] * ey + c64[4, e] * gam
-        sxy = c64[2, e] * ex + c64[4, e] * ey + c64[5, e] * gam
-        fx += ax * sx + ay * sxy
-        fy += ax * sxy + ay * sy
-    rx = mx * (rhs[i] - fx)
-    ry = my * (rhs[N + i] - fy)
-    r32[i] = F32(rx)
-    r32[N + i] = F32(ry)
+        u1x2, u1y2 = (
+            mask64[v1u] * input_vector[v1u],
+            mask64[node_count + v1u] * input_vector[node_count + v1u],
+        )
+        ex2 = inverse_dx * (u1x2 - u2x)
+        ey2 = inverse_dy * (u1y2 - u1y)
+        gam2 = inverse_dy * (u1x2 - u1x) + inverse_dx * (u1y2 - u2y)
+        sx2 = (
+            tangent64[0, paired_element] * ex2
+            + tangent64[1, paired_element] * ey2
+            + tangent64[2, paired_element] * gam2
+        )
+        sxy2 = (
+            tangent64[2, paired_element] * ex2
+            + tangent64[4, paired_element] * ey2
+            + tangent64[5, paired_element] * gam2
+        )
+        force_x -= half_dy * sx2
+        force_y -= half_dy * sxy2
+    if row > 0 and column > 0:
+        element = (2 * (row - 1) + 1) * cells_per_side + (column - 1)
+        vertex_0, vertex_1, vertex_2 = i - nodes_per_side, i, i - 1
+        u0x, u0y = (
+            mask64[vertex_0] * input_vector[vertex_0],
+            mask64[node_count + vertex_0] * input_vector[node_count + vertex_0],
+        )
+        u1x, u1y = (
+            mask64[vertex_1] * input_vector[vertex_1],
+            mask64[node_count + vertex_1] * input_vector[node_count + vertex_1],
+        )
+        u2x, u2y = (
+            mask64[vertex_2] * input_vector[vertex_2],
+            mask64[node_count + vertex_2] * input_vector[node_count + vertex_2],
+        )
+        strain_xx = inverse_dx * (u1x - u2x)
+        strain_yy = inverse_dy * (u1y - u0y)
+        shear_strain = inverse_dy * (u1x - u0x) + inverse_dx * (u1y - u2y)
+        stress_xx = (
+            tangent64[0, element] * strain_xx
+            + tangent64[1, element] * strain_yy
+            + tangent64[2, element] * shear_strain
+        )
+        stress_yy = (
+            tangent64[1, element] * strain_xx
+            + tangent64[3, element] * strain_yy
+            + tangent64[4, element] * shear_strain
+        )
+        stress_xy = (
+            tangent64[2, element] * strain_xx
+            + tangent64[4, element] * strain_yy
+            + tangent64[5, element] * shear_strain
+        )
+        force_x += half_dy * stress_xx + half_dx * stress_xy
+        force_y += half_dy * stress_xy + half_dx * stress_yy
+    rx = mask_x * (rhs[i] - force_x)
+    ry = mask_y * (rhs[node_count + i] - force_y)
+    residual32[i] = Float32(rx)
+    residual32[node_count + i] = Float32(ry)
     wp.atomic_add(res_buckets, i & (_BUCKETS - 1), rx * rx + ry * ry)
 
 
 @wp.kernel
-def _convert_c64_to_c32(c64: Arr2D64, c32: Arr2D32):
-    r, e = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    c32[r, e] = F32(c64[r, e])
+def _convert_c64_to_c32(tangent64: Field64, tangent32: Field32):
+    component, element = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    tangent32[component, element] = Float32(tangent64[component, element])
 
 
 @wp.kernel
-def _scale_vec64(src: Arr64, dst: Arr64, scale: D64):
+def _scale_vec64(src: ScalarArray64, dst: ScalarArray64, scale: Float64):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     dst[i] = src[i] * scale
 
 
 @wp.kernel
-def _init_tol_f32(res_sq: Arr64, tol_sq: Arr32, rtol2: F32, floor_sq: F32):
-    val = F32(res_sq[0]) * rtol2
+def _init_tol_f32(
+    res_sq: ScalarArray64, tol_sq: ScalarArray32, rtol2: Float32, floor_sq: Float32
+):
+    val = Float32(res_sq[0]) * rtol2
     tol_sq[0] = max(floor_sq, val)
 
 
@@ -1091,74 +1536,74 @@ class StructuredWarpPlane:
     ):
         self.device = device
         self.force_scale = lambda norm: max(norm, 1.0)
-        self.n = int(side)
-        self.s = self.n - 1
-        self.N = self.n * self.n
-        self.D = 2 * self.N
-        self.L = 2 * self.s * self.s
-        self.hx = float(lx) / self.s
-        self.hy = float(ly) / self.s
-        self.ix = 1.0 / self.hx
-        self.iy = 1.0 / self.hy
-        self.ax = 0.5 * self.hy
-        self.ay = 0.5 * self.hx
-        self.g = young / (2.0 * (1.0 + poisson))
-        self.k = young / (3.0 * (1.0 - 2.0 * poisson))
-        self.sy = float(yield_stress)
-        self.h = float(hardening)
+        self.nodes_per_side = int(side)
+        self.cells_per_side = self.nodes_per_side - 1
+        self.node_count = self.nodes_per_side * self.nodes_per_side
+        self.dof_count = 2 * self.node_count
+        self.element_count = 2 * self.cells_per_side * self.cells_per_side
+        self.hx = float(lx) / self.cells_per_side
+        self.hy = float(ly) / self.cells_per_side
+        self.inverse_dx = 1.0 / self.hx
+        self.inverse_dy = 1.0 / self.hy
+        self.half_dy = 0.5 * self.hy
+        self.half_dx = 0.5 * self.hx
+        self.shear_modulus = young / (2.0 * (1.0 + poisson))
+        self.bulk_modulus = young / (3.0 * (1.0 - 2.0 * poisson))
+        self.yield_stress = float(yield_stress)
+        self.hardening_modulus = float(hardening)
         self.is_eliso = int(is_eliso)
         self.has_trial = False
 
         with wp.ScopedDevice(device):
-            self.u = wp.zeros(self.D, dtype=D64)
-            self.trial_u = wp.zeros(self.D, dtype=D64)
-            self.u_bc = wp.zeros(self.D, dtype=D64)
-            self.old_state = wp.zeros((5, self.L), dtype=D64)
-            self.trial_state = wp.zeros((5, self.L), dtype=D64)
-            self.old_stress = wp.zeros((4, self.L), dtype=D64)
-            self.trial_stress = wp.zeros((4, self.L), dtype=D64)
-            self.wm = wp.zeros((4, self.L), dtype=D64)
-            self.fint = wp.zeros(self.D, dtype=D64)
-            self.trial_fint = wp.zeros(self.D, dtype=D64)
-            self.base_force = wp.zeros(self.D, dtype=D64)
-            self.ext_force = wp.zeros(self.D, dtype=D64)
-            self.c32 = wp.zeros((6, self.L), dtype=F32)
-            self.el_flag = wp.ones(self.L, dtype=U8)
-            self.f_lam = float(self.k - 2.0 * self.g / 3.0)
-            self.f_diag = float(self.f_lam + 2.0 * self.g)
-            self.f_g = float(self.g)
-            self.r32 = wp.zeros(self.D, dtype=F32)
-            self.x32 = wp.zeros(self.D, dtype=F32)
-            self.predictor32 = wp.zeros(self.D, dtype=F32)
-            self.p32 = wp.zeros(self.D, dtype=F32)
+            self.u = wp.zeros(self.dof_count, dtype=Float64)
+            self.trial_u = wp.zeros(self.dof_count, dtype=Float64)
+            self.u_bc = wp.zeros(self.dof_count, dtype=Float64)
+            self.old_state = wp.zeros((5, self.element_count), dtype=Float64)
+            self.trial_state = wp.zeros((5, self.element_count), dtype=Float64)
+            self.old_stress = wp.zeros((4, self.element_count), dtype=Float64)
+            self.trial_stress = wp.zeros((4, self.element_count), dtype=Float64)
+            self.wm = wp.zeros((4, self.element_count), dtype=Float64)
+            self.fint = wp.zeros(self.dof_count, dtype=Float64)
+            self.trial_fint = wp.zeros(self.dof_count, dtype=Float64)
+            self.base_force = wp.zeros(self.dof_count, dtype=Float64)
+            self.ext_force = wp.zeros(self.dof_count, dtype=Float64)
+            self.c32 = wp.zeros((6, self.element_count), dtype=Float32)
+            self.el_flag = wp.ones(self.element_count, dtype=UInt8)
+            self.f_lam = float(self.bulk_modulus - 2.0 * self.shear_modulus / 3.0)
+            self.f_diag = float(self.f_lam + 2.0 * self.shear_modulus)
+            self.f_g = float(self.shear_modulus)
+            self.r32 = wp.zeros(self.dof_count, dtype=Float32)
+            self.x32 = wp.zeros(self.dof_count, dtype=Float32)
+            self.predictor32 = wp.zeros(self.dof_count, dtype=Float32)
+            self.p32 = wp.zeros(self.dof_count, dtype=Float32)
             self.has_predictor = False
             self.accepted_scale = 0.0
             self.pending_scale: float | None = None
-            self.ap32 = wp.zeros(self.D, dtype=F32)
-            self.z32 = wp.zeros(self.D, dtype=F32)
-            self.res_buckets = wp.zeros(_BUCKETS, dtype=D64)
-            self.fint_buckets = wp.zeros(_BUCKETS, dtype=D64)
-            self.res_sq = wp.zeros(1, dtype=D64)
-            self.fint_sq = wp.zeros(1, dtype=D64)
-            self.pap_buckets = wp.zeros(_BUCKETS, dtype=F32)
-            self.rho_buckets = wp.zeros(_BUCKETS, dtype=F32)
-            self.err_buckets = wp.zeros(_BUCKETS, dtype=F32)
-            self.n_blocks_n = (self.N + _TILE_DIM - 1) // _TILE_DIM
-            self.n_blocks_d = (self.D + _TILE_DIM - 1) // _TILE_DIM
-            self.pap_partial = wp.zeros(self.n_blocks_n, dtype=F32)
-            self.rho_partial = wp.zeros(self.n_blocks_d, dtype=F32)
-            self.err_partial = wp.zeros(self.n_blocks_d, dtype=F32)
+            self.ap32 = wp.zeros(self.dof_count, dtype=Float32)
+            self.z32 = wp.zeros(self.dof_count, dtype=Float32)
+            self.res_buckets = wp.zeros(_BUCKETS, dtype=Float64)
+            self.fint_buckets = wp.zeros(_BUCKETS, dtype=Float64)
+            self.res_sq = wp.zeros(1, dtype=Float64)
+            self.fint_sq = wp.zeros(1, dtype=Float64)
+            self.pap_buckets = wp.zeros(_BUCKETS, dtype=Float32)
+            self.rho_buckets = wp.zeros(_BUCKETS, dtype=Float32)
+            self.err_buckets = wp.zeros(_BUCKETS, dtype=Float32)
+            self.n_blocks_n = (self.node_count + _TILE_DIM - 1) // _TILE_DIM
+            self.n_blocks_d = (self.dof_count + _TILE_DIM - 1) // _TILE_DIM
+            self.pap_partial = wp.zeros(self.n_blocks_n, dtype=Float32)
+            self.rho_partial = wp.zeros(self.n_blocks_d, dtype=Float32)
+            self.err_partial = wp.zeros(self.n_blocks_d, dtype=Float32)
             self._use_tiled = wp.get_device(device).is_cuda
-            self.rho = wp.zeros(1, dtype=F32)
-            self.next_rho = wp.zeros(1, dtype=F32)
-            self.pap = wp.zeros(1, dtype=F32)
-            self.err_sq = wp.zeros(1, dtype=F32)
-            self.tol_sq = wp.zeros(1, dtype=F32)
-            self.done = wp.zeros(1, dtype=I32)
-            self.cg_iters = wp.zeros(1, dtype=I32)
-            self.bad = wp.zeros(1, dtype=I32)
-            self.mask64 = wp.zeros(self.D, dtype=D64)
-            self.mask32 = wp.zeros(self.D, dtype=F32)
+            self.rho = wp.zeros(1, dtype=Float32)
+            self.next_rho = wp.zeros(1, dtype=Float32)
+            self.pap = wp.zeros(1, dtype=Float32)
+            self.err_sq = wp.zeros(1, dtype=Float32)
+            self.tol_sq = wp.zeros(1, dtype=Float32)
+            self.done = wp.zeros(1, dtype=Int32)
+            self.cg_iters = wp.zeros(1, dtype=Int32)
+            self.bad = wp.zeros(1, dtype=Int32)
+            self.mask64 = wp.zeros(self.dof_count, dtype=Float64)
+            self.mask32 = wp.zeros(self.dof_count, dtype=Float32)
 
             # Lazy hybrid buffers
             self._c64: Any = None
@@ -1172,15 +1617,19 @@ class StructuredWarpPlane:
             self.bpx_sides: list[int] = []
             self.bpx_bufs: list[Any] = []
             self.bpx_masks: list[Any] = []
-            m = self.n
-            self.bpx_sides.append(m)
+            level_side = self.nodes_per_side
+            self.bpx_sides.append(level_side)
             self.bpx_bufs.append(None)
             self.bpx_masks.append(self.mask32)
-            while m > 2:
-                m = (m + 1) // 2
-                self.bpx_sides.append(m)
-                self.bpx_bufs.append(wp.zeros(2 * m * m, dtype=F32))
-                self.bpx_masks.append(wp.zeros(2 * m * m, dtype=F32))
+            while level_side > 2:
+                level_side = (level_side + 1) // 2
+                self.bpx_sides.append(level_side)
+                self.bpx_bufs.append(
+                    wp.zeros(2 * level_side * level_side, dtype=Float32)
+                )
+                self.bpx_masks.append(
+                    wp.zeros(2 * level_side * level_side, dtype=Float32)
+                )
 
             self.cg_graph: Any = None
             self.bpx_init_graph: Any = None
@@ -1192,7 +1641,7 @@ class StructuredWarpPlane:
         self.mask64.assign(free)
         f32 = free.astype(np.float32)
         self.mask32.assign(f32)
-        cur = f32.reshape(2, self.n, self.n)
+        cur = f32.reshape(2, self.nodes_per_side, self.nodes_per_side)
         for lvl in range(1, len(self.bpx_sides)):
             cur = cur[:, ::2, ::2]
             self.bpx_masks[lvl].assign(np.ascontiguousarray(cur.ravel()))
@@ -1226,13 +1675,13 @@ class StructuredWarpPlane:
         self.rho_buckets.zero_()
         wp.launch(
             _bpx_prolong_dot_f32,
-            self.D,
+            self.dof_count,
             inputs=[
                 fine,
                 self.r32,
                 self.z32,
                 self.mask32,
-                self.n,
+                self.nodes_per_side,
                 self.rho_buckets,
                 self.done,
             ],
@@ -1287,12 +1736,12 @@ class StructuredWarpPlane:
                 _bpx_prolong_dot_tiled_f32,
                 dim=[self.n_blocks_d],
                 inputs=[
-                    self.D,
+                    self.dof_count,
                     fine,
                     self.r32,
                     self.z32,
                     self.mask32,
-                    self.n,
+                    self.nodes_per_side,
                     self.rho_partial,
                     self.done,
                 ],
@@ -1307,13 +1756,13 @@ class StructuredWarpPlane:
         else:
             wp.launch(
                 _bpx_prolong_dot_f32,
-                self.D,
+                self.dof_count,
                 inputs=[
                     fine,
                     self.r32,
                     self.z32,
                     self.mask32,
-                    self.n,
+                    self.nodes_per_side,
                     self.rho_buckets,
                     self.done,
                 ],
@@ -1329,10 +1778,10 @@ class StructuredWarpPlane:
         wp.copy(self.p32, self.z32)
 
     def _run_cg_batch_unpacked(self, batch: int) -> None:
-        ix32 = F32(self.ix)
-        iy32 = F32(self.iy)
-        ax32 = F32(self.ax)
-        ay32 = F32(self.ay)
+        ix32 = Float32(self.inverse_dx)
+        iy32 = Float32(self.inverse_dy)
+        ax32 = Float32(self.half_dy)
+        ay32 = Float32(self.half_dx)
         rho_a, rho_b = self.rho, self.next_rho
         for k in range(1, batch + 1):
             do_check = 1 if (k % 5 == 0) else 0
@@ -1341,16 +1790,16 @@ class StructuredWarpPlane:
                     _sp_action_dot_tiled_f32,
                     dim=[self.n_blocks_n],
                     inputs=[
-                        self.n,
-                        self.s,
-                        self.N,
+                        self.nodes_per_side,
+                        self.cells_per_side,
+                        self.node_count,
                         ix32,
                         iy32,
                         ax32,
                         ay32,
-                        F32(self.f_diag),
-                        F32(self.f_lam),
-                        F32(self.f_g),
+                        Float32(self.f_diag),
+                        Float32(self.f_lam),
+                        Float32(self.f_g),
                         self.c32,
                         self.el_flag,
                         self.mask32,
@@ -1371,7 +1820,7 @@ class StructuredWarpPlane:
                     _cg_step_tiled_f32,
                     dim=[self.n_blocks_d],
                     inputs=[
-                        self.D,
+                        self.dof_count,
                         self.r32,
                         self.ap32,
                         rho_a,
@@ -1397,7 +1846,7 @@ class StructuredWarpPlane:
                 self._run_bpx_levels(rho_b)
                 wp.launch(
                     _cg_dir_x_f32,
-                    self.D,
+                    self.dof_count,
                     inputs=[
                         self.x32,
                         self.p32,
@@ -1424,11 +1873,11 @@ class StructuredWarpPlane:
             else:
                 wp.launch(
                     _sp_action_dot_f32,
-                    self.N,
+                    self.node_count,
                     inputs=[
-                        self.n,
-                        self.s,
-                        self.N,
+                        self.nodes_per_side,
+                        self.cells_per_side,
+                        self.node_count,
                         ix32,
                         iy32,
                         ax32,
@@ -1445,7 +1894,7 @@ class StructuredWarpPlane:
                 wp.launch(_finish_sum32, _BUCKETS, inputs=[self.pap_buckets, self.pap])
                 wp.launch(
                     _cg_step_f32,
-                    self.D,
+                    self.dof_count,
                     inputs=[
                         self.x32,
                         self.r32,
@@ -1478,7 +1927,7 @@ class StructuredWarpPlane:
                 self._run_bpx_levels(rho_b)
                 wp.launch(
                     _cg_dir_f32,
-                    self.D,
+                    self.dof_count,
                     inputs=[self.p32, self.z32, rho_b, rho_a, self.done],
                 )
             rho_a, rho_b = rho_b, rho_a
@@ -1487,7 +1936,7 @@ class StructuredWarpPlane:
         wp.launch(
             _init_tol_f32,
             1,
-            inputs=[self.res_sq, self.tol_sq, F32(rtol * rtol), F32(floor_sq)],
+            inputs=[self.res_sq, self.tol_sq, Float32(rtol * rtol), Float32(floor_sq)],
         )
         if self.bpx_init_graph is not None:
             wp.capture_launch(self.bpx_init_graph)
@@ -1522,8 +1971,8 @@ class StructuredWarpPlane:
             if scale is not None:
                 wp.launch(
                     _scale_vec64,
-                    self.D,
-                    inputs=[self.base_force, self.ext_force, D64(scale)],
+                    self.dof_count,
+                    inputs=[self.base_force, self.ext_force, Float64(scale)],
                 )
             elif ext_force is not None:
                 self.ext_force.assign(np.ascontiguousarray(ext_force, dtype=np.float64))
@@ -1536,7 +1985,7 @@ class StructuredWarpPlane:
                 has_bc = 1
             wp.launch(
                 _sp_apply_bc,
-                self.D,
+                self.dof_count,
                 inputs=[self.u, self.trial_u, self.u_bc, self.mask64, has_bc],
             )
             used_predictor = False
@@ -1548,11 +1997,11 @@ class StructuredWarpPlane:
             ):
                 wp.launch(
                     _add_scaled_f32_to_f64,
-                    self.D,
+                    self.dof_count,
                     inputs=[
                         self.trial_u,
                         self.predictor32,
-                        D64(scale - self.accepted_scale),
+                        Float64(scale - self.accepted_scale),
                         self.mask64,
                     ],
                 )
@@ -1561,30 +2010,32 @@ class StructuredWarpPlane:
             self.bad.zero_()
             total_cg = 0
             last_err = float("inf")
-            max_cg = max(64, 4 * self.n)
+            max_cg = max(64, 4 * self.nodes_per_side)
 
-            for it in range(max_subiter + 1):
+            for iteration in range(max_subiter + 1):
                 # Start from elastic tangent on it==0 when no predictor moved u_trial,
                 # so unloading or nonzero Dirichlet increments stay well-posed.
                 pred_mode = (
-                    1 if (it == 0 and self.is_eliso == 0 and not used_predictor) else 0
+                    1
+                    if (iteration == 0 and self.is_eliso == 0 and not used_predictor)
+                    else 0
                 )
                 if self.point_eval is not None:
                     self.point_eval(self._strain6_device(self.trial_u))
                 else:
                     wp.launch(
                         _sp_eval_mat,
-                        self.L,
+                        self.element_count,
                         inputs=[
-                            self.n,
-                            self.s,
-                            self.N,
-                            D64(self.ix),
-                            D64(self.iy),
-                            D64(self.g),
-                            D64(self.k),
-                            D64(self.sy),
-                            D64(self.h),
+                            self.nodes_per_side,
+                            self.cells_per_side,
+                            self.node_count,
+                            Float64(self.inverse_dx),
+                            Float64(self.inverse_dy),
+                            Float64(self.shear_modulus),
+                            Float64(self.bulk_modulus),
+                            Float64(self.yield_stress),
+                            Float64(self.hardening_modulus),
                             self.is_eliso,
                             pred_mode,
                             self.u,
@@ -1599,13 +2050,13 @@ class StructuredWarpPlane:
                     )
                 wp.launch(
                     _sp_gather_fint,
-                    self.N,
+                    self.node_count,
                     inputs=[
-                        self.n,
-                        self.s,
-                        self.N,
-                        D64(self.ax),
-                        D64(self.ay),
+                        self.nodes_per_side,
+                        self.cells_per_side,
+                        self.node_count,
+                        Float64(self.half_dy),
+                        Float64(self.half_dx),
                         self.trial_stress,
                         self.trial_u,
                         self.ext_force,
@@ -1629,19 +2080,19 @@ class StructuredWarpPlane:
                 fint_norm = float(np.sqrt(max(0.0, float(self.fint_sq.numpy()[0]))))
                 if int(self.bad.numpy()[0]) or not np.isfinite(res_norm):
                     self.has_trial = False
-                    return False, it, total_cg, float("inf")
+                    return False, iteration, total_cg, float("inf")
                 force_scale = self.force_scale(fint_norm)
                 last_err = res_norm / force_scale
                 if (pred_mode == 0 or has_bc == 0) and last_err <= tol_nr:
                     self.has_trial = True
-                    return True, it, total_cg, last_err
-                if it == max_subiter:
+                    return True, iteration, total_cg, last_err
+                if iteration == max_subiter:
                     break
                 newton_target = tol_nr * force_scale
                 floor_sq = (0.01 * newton_target) ** 2
                 total_cg += self._solve_cg_f32(cg_rtol, max_cg, floor_sq=floor_sq)
                 if (
-                    it == 0
+                    iteration == 0
                     and not self.has_predictor
                     and has_bc == 0
                     and scale is not None
@@ -1649,17 +2100,17 @@ class StructuredWarpPlane:
                 ):
                     wp.launch(
                         _save_predictor_from_x32,
-                        self.D,
+                        self.dof_count,
                         inputs=[
                             self.x32,
-                            F32(1.0 / (scale - self.accepted_scale)),
+                            Float32(1.0 / (scale - self.accepted_scale)),
                             self.predictor32,
                         ],
                     )
                     self.has_predictor = True
                 wp.launch(
                     _add_f32_to_f64,
-                    self.D,
+                    self.dof_count,
                     inputs=[self.trial_u, self.x32, self.mask64],
                 )
 
@@ -1674,14 +2125,14 @@ class StructuredWarpPlane:
                 self.accepted_scale = self.pending_scale
             wp.launch(
                 _sp_update_work,
-                self.L,
+                self.element_count,
                 inputs=[
-                    self.n,
-                    self.s,
-                    self.N,
-                    D64(self.ix),
-                    D64(self.iy),
-                    D64(self.h),
+                    self.nodes_per_side,
+                    self.cells_per_side,
+                    self.node_count,
+                    Float64(self.inverse_dx),
+                    Float64(self.inverse_dy),
+                    Float64(self.hardening_modulus),
                     self.u,
                     self.trial_u,
                     self.old_stress,
@@ -1732,16 +2183,16 @@ class StructuredWarpPlane:
     def _strain6_device(self, src):
         with wp.ScopedDevice(self.device):
             if self._scratch6 is None:
-                self._scratch6 = wp.empty((6, self.L), dtype=D64)
+                self._scratch6 = wp.empty((6, self.element_count), dtype=Float64)
             wp.launch(
                 _sp_strain6,
-                self.L,
+                self.element_count,
                 inputs=[
-                    self.n,
-                    self.s,
-                    self.N,
-                    D64(self.ix),
-                    D64(self.iy),
+                    self.nodes_per_side,
+                    self.cells_per_side,
+                    self.node_count,
+                    Float64(self.inverse_dx),
+                    Float64(self.inverse_dy),
                     src,
                     self._scratch6,
                 ],
@@ -1752,25 +2203,25 @@ class StructuredWarpPlane:
     def hybrid_grad(self, u_host: np.ndarray) -> np.ndarray:
         with wp.ScopedDevice(self.device):
             if self._x64 is None:
-                self._x64 = wp.empty(self.D, dtype=D64)
+                self._x64 = wp.empty(self.dof_count, dtype=Float64)
             if self._scratch6 is None:
-                self._scratch6 = wp.empty((6, self.L), dtype=D64)
+                self._scratch6 = wp.empty((6, self.element_count), dtype=Float64)
             self._x64.assign(np.ascontiguousarray(u_host, dtype=np.float64))
             wp.launch(
                 _sp_grad4,
-                self.L,
+                self.element_count,
                 inputs=[
-                    self.n,
-                    self.s,
-                    self.N,
-                    D64(self.ix),
-                    D64(self.iy),
+                    self.nodes_per_side,
+                    self.cells_per_side,
+                    self.node_count,
+                    Float64(self.inverse_dx),
+                    Float64(self.inverse_dy),
                     self._x64,
                     self._scratch6,
                 ],
             )
             out4 = self._scratch6[:4].numpy()
-            grad = np.zeros((3, 3, self.L), dtype=np.float64)
+            grad = np.zeros((3, 3, self.element_count), dtype=np.float64)
             grad[0, 0] = out4[0]
             grad[0, 1] = out4[1]
             grad[1, 0] = out4[2]
@@ -1780,17 +2231,17 @@ class StructuredWarpPlane:
     def hybrid_vector(self, s3_host: np.ndarray) -> np.ndarray:
         with wp.ScopedDevice(self.device):
             if self._s3 is None:
-                self._s3 = wp.empty((3, self.L), dtype=D64)
+                self._s3 = wp.empty((3, self.element_count), dtype=Float64)
             self._s3.assign(np.ascontiguousarray(s3_host, dtype=np.float64))
             wp.launch(
                 _sp_vec_from_s3,
-                self.N,
+                self.node_count,
                 inputs=[
-                    self.n,
-                    self.s,
-                    self.N,
-                    D64(self.ax),
-                    D64(self.ay),
+                    self.nodes_per_side,
+                    self.cells_per_side,
+                    self.node_count,
+                    Float64(self.half_dy),
+                    Float64(self.half_dx),
                     self._s3,
                     self.trial_fint,
                 ],
@@ -1802,32 +2253,36 @@ class StructuredWarpPlane:
     ) -> np.ndarray:
         with wp.ScopedDevice(self.device):
             if self._c64 is None:
-                self._c64 = wp.empty((6, self.L), dtype=D64)
-                self._rhs64 = wp.empty(self.D, dtype=D64)
-                self._x64 = wp.empty(self.D, dtype=D64)
+                self._c64 = wp.empty((6, self.element_count), dtype=Float64)
+                self._rhs64 = wp.empty(self.dof_count, dtype=Float64)
+                self._x64 = wp.empty(self.dof_count, dtype=Float64)
             self._c64.assign(np.ascontiguousarray(c6_host, dtype=np.float64))
             self.el_flag.zero_()
-            wp.launch(_convert_c64_to_c32, (6, self.L), inputs=[self._c64, self.c32])
+            wp.launch(
+                _convert_c64_to_c32,
+                (6, self.element_count),
+                inputs=[self._c64, self.c32],
+            )
             self._rhs64.assign(np.ascontiguousarray(rhs_host, dtype=np.float64))
             self._x64.zero_()
             rhs_norm = float(np.linalg.norm(rhs_host))
             if rhs_norm == 0.0:
-                return np.zeros(self.D, dtype=np.float64)
+                return np.zeros(self.dof_count, dtype=np.float64)
             target = rtol * rhs_norm
-            max_cg = max(64, 4 * self.n)
+            max_cg = max(64, 4 * self.nodes_per_side)
             for _ in range(6):
                 self.res_buckets.zero_()
                 wp.launch(
                     _sp_action_f64,
-                    self.N,
+                    self.node_count,
                     inputs=[
-                        self.n,
-                        self.s,
-                        self.N,
-                        D64(self.ix),
-                        D64(self.iy),
-                        D64(self.ax),
-                        D64(self.ay),
+                        self.nodes_per_side,
+                        self.cells_per_side,
+                        self.node_count,
+                        Float64(self.inverse_dx),
+                        Float64(self.inverse_dy),
+                        Float64(self.half_dy),
+                        Float64(self.half_dx),
                         self._c64,
                         self.mask64,
                         self._x64,
@@ -1846,7 +2301,7 @@ class StructuredWarpPlane:
                 self._solve_cg_f32(1e-4, max_cg)
                 wp.launch(
                     _add_f32_to_f64,
-                    self.D,
+                    self.dof_count,
                     inputs=[self._x64, self.x32, self.mask64],
                 )
             return self._x64.numpy()
@@ -1859,97 +2314,128 @@ class StructuredWarpPlane:
 
 @wp.kernel
 def _up_eval_mat(
-    N: int,
-    g: D64,
-    k: D64,
-    sy: D64,
-    h: D64,
+    node_count: int,
+    shear_modulus: Float64,
+    bulk_modulus: Float64,
+    yield_stress: Float64,
+    hardening_modulus: Float64,
     is_eliso: int,
-    pred_mode: int,
-    tri: Arr2DI,
-    grad: Arr2D64,
-    u_old: Arr64,
-    u_trial: Arr64,
-    old_stress: Arr2D64,
-    old_state: Arr2D64,
-    c_comm: Arr2D64,
-    trial_stress: Arr2D64,
-    trial_state: Arr2D64,
-    c64: Arr2D64,
+    predictor_mode: int,
+    triangles: IndexField,
+    grad: Field64,
+    previous_displacement: ScalarArray64,
+    trial_displacement: ScalarArray64,
+    old_stress: Field64,
+    old_state: Field64,
+    c_comm: Field64,
+    trial_stress: Field64,
+    trial_state: Field64,
+    tangent64: Field64,
 ):
-    e = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    n0 = tri[e, 0]
-    n1 = tri[e, 1]
-    n2 = tri[e, 2]
-    dx0, dx1, dx2 = grad[0, e], grad[1, e], grad[2, e]
-    dy0, dy1, dy2 = grad[3, e], grad[4, e], grad[5, e]
-    ex = dx0 * u_trial[n0] + dx1 * u_trial[n1] + dx2 * u_trial[n2]
-    ey = dy0 * u_trial[N + n0] + dy1 * u_trial[N + n1] + dy2 * u_trial[N + n2]
-    gam = (
-        dy0 * u_trial[n0]
-        + dy1 * u_trial[n1]
-        + dy2 * u_trial[n2]
-        + dx0 * u_trial[N + n0]
-        + dx1 * u_trial[N + n1]
-        + dx2 * u_trial[N + n2]
+    element = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    n0 = triangles[element, 0]
+    n1 = triangles[element, 1]
+    n2 = triangles[element, 2]
+    dx0, dx1, dx2 = grad[0, element], grad[1, element], grad[2, element]
+    dy0, dy1, dy2 = grad[3, element], grad[4, element], grad[5, element]
+    strain_xx = (
+        dx0 * trial_displacement[n0]
+        + dx1 * trial_displacement[n1]
+        + dx2 * trial_displacement[n2]
     )
-    if pred_mode == 1 or pred_mode == 2:
-        ex0 = dx0 * u_old[n0] + dx1 * u_old[n1] + dx2 * u_old[n2]
-        ey0 = dy0 * u_old[N + n0] + dy1 * u_old[N + n1] + dy2 * u_old[N + n2]
-        gam0 = (
-            dy0 * u_old[n0]
-            + dy1 * u_old[n1]
-            + dy2 * u_old[n2]
-            + dx0 * u_old[N + n0]
-            + dx1 * u_old[N + n1]
-            + dx2 * u_old[N + n2]
+    strain_yy = (
+        dy0 * trial_displacement[node_count + n0]
+        + dy1 * trial_displacement[node_count + n1]
+        + dy2 * trial_displacement[node_count + n2]
+    )
+    shear_strain = (
+        dy0 * trial_displacement[n0]
+        + dy1 * trial_displacement[n1]
+        + dy2 * trial_displacement[n2]
+        + dx0 * trial_displacement[node_count + n0]
+        + dx1 * trial_displacement[node_count + n1]
+        + dx2 * trial_displacement[node_count + n2]
+    )
+    if predictor_mode == 1 or predictor_mode == 2:
+        previous_xx = (
+            dx0 * previous_displacement[n0]
+            + dx1 * previous_displacement[n1]
+            + dx2 * previous_displacement[n2]
         )
-        dex = ex - ex0
-        dey = ey - ey0
-        dgam = gam - gam0
-        c11 = D64(0.0)
-        c12 = D64(0.0)
-        c16 = D64(0.0)
-        c22 = D64(0.0)
-        c26 = D64(0.0)
-        c66 = D64(0.0)
-        if pred_mode == 1:
-            lam = k - D64(2.0) * g / D64(3.0)
-            c11 = lam + D64(2.0) * g
-            c12 = lam
+        previous_yy = (
+            dy0 * previous_displacement[node_count + n0]
+            + dy1 * previous_displacement[node_count + n1]
+            + dy2 * previous_displacement[node_count + n2]
+        )
+        previous_xy = (
+            dy0 * previous_displacement[n0]
+            + dy1 * previous_displacement[n1]
+            + dy2 * previous_displacement[n2]
+            + dx0 * previous_displacement[node_count + n0]
+            + dx1 * previous_displacement[node_count + n1]
+            + dx2 * previous_displacement[node_count + n2]
+        )
+        increment_xx = strain_xx - previous_xx
+        increment_yy = strain_yy - previous_yy
+        increment_xy = shear_strain - previous_xy
+        c11 = Float64(0.0)
+        c12 = Float64(0.0)
+        c16 = Float64(0.0)
+        c22 = Float64(0.0)
+        c26 = Float64(0.0)
+        c66 = Float64(0.0)
+        if predictor_mode == 1:
+            lame_lambda = bulk_modulus - Float64(2.0) * shear_modulus / Float64(3.0)
+            c11 = lame_lambda + Float64(2.0) * shear_modulus
+            c12 = lame_lambda
             c22 = c11
-            c66 = g
+            c66 = shear_modulus
         else:
-            c11 = c_comm[0, e]
-            c12 = c_comm[1, e]
-            c16 = c_comm[2, e]
-            c22 = c_comm[3, e]
-            c26 = c_comm[4, e]
-            c66 = c_comm[5, e]
-        trial_stress[0, e] = old_stress[0, e] + c11 * dex + c12 * dey + c16 * dgam
-        trial_stress[1, e] = old_stress[1, e] + c12 * dex + c22 * dey + c26 * dgam
-        trial_stress[2, e] = old_stress[2, e]
-        trial_stress[3, e] = old_stress[3, e] + c16 * dex + c26 * dey + c66 * dgam
-        for m in range(5):
-            trial_state[m, e] = old_state[m, e]
-        c64[0, e] = c11
-        c64[1, e] = c12
-        c64[2, e] = c16
-        c64[3, e] = c22
-        c64[4, e] = c26
-        c64[5, e] = c66
+            c11 = c_comm[0, element]
+            c12 = c_comm[1, element]
+            c16 = c_comm[2, element]
+            c22 = c_comm[3, element]
+            c26 = c_comm[4, element]
+            c66 = c_comm[5, element]
+        trial_stress[0, element] = (
+            old_stress[0, element]
+            + c11 * increment_xx
+            + c12 * increment_yy
+            + c16 * increment_xy
+        )
+        trial_stress[1, element] = (
+            old_stress[1, element]
+            + c12 * increment_xx
+            + c22 * increment_yy
+            + c26 * increment_xy
+        )
+        trial_stress[2, element] = old_stress[2, element]
+        trial_stress[3, element] = (
+            old_stress[3, element]
+            + c16 * increment_xx
+            + c26 * increment_yy
+            + c66 * increment_xy
+        )
+        for component in range(5):
+            trial_state[component, element] = old_state[component, element]
+        tangent64[0, element] = c11
+        tangent64[1, element] = c12
+        tangent64[2, element] = c16
+        tangent64[3, element] = c22
+        tangent64[4, element] = c26
+        tangent64[5, element] = c66
         return
 
     (
-        p1,
-        ep_xx,
-        ep_yy,
-        ep_zz,
-        ep_xy,
-        sxx,
-        syy,
-        szz,
-        sxy,
+        equivalent_strain,
+        plastic_xx,
+        plastic_yy,
+        plastic_zz,
+        plastic_xy,
+        stress_xx,
+        stress_yy,
+        stress_zz,
+        stress_xy,
         c11,
         c12,
         c16,
@@ -1957,237 +2443,275 @@ def _up_eval_mat(
         c26,
         c66,
     ) = epicp_plane_point(
-        g,
-        k,
-        sy,
-        h,
-        ex,
-        ey,
-        gam,
-        old_state[0, e],
-        old_state[1, e],
-        old_state[2, e],
-        old_state[3, e],
-        old_state[4, e],
+        shear_modulus,
+        bulk_modulus,
+        yield_stress,
+        hardening_modulus,
+        strain_xx,
+        strain_yy,
+        shear_strain,
+        old_state[0, element],
+        old_state[1, element],
+        old_state[2, element],
+        old_state[3, element],
+        old_state[4, element],
         is_eliso,
     )
-    trial_state[0, e] = p1
-    trial_state[1, e] = ep_xx
-    trial_state[2, e] = ep_yy
-    trial_state[3, e] = ep_zz
-    trial_state[4, e] = ep_xy
-    trial_stress[0, e] = sxx
-    trial_stress[1, e] = syy
-    trial_stress[2, e] = szz
-    trial_stress[3, e] = sxy
-    c64[0, e] = c11
-    c64[1, e] = c12
-    c64[2, e] = c16
-    c64[3, e] = c22
-    c64[4, e] = c26
-    c64[5, e] = c66
+    trial_state[0, element] = equivalent_strain
+    trial_state[1, element] = plastic_xx
+    trial_state[2, element] = plastic_yy
+    trial_state[3, element] = plastic_zz
+    trial_state[4, element] = plastic_xy
+    trial_stress[0, element] = stress_xx
+    trial_stress[1, element] = stress_yy
+    trial_stress[2, element] = stress_zz
+    trial_stress[3, element] = stress_xy
+    tangent64[0, element] = c11
+    tangent64[1, element] = c12
+    tangent64[2, element] = c16
+    tangent64[3, element] = c22
+    tangent64[4, element] = c26
+    tangent64[5, element] = c66
 
 
 @wp.kernel
 def _up_gather_fint_diag(
-    N: int,
-    offset: ArrI,
-    links: ArrI,
-    grad: Arr2D64,
-    area: Arr64,
-    stress: Arr2D64,
-    c64: Arr2D64,
-    u_trial: Arr64,
-    ext_force: Arr64,
-    mask64: Arr64,
-    fint: Arr64,
-    r64: Arr64,
-    inv_diag: Arr2D64,
-    res_buckets: Arr64,
-    fint_buckets: Arr64,
-    bad: ArrI,
+    node_count: int,
+    offset: IndexArray,
+    links: IndexArray,
+    grad: Field64,
+    area: ScalarArray64,
+    stress: Field64,
+    tangent64: Field64,
+    trial_displacement: ScalarArray64,
+    ext_force: ScalarArray64,
+    mask64: ScalarArray64,
+    internal_force: ScalarArray64,
+    residual64: ScalarArray64,
+    inv_diag: Field64,
+    res_buckets: ScalarArray64,
+    fint_buckets: ScalarArray64,
+    bad: IndexArray,
 ):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    fx = D64(0.0)
-    fy = D64(0.0)
-    dxx = D64(0.0)
-    dxy = D64(0.0)
-    dyy = D64(0.0)
+    force_x = Float64(0.0)
+    force_y = Float64(0.0)
+    dxx = Float64(0.0)
+    dxy = Float64(0.0)
+    dyy = Float64(0.0)
     start = offset[i]
     end = offset[i + 1]
     for ptr in range(start, end):
         code = links[ptr]
-        e = code // 3
-        lv = code - 3 * e
-        dx = grad[lv, e]
-        dy = grad[lv + 3, e]
-        ar = area[e]
-        fx += ar * (dx * stress[0, e] + dy * stress[3, e])
-        fy += ar * (dx * stress[3, e] + dy * stress[1, e])
-        c11, c12, c16 = c64[0, e], c64[1, e], c64[2, e]
-        c22, c26, c66 = c64[3, e], c64[4, e], c64[5, e]
-        dxx += ar * (dx * (c11 * dx + c16 * dy) + dy * (c16 * dx + c66 * dy))
-        dxy += ar * (dx * (c16 * dx + c12 * dy) + dy * (c66 * dx + c26 * dy))
-        dyy += ar * (dx * (c66 * dx + c26 * dy) + dy * (c26 * dx + c22 * dy))
+        element = code // 3
+        local_node = code - 3 * element
+        dx = grad[local_node, element]
+        dy = grad[local_node + 3, element]
+        element_area = area[element]
+        force_x += element_area * (dx * stress[0, element] + dy * stress[3, element])
+        force_y += element_area * (dx * stress[3, element] + dy * stress[1, element])
+        c11, c12, c16 = (
+            tangent64[0, element],
+            tangent64[1, element],
+            tangent64[2, element],
+        )
+        c22, c26, c66 = (
+            tangent64[3, element],
+            tangent64[4, element],
+            tangent64[5, element],
+        )
+        dxx += element_area * (dx * (c11 * dx + c16 * dy) + dy * (c16 * dx + c66 * dy))
+        dxy += element_area * (dx * (c16 * dx + c12 * dy) + dy * (c66 * dx + c26 * dy))
+        dyy += element_area * (dx * (c66 * dx + c26 * dy) + dy * (c26 * dx + c22 * dy))
 
-    fint[i] = fx
-    fint[N + i] = fy
+    internal_force[i] = force_x
+    internal_force[node_count + i] = force_y
     if not (
-        wp.isfinite(u_trial[i])
-        and wp.isfinite(u_trial[N + i])
-        and wp.isfinite(fx)
-        and wp.isfinite(fy)
+        wp.isfinite(trial_displacement[i])
+        and wp.isfinite(trial_displacement[node_count + i])
+        and wp.isfinite(force_x)
+        and wp.isfinite(force_y)
     ):
         wp.atomic_max(bad, 0, 1)
-    mx = mask64[i]
-    my = mask64[N + i]
-    rx = mx * (ext_force[i] - fx)
-    ry = my * (ext_force[N + i] - fy)
-    r64[i] = rx
-    r64[N + i] = ry
+    mask_x = mask64[i]
+    mask_y = mask64[node_count + i]
+    rx = mask_x * (ext_force[i] - force_x)
+    ry = mask_y * (ext_force[node_count + i] - force_y)
+    residual64[i] = rx
+    residual64[node_count + i] = ry
     b = i & (_BUCKETS - 1)
     wp.atomic_add(res_buckets, b, rx * rx + ry * ry)
-    wp.atomic_add(fint_buckets, b, fx * fx + fy * fy)
+    wp.atomic_add(fint_buckets, b, force_x * force_x + force_y * force_y)
 
     # Invert 2x2 block diagonal respecting mask
-    if mx == D64(0.0) and my == D64(0.0):
-        inv_diag[0, i] = D64(1.0)
-        inv_diag[1, i] = D64(0.0)
-        inv_diag[2, i] = D64(1.0)
-    elif mx == D64(0.0):
-        inv_diag[0, i] = D64(1.0)
-        inv_diag[1, i] = D64(0.0)
-        inv_diag[2, i] = (D64(1.0) / dyy) if dyy > D64(0.0) else D64(1.0)
-    elif my == D64(0.0):
-        inv_diag[0, i] = (D64(1.0) / dxx) if dxx > D64(0.0) else D64(1.0)
-        inv_diag[1, i] = D64(0.0)
-        inv_diag[2, i] = D64(1.0)
+    if mask_x == Float64(0.0) and mask_y == Float64(0.0):
+        inv_diag[0, i] = Float64(1.0)
+        inv_diag[1, i] = Float64(0.0)
+        inv_diag[2, i] = Float64(1.0)
+    elif mask_x == Float64(0.0):
+        inv_diag[0, i] = Float64(1.0)
+        inv_diag[1, i] = Float64(0.0)
+        inv_diag[2, i] = (Float64(1.0) / dyy) if dyy > Float64(0.0) else Float64(1.0)
+    elif mask_y == Float64(0.0):
+        inv_diag[0, i] = (Float64(1.0) / dxx) if dxx > Float64(0.0) else Float64(1.0)
+        inv_diag[1, i] = Float64(0.0)
+        inv_diag[2, i] = Float64(1.0)
     else:
         det = dxx * dyy - dxy * dxy
-        if det > D64(1e-30) * dxx * dyy and dxx > D64(0.0) and dyy > D64(0.0):
-            inv_det = D64(1.0) / det
+        if (
+            det > Float64(1e-30) * dxx * dyy
+            and dxx > Float64(0.0)
+            and dyy > Float64(0.0)
+        ):
+            inv_det = Float64(1.0) / det
             inv_diag[0, i] = dyy * inv_det
             inv_diag[1, i] = -dxy * inv_det
             inv_diag[2, i] = dxx * inv_det
         else:
-            inv_diag[0, i] = (D64(1.0) / dxx) if dxx > D64(0.0) else D64(1.0)
-            inv_diag[1, i] = D64(0.0)
-            inv_diag[2, i] = (D64(1.0) / dyy) if dyy > D64(0.0) else D64(1.0)
+            inv_diag[0, i] = (
+                (Float64(1.0) / dxx) if dxx > Float64(0.0) else Float64(1.0)
+            )
+            inv_diag[1, i] = Float64(0.0)
+            inv_diag[2, i] = (
+                (Float64(1.0) / dyy) if dyy > Float64(0.0) else Float64(1.0)
+            )
 
 
 @wp.kernel
 def _up_build_diag_only(
-    N: int,
-    offset: ArrI,
-    links: ArrI,
-    grad: Arr2D64,
-    area: Arr64,
-    c64: Arr2D64,
-    mask64: Arr64,
-    inv_diag: Arr2D64,
+    node_count: int,
+    offset: IndexArray,
+    links: IndexArray,
+    grad: Field64,
+    area: ScalarArray64,
+    tangent64: Field64,
+    mask64: ScalarArray64,
+    inv_diag: Field64,
 ):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    dxx = D64(0.0)
-    dxy = D64(0.0)
-    dyy = D64(0.0)
+    dxx = Float64(0.0)
+    dxy = Float64(0.0)
+    dyy = Float64(0.0)
     start = offset[i]
     end = offset[i + 1]
     for ptr in range(start, end):
         code = links[ptr]
-        e = code // 3
-        lv = code - 3 * e
-        dx = grad[lv, e]
-        dy = grad[lv + 3, e]
-        ar = area[e]
-        c11, c12, c16 = c64[0, e], c64[1, e], c64[2, e]
-        c22, c26, c66 = c64[3, e], c64[4, e], c64[5, e]
-        dxx += ar * (dx * (c11 * dx + c16 * dy) + dy * (c16 * dx + c66 * dy))
-        dxy += ar * (dx * (c16 * dx + c12 * dy) + dy * (c66 * dx + c26 * dy))
-        dyy += ar * (dx * (c66 * dx + c26 * dy) + dy * (c26 * dx + c22 * dy))
-    mx = mask64[i]
-    my = mask64[N + i]
-    if mx == D64(0.0) and my == D64(0.0):
-        inv_diag[0, i] = D64(1.0)
-        inv_diag[1, i] = D64(0.0)
-        inv_diag[2, i] = D64(1.0)
-    elif mx == D64(0.0):
-        inv_diag[0, i] = D64(1.0)
-        inv_diag[1, i] = D64(0.0)
-        inv_diag[2, i] = (D64(1.0) / dyy) if dyy > D64(0.0) else D64(1.0)
-    elif my == D64(0.0):
-        inv_diag[0, i] = (D64(1.0) / dxx) if dxx > D64(0.0) else D64(1.0)
-        inv_diag[1, i] = D64(0.0)
-        inv_diag[2, i] = D64(1.0)
+        element = code // 3
+        local_node = code - 3 * element
+        dx = grad[local_node, element]
+        dy = grad[local_node + 3, element]
+        element_area = area[element]
+        c11, c12, c16 = (
+            tangent64[0, element],
+            tangent64[1, element],
+            tangent64[2, element],
+        )
+        c22, c26, c66 = (
+            tangent64[3, element],
+            tangent64[4, element],
+            tangent64[5, element],
+        )
+        dxx += element_area * (dx * (c11 * dx + c16 * dy) + dy * (c16 * dx + c66 * dy))
+        dxy += element_area * (dx * (c16 * dx + c12 * dy) + dy * (c66 * dx + c26 * dy))
+        dyy += element_area * (dx * (c66 * dx + c26 * dy) + dy * (c26 * dx + c22 * dy))
+    mask_x = mask64[i]
+    mask_y = mask64[node_count + i]
+    if mask_x == Float64(0.0) and mask_y == Float64(0.0):
+        inv_diag[0, i] = Float64(1.0)
+        inv_diag[1, i] = Float64(0.0)
+        inv_diag[2, i] = Float64(1.0)
+    elif mask_x == Float64(0.0):
+        inv_diag[0, i] = Float64(1.0)
+        inv_diag[1, i] = Float64(0.0)
+        inv_diag[2, i] = (Float64(1.0) / dyy) if dyy > Float64(0.0) else Float64(1.0)
+    elif mask_y == Float64(0.0):
+        inv_diag[0, i] = (Float64(1.0) / dxx) if dxx > Float64(0.0) else Float64(1.0)
+        inv_diag[1, i] = Float64(0.0)
+        inv_diag[2, i] = Float64(1.0)
     else:
         det = dxx * dyy - dxy * dxy
-        if det > D64(1e-30) * dxx * dyy and dxx > D64(0.0) and dyy > D64(0.0):
-            inv_det = D64(1.0) / det
+        if (
+            det > Float64(1e-30) * dxx * dyy
+            and dxx > Float64(0.0)
+            and dyy > Float64(0.0)
+        ):
+            inv_det = Float64(1.0) / det
             inv_diag[0, i] = dyy * inv_det
             inv_diag[1, i] = -dxy * inv_det
             inv_diag[2, i] = dxx * inv_det
         else:
-            inv_diag[0, i] = (D64(1.0) / dxx) if dxx > D64(0.0) else D64(1.0)
-            inv_diag[1, i] = D64(0.0)
-            inv_diag[2, i] = (D64(1.0) / dyy) if dyy > D64(0.0) else D64(1.0)
+            inv_diag[0, i] = (
+                (Float64(1.0) / dxx) if dxx > Float64(0.0) else Float64(1.0)
+            )
+            inv_diag[1, i] = Float64(0.0)
+            inv_diag[2, i] = (
+                (Float64(1.0) / dyy) if dyy > Float64(0.0) else Float64(1.0)
+            )
 
 
 @wp.kernel
-def _tile_finish_f64(partial: Arr64, n_blocks: int, out: Arr64, done: ArrI):
+def _tile_finish_f64(
+    partial: ScalarArray64, n_blocks: int, out: ScalarArray64, done: IndexArray
+):
     if done[0] != 0:
         return
     _bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    acc = D64(0.0)
+    subtotal = Float64(0.0)
     k = tid
     while k < n_blocks:
-        acc += partial[k]
+        subtotal += partial[k]
         k += _TILE_DIM
-    s = wp.tile_sum(wp.tile(acc))
-    wp.tile_store(out, s, offset=0)  # ty: ignore[no-matching-overload]
+    tile_sum = wp.tile_sum(wp.tile(subtotal))
+    wp.tile_store(out, tile_sum, offset=0)  # ty: ignore[no-matching-overload]
 
 
 @wp.kernel
 def _up_action_dot_tiled_f64(
-    N: int,
-    offset: ArrI,
-    links: ArrI,
-    tri: Arr2DI,
-    grad: Arr2D64,
-    area: Arr64,
-    c64: Arr2D64,
-    mask64: Arr64,
-    p: Arr64,
-    ap: Arr64,
-    pap_partial: Arr64,
-    done: ArrI,
+    node_count: int,
+    offset: IndexArray,
+    links: IndexArray,
+    triangles: IndexField,
+    grad: Field64,
+    area: ScalarArray64,
+    tangent64: Field64,
+    mask64: ScalarArray64,
+    direction: ScalarArray64,
+    matrix_product: ScalarArray64,
+    pap_partial: ScalarArray64,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     i = bid * _TILE_DIM + tid
-    dot = D64(0.0)
-    if i < N:
-        px = p[i]
-        py = p[N + i]
-        mx = mask64[i]
-        my = mask64[N + i]
-        fx = D64(0.0)
-        fy = D64(0.0)
-        if mx != D64(0.0) or my != D64(0.0):
+    dot = Float64(0.0)
+    if i < node_count:
+        px = direction[i]
+        py = direction[node_count + i]
+        mask_x = mask64[i]
+        mask_y = mask64[node_count + i]
+        force_x = Float64(0.0)
+        force_y = Float64(0.0)
+        if mask_x != Float64(0.0) or mask_y != Float64(0.0):
             start = offset[i]
             end = offset[i + 1]
             for ptr in range(start, end):
                 code = links[ptr]
-                e = code // 3
-                lv = code - 3 * e
-                n0, n1, n2 = tri[e, 0], tri[e, 1], tri[e, 2]
-                u0x, u0y = p[n0], p[N + n0]
-                u1x, u1y = p[n1], p[N + n1]
-                u2x, u2y = p[n2], p[N + n2]
-                dx0, dx1, dx2 = grad[0, e], grad[1, e], grad[2, e]
-                dy0, dy1, dy2 = grad[3, e], grad[4, e], grad[5, e]
-                ex = dx0 * u0x + dx1 * u1x + dx2 * u2x
-                ey = dy0 * u0y + dy1 * u1y + dy2 * u2y
-                gam = (
+                element = code // 3
+                local_node = code - 3 * element
+                n0, n1, n2 = (
+                    triangles[element, 0],
+                    triangles[element, 1],
+                    triangles[element, 2],
+                )
+                u0x, u0y = direction[n0], direction[node_count + n0]
+                u1x, u1y = direction[n1], direction[node_count + n1]
+                u2x, u2y = direction[n2], direction[node_count + n2]
+                dx0, dx1, dx2 = grad[0, element], grad[1, element], grad[2, element]
+                dy0, dy1, dy2 = grad[3, element], grad[4, element], grad[5, element]
+                strain_xx = dx0 * u0x + dx1 * u1x + dx2 * u2x
+                strain_yy = dy0 * u0y + dy1 * u1y + dy2 * u2y
+                shear_strain = (
                     dy0 * u0x
                     + dy1 * u1x
                     + dy2 * u2x
@@ -2195,18 +2719,30 @@ def _up_action_dot_tiled_f64(
                     + dx1 * u1y
                     + dx2 * u2y
                 )
-                sx = c64[0, e] * ex + c64[1, e] * ey + c64[2, e] * gam
-                sy = c64[1, e] * ex + c64[3, e] * ey + c64[4, e] * gam
-                sxy = c64[2, e] * ex + c64[4, e] * ey + c64[5, e] * gam
-                dx = grad[lv, e]
-                dy = grad[lv + 3, e]
-                ar = area[e]
-                fx += ar * (dx * sx + dy * sxy)
-                fy += ar * (dx * sxy + dy * sy)
-        ax_out = fx if mx != D64(0.0) else px
-        ay_out = fy if my != D64(0.0) else py
-        ap[i] = ax_out
-        ap[N + i] = ay_out
+                stress_xx = (
+                    tangent64[0, element] * strain_xx
+                    + tangent64[1, element] * strain_yy
+                    + tangent64[2, element] * shear_strain
+                )
+                stress_yy = (
+                    tangent64[1, element] * strain_xx
+                    + tangent64[3, element] * strain_yy
+                    + tangent64[4, element] * shear_strain
+                )
+                stress_xy = (
+                    tangent64[2, element] * strain_xx
+                    + tangent64[4, element] * strain_yy
+                    + tangent64[5, element] * shear_strain
+                )
+                dx = grad[local_node, element]
+                dy = grad[local_node + 3, element]
+                element_area = area[element]
+                force_x += element_area * (dx * stress_xx + dy * stress_xy)
+                force_y += element_area * (dx * stress_xy + dy * stress_yy)
+        ax_out = force_x if mask_x != Float64(0.0) else px
+        ay_out = force_y if mask_y != Float64(0.0) else py
+        matrix_product[i] = ax_out
+        matrix_product[node_count + i] = ay_out
         dot = px * ax_out + py * ay_out
     s_blk = wp.tile_sum(wp.tile(dot))
     wp.tile_store(pap_partial, s_blk, offset=bid)  # ty: ignore[no-matching-overload]
@@ -2214,25 +2750,25 @@ def _up_action_dot_tiled_f64(
 
 @wp.kernel
 def _up_precond_dot_tiled_f64(
-    N: int,
-    r: Arr64,
-    inv_diag: Arr2D64,
-    z: Arr64,
-    rho_partial: Arr64,
-    done: ArrI,
+    node_count: int,
+    residual: ScalarArray64,
+    inv_diag: Field64,
+    preconditioned: ScalarArray64,
+    rho_partial: ScalarArray64,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     i = bid * _TILE_DIM + tid
-    dot = D64(0.0)
-    if i < N:
-        rx = r[i]
-        ry = r[N + i]
+    dot = Float64(0.0)
+    if i < node_count:
+        rx = residual[i]
+        ry = residual[node_count + i]
         zx = inv_diag[0, i] * rx + inv_diag[1, i] * ry
         zy = inv_diag[1, i] * rx + inv_diag[2, i] * ry
-        z[i] = zx
-        z[N + i] = zy
+        preconditioned[i] = zx
+        preconditioned[node_count + i] = zy
         dot = rx * zx + ry * zy
     s_blk = wp.tile_sum(wp.tile(dot))
     wp.tile_store(rho_partial, s_blk, offset=bid)  # ty: ignore[no-matching-overload]
@@ -2240,28 +2776,28 @@ def _up_precond_dot_tiled_f64(
 
 @wp.kernel
 def _cg_step_tiled_f64(
-    D: int,
-    r: Arr64,
-    ap: Arr64,
-    rho: Arr64,
-    pap: Arr64,
-    err_partial: Arr64,
+    dof_count: int,
+    residual: ScalarArray64,
+    matrix_product: ScalarArray64,
+    rho: ScalarArray64,
+    curvature: ScalarArray64,
+    err_partial: ScalarArray64,
     compute_err: int,
-    done: ArrI,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     i = bid * _TILE_DIM + tid
-    val = D64(0.0)
-    if i < D:
-        denom = pap[0]
-        if denom > D64(0.0):
+    val = Float64(0.0)
+    if i < dof_count:
+        denom = curvature[0]
+        if denom > Float64(0.0):
             alpha = rho[0] / denom
-            ri = r[i] - alpha * ap[i]
-            r[i] = ri
+            residual_entry = residual[i] - alpha * matrix_product[i]
+            residual[i] = residual_entry
             if compute_err != 0:
-                val = ri * ri
+                val = residual_entry * residual_entry
     if compute_err != 0:
         s_blk = wp.tile_sum(wp.tile(val))
         wp.tile_store(err_partial, s_blk, offset=bid)  # ty: ignore[no-matching-overload]
@@ -2269,267 +2805,362 @@ def _cg_step_tiled_f64(
 
 @wp.kernel
 def _cg_dir_x_f64(
-    x: Arr64, p: Arr64, z: Arr64, next_rho: Arr64, rho: Arr64, pap: Arr64, done: ArrI
+    solution: ScalarArray64,
+    direction: ScalarArray64,
+    preconditioned: ScalarArray64,
+    next_rho: ScalarArray64,
+    rho: ScalarArray64,
+    curvature: ScalarArray64,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    denom = pap[0]
-    r0 = rho[0]
-    if denom <= D64(0.0):
+    denom = curvature[0]
+    previous_rho = rho[0]
+    if denom <= Float64(0.0):
         return
-    pi = p[i]
-    x[i] = x[i] + (r0 / denom) * pi
-    beta = (next_rho[0] / r0) if r0 > D64(0.0) else D64(0.0)
-    p[i] = z[i] + beta * pi
+    direction_entry = direction[i]
+    solution[i] = solution[i] + (previous_rho / denom) * direction_entry
+    beta = (next_rho[0] / previous_rho) if previous_rho > Float64(0.0) else Float64(0.0)
+    direction[i] = preconditioned[i] + beta * direction_entry
 
 
 @wp.kernel
 def _up_action_dot_f64(
-    N: int,
-    offset: ArrI,
-    links: ArrI,
-    tri: Arr2DI,
-    grad: Arr2D64,
-    area: Arr64,
-    c64: Arr2D64,
-    mask64: Arr64,
-    p: Arr64,
-    ap: Arr64,
-    pap_buckets: Arr64,
-    done: ArrI,
+    node_count: int,
+    offset: IndexArray,
+    links: IndexArray,
+    triangles: IndexField,
+    grad: Field64,
+    area: ScalarArray64,
+    tangent64: Field64,
+    mask64: ScalarArray64,
+    direction: ScalarArray64,
+    matrix_product: ScalarArray64,
+    pap_buckets: ScalarArray64,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    px = p[i]
-    py = p[N + i]
-    mx = mask64[i]
-    my = mask64[N + i]
-    fx = D64(0.0)
-    fy = D64(0.0)
+    px = direction[i]
+    py = direction[node_count + i]
+    mask_x = mask64[i]
+    mask_y = mask64[node_count + i]
+    force_x = Float64(0.0)
+    force_y = Float64(0.0)
     start = offset[i]
     end = offset[i + 1]
     for ptr in range(start, end):
         code = links[ptr]
-        e = code // 3
-        lv = code - 3 * e
-        n0, n1, n2 = tri[e, 0], tri[e, 1], tri[e, 2]
-        u0x, u0y = mask64[n0] * p[n0], mask64[N + n0] * p[N + n0]
-        u1x, u1y = mask64[n1] * p[n1], mask64[N + n1] * p[N + n1]
-        u2x, u2y = mask64[n2] * p[n2], mask64[N + n2] * p[N + n2]
-        dx0, dx1, dx2 = grad[0, e], grad[1, e], grad[2, e]
-        dy0, dy1, dy2 = grad[3, e], grad[4, e], grad[5, e]
-        ex = dx0 * u0x + dx1 * u1x + dx2 * u2x
-        ey = dy0 * u0y + dy1 * u1y + dy2 * u2y
-        gam = dy0 * u0x + dy1 * u1x + dy2 * u2x + dx0 * u0y + dx1 * u1y + dx2 * u2y
-        sx = c64[0, e] * ex + c64[1, e] * ey + c64[2, e] * gam
-        sy = c64[1, e] * ex + c64[3, e] * ey + c64[4, e] * gam
-        sxy = c64[2, e] * ex + c64[4, e] * ey + c64[5, e] * gam
-        dx = grad[lv, e]
-        dy = grad[lv + 3, e]
-        ar = area[e]
-        fx += ar * (dx * sx + dy * sxy)
-        fy += ar * (dx * sxy + dy * sy)
-    ax_out = fx if mx != D64(0.0) else px
-    ay_out = fy if my != D64(0.0) else py
-    ap[i] = ax_out
-    ap[N + i] = ay_out
+        element = code // 3
+        local_node = code - 3 * element
+        n0, n1, n2 = triangles[element, 0], triangles[element, 1], triangles[element, 2]
+        u0x, u0y = (
+            mask64[n0] * direction[n0],
+            mask64[node_count + n0] * direction[node_count + n0],
+        )
+        u1x, u1y = (
+            mask64[n1] * direction[n1],
+            mask64[node_count + n1] * direction[node_count + n1],
+        )
+        u2x, u2y = (
+            mask64[n2] * direction[n2],
+            mask64[node_count + n2] * direction[node_count + n2],
+        )
+        dx0, dx1, dx2 = grad[0, element], grad[1, element], grad[2, element]
+        dy0, dy1, dy2 = grad[3, element], grad[4, element], grad[5, element]
+        strain_xx = dx0 * u0x + dx1 * u1x + dx2 * u2x
+        strain_yy = dy0 * u0y + dy1 * u1y + dy2 * u2y
+        shear_strain = (
+            dy0 * u0x + dy1 * u1x + dy2 * u2x + dx0 * u0y + dx1 * u1y + dx2 * u2y
+        )
+        stress_xx = (
+            tangent64[0, element] * strain_xx
+            + tangent64[1, element] * strain_yy
+            + tangent64[2, element] * shear_strain
+        )
+        stress_yy = (
+            tangent64[1, element] * strain_xx
+            + tangent64[3, element] * strain_yy
+            + tangent64[4, element] * shear_strain
+        )
+        stress_xy = (
+            tangent64[2, element] * strain_xx
+            + tangent64[4, element] * strain_yy
+            + tangent64[5, element] * shear_strain
+        )
+        dx = grad[local_node, element]
+        dy = grad[local_node + 3, element]
+        element_area = area[element]
+        force_x += element_area * (dx * stress_xx + dy * stress_xy)
+        force_y += element_area * (dx * stress_xy + dy * stress_yy)
+    ax_out = force_x if mask_x != Float64(0.0) else px
+    ay_out = force_y if mask_y != Float64(0.0) else py
+    matrix_product[i] = ax_out
+    matrix_product[node_count + i] = ay_out
     wp.atomic_add(pap_buckets, i & (_BUCKETS - 1), px * ax_out + py * ay_out)
 
 
 @wp.kernel
 def _up_precond_dot_f64(
-    N: int,
-    r: Arr64,
-    inv_diag: Arr2D64,
-    z: Arr64,
-    rho_buckets: Arr64,
-    done: ArrI,
+    node_count: int,
+    residual: ScalarArray64,
+    inv_diag: Field64,
+    preconditioned: ScalarArray64,
+    rho_buckets: ScalarArray64,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    rx = r[i]
-    ry = r[N + i]
+    rx = residual[i]
+    ry = residual[node_count + i]
     zx = inv_diag[0, i] * rx + inv_diag[1, i] * ry
     zy = inv_diag[1, i] * rx + inv_diag[2, i] * ry
-    z[i] = zx
-    z[N + i] = zy
+    preconditioned[i] = zx
+    preconditioned[node_count + i] = zy
     wp.atomic_add(rho_buckets, i & (_BUCKETS - 1), rx * zx + ry * zy)
 
 
 @wp.kernel
 def _cg_step_f64(
-    x: Arr64,
-    r: Arr64,
-    p: Arr64,
-    ap: Arr64,
-    rho: Arr64,
-    pap: Arr64,
-    err_buckets: Arr64,
+    solution: ScalarArray64,
+    residual: ScalarArray64,
+    direction: ScalarArray64,
+    matrix_product: ScalarArray64,
+    rho: ScalarArray64,
+    curvature: ScalarArray64,
+    err_buckets: ScalarArray64,
     compute_err: int,
-    done: ArrI,
+    done: IndexArray,
 ):
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    denom = pap[0]
-    if denom <= D64(0.0):
+    denom = curvature[0]
+    if denom <= Float64(0.0):
         return
     alpha = rho[0] / denom
-    x[i] = x[i] + alpha * p[i]
-    ri = r[i] - alpha * ap[i]
-    r[i] = ri
+    solution[i] = solution[i] + alpha * direction[i]
+    residual_entry = residual[i] - alpha * matrix_product[i]
+    residual[i] = residual_entry
     if compute_err != 0:
-        wp.atomic_add(err_buckets, i & (_BUCKETS - 1), ri * ri)
+        wp.atomic_add(err_buckets, i & (_BUCKETS - 1), residual_entry * residual_entry)
 
 
 @wp.kernel
-def _cg_dir_f64(p: Arr64, z: Arr64, next_rho: Arr64, rho: Arr64, done: ArrI):
+def _cg_dir_f64(
+    direction: ScalarArray64,
+    preconditioned: ScalarArray64,
+    next_rho: ScalarArray64,
+    rho: ScalarArray64,
+    done: IndexArray,
+):
     if done[0] != 0:
         return
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    r0 = rho[0]
-    beta = (next_rho[0] / r0) if r0 > D64(0.0) else D64(0.0)
-    p[i] = z[i] + beta * p[i]
+    previous_rho = rho[0]
+    beta = (next_rho[0] / previous_rho) if previous_rho > Float64(0.0) else Float64(0.0)
+    direction[i] = preconditioned[i] + beta * direction[i]
 
 
 @wp.kernel
 def _cg_check_f64(
-    err_sq: Arr64, tol_sq: Arr64, pap: Arr64, done: ArrI, iters: ArrI, stride: int
+    err_sq: ScalarArray64,
+    tol_sq: ScalarArray64,
+    curvature: ScalarArray64,
+    done: IndexArray,
+    iters: IndexArray,
+    stride: int,
 ):
     if done[0] != 0:
         return
     iters[0] = iters[0] + stride
-    if err_sq[0] <= tol_sq[0] or pap[0] <= D64(0.0) or not wp.isfinite(err_sq[0]):
+    if (
+        err_sq[0] <= tol_sq[0]
+        or curvature[0] <= Float64(0.0)
+        or not wp.isfinite(err_sq[0])
+    ):
         done[0] = 1
 
 
 @wp.kernel
-def _add_f64(u: Arr64, dx: Arr64, mask64: Arr64):
+def _add_f64(u: ScalarArray64, dx: ScalarArray64, mask64: ScalarArray64):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     u[i] = u[i] + mask64[i] * dx[i]
 
 
 @wp.kernel
 def _up_update_work(
-    N: int,
-    h: D64,
-    tri: Arr2DI,
-    grad: Arr2D64,
-    u_old: Arr64,
-    u_trial: Arr64,
-    old_stress: Arr2D64,
-    trial_stress: Arr2D64,
-    old_state: Arr2D64,
-    trial_state: Arr2D64,
-    wm: Arr2D64,
+    node_count: int,
+    hardening_modulus: Float64,
+    triangles: IndexField,
+    grad: Field64,
+    previous_displacement: ScalarArray64,
+    trial_displacement: ScalarArray64,
+    old_stress: Field64,
+    trial_stress: Field64,
+    old_state: Field64,
+    trial_state: Field64,
+    work: Field64,
 ):
-    e = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    n0, n1, n2 = tri[e, 0], tri[e, 1], tri[e, 2]
-    dx0, dx1, dx2 = grad[0, e], grad[1, e], grad[2, e]
-    dy0, dy1, dy2 = grad[3, e], grad[4, e], grad[5, e]
-    dex = (
-        dx0 * (u_trial[n0] - u_old[n0])
-        + dx1 * (u_trial[n1] - u_old[n1])
-        + dx2 * (u_trial[n2] - u_old[n2])
+    element = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    n0, n1, n2 = triangles[element, 0], triangles[element, 1], triangles[element, 2]
+    dx0, dx1, dx2 = grad[0, element], grad[1, element], grad[2, element]
+    dy0, dy1, dy2 = grad[3, element], grad[4, element], grad[5, element]
+    increment_xx = (
+        dx0 * (trial_displacement[n0] - previous_displacement[n0])
+        + dx1 * (trial_displacement[n1] - previous_displacement[n1])
+        + dx2 * (trial_displacement[n2] - previous_displacement[n2])
     )
-    dey = (
-        dy0 * (u_trial[N + n0] - u_old[N + n0])
-        + dy1 * (u_trial[N + n1] - u_old[N + n1])
-        + dy2 * (u_trial[N + n2] - u_old[N + n2])
+    increment_yy = (
+        dy0
+        * (trial_displacement[node_count + n0] - previous_displacement[node_count + n0])
+        + dy1
+        * (trial_displacement[node_count + n1] - previous_displacement[node_count + n1])
+        + dy2
+        * (trial_displacement[node_count + n2] - previous_displacement[node_count + n2])
     )
-    dgam = (
-        dy0 * (u_trial[n0] - u_old[n0])
-        + dy1 * (u_trial[n1] - u_old[n1])
-        + dy2 * (u_trial[n2] - u_old[n2])
-        + dx0 * (u_trial[N + n0] - u_old[N + n0])
-        + dx1 * (u_trial[N + n1] - u_old[N + n1])
-        + dx2 * (u_trial[N + n2] - u_old[N + n2])
+    increment_xy = (
+        dy0 * (trial_displacement[n0] - previous_displacement[n0])
+        + dy1 * (trial_displacement[n1] - previous_displacement[n1])
+        + dy2 * (trial_displacement[n2] - previous_displacement[n2])
+        + dx0
+        * (trial_displacement[node_count + n0] - previous_displacement[node_count + n0])
+        + dx1
+        * (trial_displacement[node_count + n1] - previous_displacement[node_count + n1])
+        + dx2
+        * (trial_displacement[node_count + n2] - previous_displacement[node_count + n2])
     )
-    s0 = D64(0.5) * (old_stress[0, e] + trial_stress[0, e])
-    s1 = D64(0.5) * (old_stress[1, e] + trial_stress[1, e])
-    s2 = D64(0.5) * (old_stress[2, e] + trial_stress[2, e])
-    s3 = D64(0.5) * (old_stress[3, e] + trial_stress[3, e])
-    total = s0 * dex + s1 * dey + s3 * dgam
+    average_xx = Float64(0.5) * (old_stress[0, element] + trial_stress[0, element])
+    average_yy = Float64(0.5) * (old_stress[1, element] + trial_stress[1, element])
+    average_zz = Float64(0.5) * (old_stress[2, element] + trial_stress[2, element])
+    average_xy = Float64(0.5) * (old_stress[3, element] + trial_stress[3, element])
+    total = (
+        average_xx * increment_xx
+        + average_yy * increment_yy
+        + average_xy * increment_xy
+    )
     plastic = (
-        s0 * (trial_state[1, e] - old_state[1, e])
-        + s1 * (trial_state[2, e] - old_state[2, e])
-        + s2 * (trial_state[3, e] - old_state[3, e])
-        + s3 * (trial_state[4, e] - old_state[4, e])
+        average_xx * (trial_state[1, element] - old_state[1, element])
+        + average_yy * (trial_state[2, element] - old_state[2, element])
+        + average_zz * (trial_state[3, element] - old_state[3, element])
+        + average_xy * (trial_state[4, element] - old_state[4, element])
     )
-    dp = trial_state[0, e] - old_state[0, e]
-    stored = D64(0.5) * h * (trial_state[0, e] + old_state[0, e]) * dp
-    wm[0, e] = wm[0, e] + total
-    wm[1, e] = wm[1, e] + total - plastic
-    wm[2, e] = wm[2, e] + stored
-    wm[3, e] = wm[3, e] + plastic - stored
+    plastic_increment = trial_state[0, element] - old_state[0, element]
+    stored = (
+        Float64(0.5)
+        * hardening_modulus
+        * (trial_state[0, element] + old_state[0, element])
+        * plastic_increment
+    )
+    work[0, element] = work[0, element] + total
+    work[1, element] = work[1, element] + total - plastic
+    work[2, element] = work[2, element] + stored
+    work[3, element] = work[3, element] + plastic - stored
 
 
 @wp.kernel
-def _up_strain6(N: int, tri: Arr2DI, grad: Arr2D64, u: Arr64, out6: Arr2D64):
-    e = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    n0, n1, n2 = tri[e, 0], tri[e, 1], tri[e, 2]
-    dx0, dx1, dx2 = grad[0, e], grad[1, e], grad[2, e]
-    dy0, dy1, dy2 = grad[3, e], grad[4, e], grad[5, e]
-    out6[0, e] = dx0 * u[n0] + dx1 * u[n1] + dx2 * u[n2]
-    out6[1, e] = dy0 * u[N + n0] + dy1 * u[N + n1] + dy2 * u[N + n2]
-    out6[2, e] = D64(0.0)
-    out6[3, e] = (
-        dy0 * u[n0]
-        + dy1 * u[n1]
-        + dy2 * u[n2]
-        + dx0 * u[N + n0]
-        + dx1 * u[N + n1]
-        + dx2 * u[N + n2]
+def _up_strain6(
+    node_count: int,
+    triangles: IndexField,
+    grad: Field64,
+    displacement: ScalarArray64,
+    out6: Field64,
+):
+    element = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    n0, n1, n2 = triangles[element, 0], triangles[element, 1], triangles[element, 2]
+    dx0, dx1, dx2 = grad[0, element], grad[1, element], grad[2, element]
+    dy0, dy1, dy2 = grad[3, element], grad[4, element], grad[5, element]
+    out6[0, element] = (
+        dx0 * displacement[n0] + dx1 * displacement[n1] + dx2 * displacement[n2]
     )
-    out6[4, e] = D64(0.0)
-    out6[5, e] = D64(0.0)
+    out6[1, element] = (
+        dy0 * displacement[node_count + n0]
+        + dy1 * displacement[node_count + n1]
+        + dy2 * displacement[node_count + n2]
+    )
+    out6[2, element] = Float64(0.0)
+    out6[3, element] = (
+        dy0 * displacement[n0]
+        + dy1 * displacement[n1]
+        + dy2 * displacement[n2]
+        + dx0 * displacement[node_count + n0]
+        + dx1 * displacement[node_count + n1]
+        + dx2 * displacement[node_count + n2]
+    )
+    out6[4, element] = Float64(0.0)
+    out6[5, element] = Float64(0.0)
 
 
 @wp.kernel
-def _up_grad4(N: int, tri: Arr2DI, grad: Arr2D64, u: Arr64, out4: Arr2D64):
-    e = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    n0, n1, n2 = tri[e, 0], tri[e, 1], tri[e, 2]
-    out4[0, e] = grad[0, e] * u[n0] + grad[1, e] * u[n1] + grad[2, e] * u[n2]
-    out4[1, e] = grad[3, e] * u[n0] + grad[4, e] * u[n1] + grad[5, e] * u[n2]
-    out4[2, e] = (
-        grad[0, e] * u[N + n0] + grad[1, e] * u[N + n1] + grad[2, e] * u[N + n2]
+def _up_grad4(
+    node_count: int,
+    triangles: IndexField,
+    grad: Field64,
+    displacement: ScalarArray64,
+    out4: Field64,
+):
+    element = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    n0, n1, n2 = triangles[element, 0], triangles[element, 1], triangles[element, 2]
+    out4[0, element] = (
+        grad[0, element] * displacement[n0]
+        + grad[1, element] * displacement[n1]
+        + grad[2, element] * displacement[n2]
     )
-    out4[3, e] = (
-        grad[3, e] * u[N + n0] + grad[4, e] * u[N + n1] + grad[5, e] * u[N + n2]
+    out4[1, element] = (
+        grad[3, element] * displacement[n0]
+        + grad[4, element] * displacement[n1]
+        + grad[5, element] * displacement[n2]
+    )
+    out4[2, element] = (
+        grad[0, element] * displacement[node_count + n0]
+        + grad[1, element] * displacement[node_count + n1]
+        + grad[2, element] * displacement[node_count + n2]
+    )
+    out4[3, element] = (
+        grad[3, element] * displacement[node_count + n0]
+        + grad[4, element] * displacement[node_count + n1]
+        + grad[5, element] * displacement[node_count + n2]
     )
 
 
 @wp.kernel
 def _up_vec_from_s3(
-    N: int,
-    offset: ArrI,
-    links: ArrI,
-    grad: Arr2D64,
-    area: Arr64,
-    s3: Arr2D64,
-    out: Arr64,
+    node_count: int,
+    offset: IndexArray,
+    links: IndexArray,
+    grad: Field64,
+    area: ScalarArray64,
+    plane_stress: Field64,
+    out: ScalarArray64,
 ):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    fx = D64(0.0)
-    fy = D64(0.0)
+    force_x = Float64(0.0)
+    force_y = Float64(0.0)
     for ptr in range(offset[i], offset[i + 1]):
         code = links[ptr]
-        e = code // 3
-        lv = code - 3 * e
-        dx = grad[lv, e]
-        dy = grad[lv + 3, e]
-        ar = area[e]
-        fx += ar * (dx * s3[0, e] + dy * s3[2, e])
-        fy += ar * (dx * s3[2, e] + dy * s3[1, e])
-    out[i] = fx
-    out[N + i] = fy
+        element = code // 3
+        local_node = code - 3 * element
+        dx = grad[local_node, element]
+        dy = grad[local_node + 3, element]
+        element_area = area[element]
+        force_x += element_area * (
+            dx * plane_stress[0, element] + dy * plane_stress[2, element]
+        )
+        force_y += element_area * (
+            dx * plane_stress[2, element] + dy * plane_stress[1, element]
+        )
+    out[i] = force_x
+    out[node_count + i] = force_y
 
 
 @wp.kernel
-def _init_tol_f64(res_sq: Arr64, tol_sq: Arr64, rtol2: D64, floor_sq: D64):
+def _init_tol_f64(
+    res_sq: ScalarArray64, tol_sq: ScalarArray64, rtol2: Float64, floor_sq: Float64
+):
     val = res_sq[0] * rtol2
     tol_sq[0] = max(floor_sq, val)
 
@@ -2538,33 +3169,37 @@ def _tri3_geometry(
     nodes: np.ndarray, elements: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute shape gradients (6, L), area (L,) and CSR node->element adjacency."""
-    tri = np.ascontiguousarray(elements, dtype=np.int32)
-    x = np.asarray(nodes, dtype=np.float64)
-    n_nodes = len(x)
-    n_elem = len(tri)
-    x0, x1, x2 = x[tri[:, 0]], x[tri[:, 1]], x[tri[:, 2]]
-    det = (x1[:, 0] - x0[:, 0]) * (x2[:, 1] - x0[:, 1]) - (x1[:, 1] - x0[:, 1]) * (
-        x2[:, 0] - x0[:, 0]
+    triangles = np.ascontiguousarray(elements, dtype=np.int32)
+    coordinates = np.asarray(nodes, dtype=np.float64)
+    n_nodes = len(coordinates)
+    n_elem = len(triangles)
+    x0, x1, x2 = (
+        coordinates[triangles[:, 0]],
+        coordinates[triangles[:, 1]],
+        coordinates[triangles[:, 2]],
     )
-    if np.any(det == 0.0) or not np.isfinite(det).all():
+    determinant = (x1[:, 0] - x0[:, 0]) * (x2[:, 1] - x0[:, 1]) - (
+        x1[:, 1] - x0[:, 1]
+    ) * (x2[:, 0] - x0[:, 0])
+    if np.any(determinant == 0.0) or not np.isfinite(determinant).all():
         raise ValueError("degenerate tri3 element")
-    area = np.abs(det) * 0.5
-    grad = np.empty((6, n_elem), dtype=np.float64)
-    grad[0] = (x1[:, 1] - x2[:, 1]) / det
-    grad[1] = (x2[:, 1] - x0[:, 1]) / det
-    grad[2] = (x0[:, 1] - x1[:, 1]) / det
-    grad[3] = (x2[:, 0] - x1[:, 0]) / det
-    grad[4] = (x0[:, 0] - x2[:, 0]) / det
-    grad[5] = (x1[:, 0] - x0[:, 0]) / det
+    area = np.abs(determinant) * 0.5
+    gradients = np.empty((6, n_elem), dtype=np.float64)
+    gradients[0] = (x1[:, 1] - x2[:, 1]) / determinant
+    gradients[1] = (x2[:, 1] - x0[:, 1]) / determinant
+    gradients[2] = (x0[:, 1] - x1[:, 1]) / determinant
+    gradients[3] = (x2[:, 0] - x1[:, 0]) / determinant
+    gradients[4] = (x0[:, 0] - x2[:, 0]) / determinant
+    gradients[5] = (x1[:, 0] - x0[:, 0]) / determinant
 
-    flat = tri.ravel()
+    flat = triangles.ravel()
     counts = np.bincount(flat, minlength=n_nodes)
     offset = np.empty(n_nodes + 1, dtype=np.int32)
     offset[0] = 0
     np.cumsum(counts, out=offset[1:])
     order = np.argsort(flat, kind="stable")
     links = order.astype(np.int32)
-    return grad, area, offset, links
+    return gradients, area, offset, links
 
 
 class UnstructuredWarpPlane:
@@ -2585,13 +3220,13 @@ class UnstructuredWarpPlane:
     ):
         self.device = device
         self.force_scale = lambda norm: max(norm, 1.0)
-        self.N = len(nodes)
-        self.D = 2 * self.N
-        self.L = len(elements)
-        self.g = young / (2.0 * (1.0 + poisson))
-        self.k = young / (3.0 * (1.0 - 2.0 * poisson))
-        self.sy = float(yield_stress)
-        self.h = float(hardening)
+        self.node_count = len(nodes)
+        self.dof_count = 2 * self.node_count
+        self.element_count = len(elements)
+        self.shear_modulus = young / (2.0 * (1.0 + poisson))
+        self.bulk_modulus = young / (3.0 * (1.0 - 2.0 * poisson))
+        self.yield_stress = float(yield_stress)
+        self.hardening_modulus = float(hardening)
         self.is_eliso = int(is_eliso)
         self.has_trial = False
         self.has_committed_tangent = False
@@ -2599,67 +3234,67 @@ class UnstructuredWarpPlane:
         grad, area, offset, links = _tri3_geometry(nodes, elements)
         with wp.ScopedDevice(device):
             self.tri = wp.array(
-                np.ascontiguousarray(elements, dtype=np.int32), dtype=I32
+                np.ascontiguousarray(elements, dtype=np.int32), dtype=Int32
             )
-            self.grad = wp.array(grad, dtype=D64)
-            self.area = wp.array(area, dtype=D64)
-            self.offset = wp.array(offset, dtype=I32)
-            self.links = wp.array(links, dtype=I32)
-            self.u = wp.zeros(self.D, dtype=D64)
-            self.trial_u = wp.zeros(self.D, dtype=D64)
-            self.u_bc = wp.zeros(self.D, dtype=D64)
-            self.old_state = wp.zeros((5, self.L), dtype=D64)
-            self.trial_state = wp.zeros((5, self.L), dtype=D64)
-            self.old_stress = wp.zeros((4, self.L), dtype=D64)
-            self.trial_stress = wp.zeros((4, self.L), dtype=D64)
-            self.wm = wp.zeros((4, self.L), dtype=D64)
-            self.fint = wp.zeros(self.D, dtype=D64)
-            self.trial_fint = wp.zeros(self.D, dtype=D64)
-            self.ext_force = wp.zeros(self.D, dtype=D64)
-            self.c64 = wp.zeros((6, self.L), dtype=D64)
-            self.c_comm = wp.zeros((6, self.L), dtype=D64)
-            self.inv_diag = wp.zeros((3, self.N), dtype=D64)
-            self.mask64 = wp.zeros(self.D, dtype=D64)
-            self.r64 = wp.zeros(self.D, dtype=D64)
-            self.x64 = wp.zeros(self.D, dtype=D64)
-            self.p64 = wp.zeros(self.D, dtype=D64)
-            self.ap64 = wp.zeros(self.D, dtype=D64)
-            self.z64 = wp.zeros(self.D, dtype=D64)
-            self.res_buckets = wp.zeros(_BUCKETS, dtype=D64)
-            self.fint_buckets = wp.zeros(_BUCKETS, dtype=D64)
-            self.pap_buckets = wp.zeros(_BUCKETS, dtype=D64)
-            self.rho_buckets = wp.zeros(_BUCKETS, dtype=D64)
-            self.err_buckets = wp.zeros(_BUCKETS, dtype=D64)
-            self.n_blocks_n = (self.N + _TILE_DIM - 1) // _TILE_DIM
-            self.n_blocks_d = (self.D + _TILE_DIM - 1) // _TILE_DIM
-            self.pap_partial = wp.zeros(self.n_blocks_n, dtype=D64)
-            self.rho_partial = wp.zeros(self.n_blocks_n, dtype=D64)
-            self.err_partial = wp.zeros(self.n_blocks_d, dtype=D64)
+            self.grad = wp.array(grad, dtype=Float64)
+            self.area = wp.array(area, dtype=Float64)
+            self.offset = wp.array(offset, dtype=Int32)
+            self.links = wp.array(links, dtype=Int32)
+            self.u = wp.zeros(self.dof_count, dtype=Float64)
+            self.trial_u = wp.zeros(self.dof_count, dtype=Float64)
+            self.u_bc = wp.zeros(self.dof_count, dtype=Float64)
+            self.old_state = wp.zeros((5, self.element_count), dtype=Float64)
+            self.trial_state = wp.zeros((5, self.element_count), dtype=Float64)
+            self.old_stress = wp.zeros((4, self.element_count), dtype=Float64)
+            self.trial_stress = wp.zeros((4, self.element_count), dtype=Float64)
+            self.wm = wp.zeros((4, self.element_count), dtype=Float64)
+            self.fint = wp.zeros(self.dof_count, dtype=Float64)
+            self.trial_fint = wp.zeros(self.dof_count, dtype=Float64)
+            self.ext_force = wp.zeros(self.dof_count, dtype=Float64)
+            self.c64 = wp.zeros((6, self.element_count), dtype=Float64)
+            self.c_comm = wp.zeros((6, self.element_count), dtype=Float64)
+            self.inv_diag = wp.zeros((3, self.node_count), dtype=Float64)
+            self.mask64 = wp.zeros(self.dof_count, dtype=Float64)
+            self.r64 = wp.zeros(self.dof_count, dtype=Float64)
+            self.x64 = wp.zeros(self.dof_count, dtype=Float64)
+            self.p64 = wp.zeros(self.dof_count, dtype=Float64)
+            self.ap64 = wp.zeros(self.dof_count, dtype=Float64)
+            self.z64 = wp.zeros(self.dof_count, dtype=Float64)
+            self.res_buckets = wp.zeros(_BUCKETS, dtype=Float64)
+            self.fint_buckets = wp.zeros(_BUCKETS, dtype=Float64)
+            self.pap_buckets = wp.zeros(_BUCKETS, dtype=Float64)
+            self.rho_buckets = wp.zeros(_BUCKETS, dtype=Float64)
+            self.err_buckets = wp.zeros(_BUCKETS, dtype=Float64)
+            self.n_blocks_n = (self.node_count + _TILE_DIM - 1) // _TILE_DIM
+            self.n_blocks_d = (self.dof_count + _TILE_DIM - 1) // _TILE_DIM
+            self.pap_partial = wp.zeros(self.n_blocks_n, dtype=Float64)
+            self.rho_partial = wp.zeros(self.n_blocks_n, dtype=Float64)
+            self.err_partial = wp.zeros(self.n_blocks_d, dtype=Float64)
             self._use_tiled = wp.get_device(device).is_cuda
-            self.res_sq = wp.zeros(1, dtype=D64)
-            self.fint_sq = wp.zeros(1, dtype=D64)
-            self.rho = wp.zeros(1, dtype=D64)
-            self.next_rho = wp.zeros(1, dtype=D64)
-            self.pap = wp.zeros(1, dtype=D64)
-            self.err_sq = wp.zeros(1, dtype=D64)
-            self.tol_sq = wp.zeros(1, dtype=D64)
-            self.done = wp.zeros(1, dtype=I32)
-            self.cg_iters = wp.zeros(1, dtype=I32)
-            self.bad = wp.zeros(1, dtype=I32)
+            self.res_sq = wp.zeros(1, dtype=Float64)
+            self.fint_sq = wp.zeros(1, dtype=Float64)
+            self.rho = wp.zeros(1, dtype=Float64)
+            self.next_rho = wp.zeros(1, dtype=Float64)
+            self.pap = wp.zeros(1, dtype=Float64)
+            self.err_sq = wp.zeros(1, dtype=Float64)
+            self.tol_sq = wp.zeros(1, dtype=Float64)
+            self.done = wp.zeros(1, dtype=Int32)
+            self.cg_iters = wp.zeros(1, dtype=Int32)
+            self.bad = wp.zeros(1, dtype=Int32)
             self.point_eval: Any = None
             self._scratch6: Any = None
             self._s3: Any = None
             self.cg_graph: Any = None
             degree = int(np.diff(offset).max())
-            self.packed = self._use_tiled and self.N >= 512 and degree <= 32
+            self.packed = self._use_tiled and self.node_count >= 512 and degree <= 32
             if self.packed:
-                shape = (2 * degree + 2, self.N)
-                self.packed_cols = wp.zeros(shape, dtype=I32)
+                shape = (2 * degree + 2, self.node_count)
+                self.packed_cols = wp.zeros(shape, dtype=Int32)
                 self.packed_blocks = wp.empty(shape, dtype=wp.mat22d)
             self._hybrid_scaled = False
             self.grid = (
                 plane_accel.PlaneGrid(nodes, young)
-                if self._use_tiled and self.N >= 1024
+                if self._use_tiled and self.node_count >= 1024
                 else None
             )
             self.set_mask(fixed_mask)
@@ -2682,7 +3317,7 @@ class UnstructuredWarpPlane:
                         plane_accel.action,
                         dim=[self.n_blocks_n],
                         inputs=[
-                            self.N,
+                            self.node_count,
                             self.packed_cols,
                             self.packed_blocks,
                             self.mask64,
@@ -2698,7 +3333,7 @@ class UnstructuredWarpPlane:
                         _up_action_dot_tiled_f64,
                         dim=[self.n_blocks_n],
                         inputs=[
-                            self.N,
+                            self.node_count,
                             self.offset,
                             self.links,
                             self.tri,
@@ -2723,7 +3358,7 @@ class UnstructuredWarpPlane:
                     _cg_step_tiled_f64,
                     dim=[self.n_blocks_d],
                     inputs=[
-                        self.D,
+                        self.dof_count,
                         self.r64,
                         self.ap64,
                         rho_a,
@@ -2753,7 +3388,7 @@ class UnstructuredWarpPlane:
                         _up_precond_dot_tiled_f64,
                         dim=[self.n_blocks_n],
                         inputs=[
-                            self.N,
+                            self.node_count,
                             self.r64,
                             self.inv_diag,
                             self.z64,
@@ -2770,7 +3405,7 @@ class UnstructuredWarpPlane:
                 )
                 wp.launch(
                     _cg_dir_x_f64,
-                    self.D,
+                    self.dof_count,
                     inputs=[
                         self.x64,
                         self.p64,
@@ -2798,9 +3433,9 @@ class UnstructuredWarpPlane:
                 self.pap_buckets.zero_()
                 wp.launch(
                     _up_action_dot_f64,
-                    self.N,
+                    self.node_count,
                     inputs=[
-                        self.N,
+                        self.node_count,
                         self.offset,
                         self.links,
                         self.tri,
@@ -2820,7 +3455,7 @@ class UnstructuredWarpPlane:
                     self.err_buckets.zero_()
                 wp.launch(
                     _cg_step_f64,
-                    self.D,
+                    self.dof_count,
                     inputs=[
                         self.x64,
                         self.r64,
@@ -2853,9 +3488,9 @@ class UnstructuredWarpPlane:
                 self.rho_buckets.zero_()
                 wp.launch(
                     _up_precond_dot_f64,
-                    self.N,
+                    self.node_count,
                     inputs=[
-                        self.N,
+                        self.node_count,
                         self.r64,
                         self.inv_diag,
                         self.z64,
@@ -2867,7 +3502,7 @@ class UnstructuredWarpPlane:
                 wp.launch(_finish_sum64, _BUCKETS, inputs=[self.rho_buckets, rho_b])
                 wp.launch(
                     _cg_dir_f64,
-                    self.D,
+                    self.dof_count,
                     inputs=[self.p64, self.z64, rho_b, rho_a, self.done],
                 )
             rho_a, rho_b = rho_b, rho_a
@@ -2894,12 +3529,12 @@ class UnstructuredWarpPlane:
         wp.launch(
             _init_tol_f64,
             1,
-            inputs=[self.res_sq, self.tol_sq, D64(rtol * rtol), D64(floor_sq)],
+            inputs=[self.res_sq, self.tol_sq, Float64(rtol * rtol), Float64(floor_sq)],
         )
         if self.packed:
             wp.launch(
                 plane_accel.assemble,
-                self.N,
+                self.node_count,
                 inputs=[
                     self.offset,
                     self.links,
@@ -2922,7 +3557,7 @@ class UnstructuredWarpPlane:
                     _up_precond_dot_tiled_f64,
                     dim=[self.n_blocks_n],
                     inputs=[
-                        self.N,
+                        self.node_count,
                         self.r64,
                         self.inv_diag,
                         self.z64,
@@ -2941,9 +3576,9 @@ class UnstructuredWarpPlane:
             self.rho_buckets.zero_()
             wp.launch(
                 _up_precond_dot_f64,
-                self.N,
+                self.node_count,
                 inputs=[
-                    self.N,
+                    self.node_count,
                     self.r64,
                     self.inv_diag,
                     self.z64,
@@ -2984,16 +3619,16 @@ class UnstructuredWarpPlane:
                 has_bc = 1
             wp.launch(
                 _sp_apply_bc,
-                self.D,
+                self.dof_count,
                 inputs=[self.u, self.trial_u, self.u_bc, self.mask64, has_bc],
             )
             self.bad.zero_()
             total_cg = 0
             last_err = float("inf")
-            max_cg = max(512, 4 * self.N)
+            max_cg = max(512, 4 * self.node_count)
 
-            for it in range(max_subiter + 1):
-                if it == 0 and has_bc != 0 and self.is_eliso == 0:
+            for iteration in range(max_subiter + 1):
+                if iteration == 0 and has_bc != 0 and self.is_eliso == 0:
                     pred_mode = 2 if self.has_committed_tangent else 1
                 else:
                     pred_mode = 0
@@ -3002,13 +3637,13 @@ class UnstructuredWarpPlane:
                 else:
                     wp.launch(
                         _up_eval_mat,
-                        self.L,
+                        self.element_count,
                         inputs=[
-                            self.N,
-                            D64(self.g),
-                            D64(self.k),
-                            D64(self.sy),
-                            D64(self.h),
+                            self.node_count,
+                            Float64(self.shear_modulus),
+                            Float64(self.bulk_modulus),
+                            Float64(self.yield_stress),
+                            Float64(self.hardening_modulus),
                             self.is_eliso,
                             pred_mode,
                             self.tri,
@@ -3027,9 +3662,9 @@ class UnstructuredWarpPlane:
                 self.fint_buckets.zero_()
                 wp.launch(
                     _up_gather_fint_diag,
-                    self.N,
+                    self.node_count,
                     inputs=[
-                        self.N,
+                        self.node_count,
                         self.offset,
                         self.links,
                         self.grad,
@@ -3059,19 +3694,21 @@ class UnstructuredWarpPlane:
                 fint_norm = float(np.sqrt(max(0.0, float(self.fint_sq.numpy()[0]))))
                 if int(self.bad.numpy()[0]) or not np.isfinite(res_norm):
                     self.has_trial = False
-                    return False, it, total_cg, float("inf")
+                    return False, iteration, total_cg, float("inf")
                 force_scale = self.force_scale(fint_norm)
                 last_err = res_norm / force_scale
                 if pred_mode == 0 and last_err <= tol_nr:
                     self.has_trial = True
-                    return True, it, total_cg, last_err
-                if it == max_subiter:
+                    return True, iteration, total_cg, last_err
+                if iteration == max_subiter:
                     break
                 newton_target = tol_nr * force_scale
                 floor_sq = (0.01 * newton_target) ** 2
                 total_cg += self._solve_cg_f64(cg_rtol, max_cg, floor_sq=floor_sq)
                 wp.launch(
-                    _add_f64, self.D, inputs=[self.trial_u, self.x64, self.mask64]
+                    _add_f64,
+                    self.dof_count,
+                    inputs=[self.trial_u, self.x64, self.mask64],
                 )
 
             self.has_trial = False
@@ -3083,10 +3720,10 @@ class UnstructuredWarpPlane:
         with wp.ScopedDevice(self.device):
             wp.launch(
                 _up_update_work,
-                self.L,
+                self.element_count,
                 inputs=[
-                    self.N,
-                    D64(self.h),
+                    self.node_count,
+                    Float64(self.hardening_modulus),
                     self.tri,
                     self.grad,
                     self.u,
@@ -3141,26 +3778,26 @@ class UnstructuredWarpPlane:
     def _strain6_device(self, src):
         with wp.ScopedDevice(self.device):
             if self._scratch6 is None:
-                self._scratch6 = wp.empty((6, self.L), dtype=D64)
+                self._scratch6 = wp.empty((6, self.element_count), dtype=Float64)
             wp.launch(
                 _up_strain6,
-                self.L,
-                inputs=[self.N, self.tri, self.grad, src, self._scratch6],
+                self.element_count,
+                inputs=[self.node_count, self.tri, self.grad, src, self._scratch6],
             )
             return self._scratch6
 
     def hybrid_grad(self, u_host: np.ndarray) -> np.ndarray:
         with wp.ScopedDevice(self.device):
             if self._scratch6 is None:
-                self._scratch6 = wp.empty((6, self.L), dtype=D64)
+                self._scratch6 = wp.empty((6, self.element_count), dtype=Float64)
             self.x64.assign(np.ascontiguousarray(u_host, dtype=np.float64))
             wp.launch(
                 _up_grad4,
-                self.L,
-                inputs=[self.N, self.tri, self.grad, self.x64, self._scratch6],
+                self.element_count,
+                inputs=[self.node_count, self.tri, self.grad, self.x64, self._scratch6],
             )
             out4 = self._scratch6[:4].numpy()
-            grad = np.zeros((3, 3, self.L), dtype=np.float64)
+            grad = np.zeros((3, 3, self.element_count), dtype=np.float64)
             grad[0, 0] = out4[0]
             grad[0, 1] = out4[1]
             grad[1, 0] = out4[2]
@@ -3170,13 +3807,13 @@ class UnstructuredWarpPlane:
     def hybrid_vector(self, s3_host: np.ndarray) -> np.ndarray:
         with wp.ScopedDevice(self.device):
             if self._s3 is None:
-                self._s3 = wp.empty((3, self.L), dtype=D64)
+                self._s3 = wp.empty((3, self.element_count), dtype=Float64)
             self._s3.assign(np.ascontiguousarray(s3_host, dtype=np.float64))
             wp.launch(
                 _up_vec_from_s3,
-                self.N,
+                self.node_count,
                 inputs=[
-                    self.N,
+                    self.node_count,
                     self.offset,
                     self.links,
                     self.grad,
@@ -3192,7 +3829,7 @@ class UnstructuredWarpPlane:
     ) -> np.ndarray:
         rhs_norm = float(np.linalg.norm(rhs_host))
         if rhs_norm == 0.0:
-            return np.zeros(self.D, dtype=np.float64)
+            return np.zeros(self.dof_count, dtype=np.float64)
         with wp.ScopedDevice(self.device):
             # A user-defined law has no known Young modulus at attachment.
             # Scale its coarse correction once from the first axial tangent.
@@ -3206,9 +3843,9 @@ class UnstructuredWarpPlane:
             self.c64.assign(np.ascontiguousarray(c6_host, dtype=np.float64))
             wp.launch(
                 _up_build_diag_only,
-                self.N,
+                self.node_count,
                 inputs=[
-                    self.N,
+                    self.node_count,
                     self.offset,
                     self.links,
                     self.grad,
@@ -3220,5 +3857,5 @@ class UnstructuredWarpPlane:
             )
             self.r64.assign(np.ascontiguousarray(rhs_host, dtype=np.float64))
             self.res_sq.fill_(rhs_norm * rhs_norm)
-            self._solve_cg_f64(rtol, max(512, 4 * self.N))
+            self._solve_cg_f64(rtol, max(512, 4 * self.node_count))
             return self.x64.numpy()

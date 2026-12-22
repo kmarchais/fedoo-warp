@@ -9,12 +9,12 @@ from fedoo.core.mechanical3d import Mechanical3D
 from fedoo.util.voigt_tensors import StressTensorList
 
 if TYPE_CHECKING:
-    A = B = C = I = Any
+    ParameterArray = Field64 = Field32 = StatusArray = Any
 else:
-    A = wp.array[wp.float64]
-    B = wp.array2d[wp.float64]
-    C = wp.array2d[wp.float32]
-    I = wp.array[wp.int32]
+    ParameterArray = wp.array[wp.float64]
+    Field64 = wp.array2d[wp.float64]
+    Field32 = wp.array2d[wp.float32]
+    StatusArray = wp.array[wp.int32]
 
 
 @lru_cache(maxsize=32)
@@ -23,31 +23,42 @@ def _kernel(point, structured):
     if TYPE_CHECKING:
         tangent_type = Any
     else:
-        tangent_type = C if structured else B
+        tangent_type = Field32 if structured else Field64
     scalar = wp.float32 if structured else wp.float64
 
     @wp.kernel(module="unique", enable_backward=False)
-    def material(strain: B, params: A, stress: B, c: tangent_type, bad: I):
-        i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-        xx, yy, zz, xy, c11, c12, c16, c22, c26, c66 = evaluate(
-            strain[0, i], strain[1, i], strain[3, i], params
+    def material(
+        strain: Field64,
+        params: ParameterArray,
+        stress: Field64,
+        tangent: tangent_type,
+        failure_flag: StatusArray,
+    ):
+        point_index = int(wp.tid())  # ty: ignore[invalid-argument-type]
+        stress_xx, stress_yy, stress_zz, stress_xy, c11, c12, c16, c22, c26, c66 = (
+            evaluate(
+                strain[0, point_index],
+                strain[1, point_index],
+                strain[3, point_index],
+                params,
+            )
         )
-        stress[0, i] = xx
-        stress[1, i] = yy
-        stress[2, i] = zz
-        stress[3, i] = xy
-        c[0, i] = scalar(c11)
-        c[1, i] = scalar(c12)
-        c[2, i] = scalar(c16)
-        c[3, i] = scalar(c22)
-        c[4, i] = scalar(c26)
-        c[5, i] = scalar(c66)
+        stress[0, point_index] = stress_xx
+        stress[1, point_index] = stress_yy
+        stress[2, point_index] = stress_zz
+        stress[3, point_index] = stress_xy
+        tangent[0, point_index] = scalar(c11)
+        tangent[1, point_index] = scalar(c12)
+        tangent[2, point_index] = scalar(c16)
+        tangent[3, point_index] = scalar(c22)
+        tangent[4, point_index] = scalar(c26)
+        tangent[5, point_index] = scalar(c66)
         for k in range(6):
-            if not wp.isfinite(c[k, i]):
-                wp.atomic_max(bad, 0, 1)
+            if not wp.isfinite(tangent[k, point_index]):
+                wp.atomic_max(failure_flag, 0, 1)
         for j in range(4):
-            if not wp.isfinite(stress[j, i]):
-                wp.atomic_max(bad, 0, 1)
+            if not wp.isfinite(stress[j, point_index]):
+                wp.atomic_max(failure_flag, 0, 1)
 
     return material
 
@@ -68,31 +79,31 @@ class PlaneStrainLaw(Mechanical3D):
         if self.parameters.ndim != 1 or not np.isfinite(self.parameters).all():
             raise ValueError("expected a finite vector of material parameters")
         self.parameters.setflags(write=False)
-        s, c = self._values(0.0, 0.0, 0.0, 1)
-        if np.any(s):
+        stress, tangent = self._values(0.0, 0.0, 0.0, 1)
+        if np.any(stress):
             raise ValueError("plane point law must be stress-free at zero strain")
-        self._initial = c
+        self._initial = tangent
         # The auxiliary grid uses this stiffness scale for coarse corrections.
-        plane = c[[0, 1, 3], :, :][:, [0, 1, 3], 0]
+        plane = tangent[[0, 1, 3], :, :][:, [0, 1, 3], 0]
         if np.linalg.eigvalsh(plane).min() <= 0:
             raise ValueError("initial plane tangent must be positive definite")
         self.scale = float(plane[0, 0])
 
-    def _values(self, x, y, g, n):
-        values = self.point(x, y, g, self.parameters)
+    def _values(self, strain_xx, strain_yy, shear_strain, point_count):
+        values = self.point(strain_xx, strain_yy, shear_strain, self.parameters)
         if len(values) != 10:
             raise ValueError("expected four stresses and six tangent entries")
-        s = np.zeros((6, n))
-        c = np.zeros((6, 6, n))
-        for i, v in enumerate(values[:4]):
-            s[i] = v
-        for (i, j), v in zip(
+        stress = np.zeros((6, point_count))
+        tangent = np.zeros((6, 6, point_count))
+        for i, component in enumerate(values[:4]):
+            stress[i] = component
+        for (i, j), component in zip(
             ((0, 0), (0, 1), (0, 3), (1, 1), (1, 3), (3, 3)), values[4:], strict=True
         ):
-            c[i, j] = c[j, i] = v
-        if not (np.isfinite(s).all() and np.isfinite(c).all()):
+            tangent[i, j] = tangent[j, i] = component
+        if not (np.isfinite(stress).all() and np.isfinite(tangent).all()):
             raise ValueError("nonfinite plane stress or tangent")
-        return s, c
+        return stress, tangent
 
     def initialize(self, assembly, pb):
         if (
@@ -107,9 +118,9 @@ class PlaneStrainLaw(Mechanical3D):
 
     def update(self, assembly, pb):
         strain = np.asarray(assembly.sv["Strain"])
-        s, c = self._values(strain[0], strain[1], strain[3], strain.shape[1])
-        assembly.sv["Stress"] = StressTensorList(s)
-        assembly.sv["TangentMatrix"] = c
+        stress, tangent = self._values(strain[0], strain[1], strain[3], strain.shape[1])
+        assembly.sv["Stress"] = StressTensorList(stress)
+        assembly.sv["TangentMatrix"] = tangent
 
     def bind(self, engine, structured):
         with wp.ScopedDevice(engine.device):
@@ -117,14 +128,18 @@ class PlaneStrainLaw(Mechanical3D):
             if structured:
                 engine.el_flag.zero_()
             kernel = _kernel(self.point, structured)
-            c = engine.c32 if structured else engine.c64
-            size, stress, bad = engine.L, engine.trial_stress, engine.bad
+            tangent = engine.c32 if structured else engine.c64
+            size, stress, failure_flag = (
+                engine.element_count,
+                engine.trial_stress,
+                engine.bad,
+            )
 
             def evaluate(strain):
                 wp.launch(
                     kernel,
                     size,
-                    inputs=[strain, params, stress, c, bad],
+                    inputs=[strain, params, stress, tangent, failure_flag],
                 )
 
             return evaluate
