@@ -671,6 +671,116 @@ def _parse_solid_props(
     )
 
 
+def _plane_parameters(props: np.ndarray) -> tuple[float, float, float, float]:
+    if props.shape not in {(6,), (6, 1)} or np.iscomplexobj(props):
+        msg = "EPICP requires one homogeneous set of six real properties"
+        raise ValueError(msg)
+    young, poisson, alpha, strength, hardening, exponent = [
+        float(v) for v in props.ravel()
+    ]
+    if not np.isfinite(props).all() or young <= 0 or not -1 < poisson < _MAX_POISSON:
+        msg = "Invalid plane material properties"
+        raise ValueError(msg)
+    if not np.isclose(alpha, 0.0, atol=0.0) or not np.isclose(
+        exponent, _LINEAR_EXPONENT, atol=0.0
+    ):
+        msg = "PlaneJ2 requires zero thermal expansion and linear hardening (m=1)"
+        raise NotImplementedError(msg)
+    shear = young / (2.0 * (1.0 + poisson))
+    bulk = young / (3.0 * (1.0 - 2.0 * poisson))
+    return shear, bulk, strength, hardening
+
+
+def _point_batch(
+    point: Any,
+    device: str,
+    *,
+    plane: bool,
+    pass_props: bool = False,
+    property_count: int | None = None,
+) -> Callable[..., Any]:
+    """Adapt both point signatures to the same Simcoon array layout."""
+
+    # Keep Simcoon's argument names and positional calling convention.
+    # ruff: ignore[non-lowercase-parameter-name]
+    def batch(
+        umat_name: str,
+        etot: np.ndarray,
+        Detot: np.ndarray,
+        F0: np.ndarray,
+        F1: np.ndarray,
+        sigma: np.ndarray,
+        DR: np.ndarray,
+        props: np.ndarray,
+        statev: np.ndarray,
+        time: float,
+        dtime: float,
+        Wm: np.ndarray,
+        temp: np.ndarray | None = None,
+        *,
+        start: bool | None = None,
+        **options: object,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        del dtime
+        _validate_small_strain_call(
+            umat_name,
+            etot,
+            Detot,
+            F0,
+            F1,
+            sigma,
+            DR,
+            statev,
+            time,
+            Wm,
+            temp,
+            start=start,
+            options=options,
+        )
+        if property_count is not None and props.size != property_count:
+            msg = f"Expected {property_count} properties for the supplied point law"
+            raise ValueError(msg)
+        params: list[Any]
+        if plane:
+            params = list(_plane_parameters(props))
+            kernel = _plane_j2_batch_kernel(point)
+        else:
+            flat_props, *solid_params = _parse_solid_props(props, pass_props=pass_props)
+            params = [
+                wp.array(flat_props, dtype=wp.float64, device=device),
+                *solid_params,
+            ]
+            kernel = _solid_j2_batch_kernel(point, pass_props=pass_props)
+        arrays = [
+            np.ascontiguousarray(np.asarray(field).T, dtype=np.float64)
+            for field in (etot, Detot, sigma, statev, Wm)
+        ]
+        point_count = len(arrays[0])
+        fields = [wp.array(arr, dtype=wp.float64, device=device) for arr in arrays]
+        outputs = [
+            wp.empty((point_count, width), dtype=wp.float64, device=device)
+            for width in (6, 8, 4, 36)
+        ]
+        wp.launch(
+            kernel,
+            dim=point_count,
+            inputs=[*fields, *params],
+            outputs=outputs,
+            device=device,
+        )
+        stress_out, state_out, work_out, tangent_out = (
+            field.numpy() for field in outputs
+        )
+        return (
+            stress_out.T,
+            state_out.T,
+            work_out.T,
+            tangent_out.reshape(point_count, 6, 6).T,
+        )
+
+    return batch
+
+
 @dataclass(frozen=True)
 class SolidJ2(_PairedJ2):
     """Pair a Simcoon EPICP batch with a three-dimensional Warp point update.
@@ -705,84 +815,13 @@ class SolidJ2(_PairedJ2):
             )
             raise TypeError(msg)
 
-        # Keep Simcoon's argument names and positional calling convention.
-        # ruff: ignore[non-lowercase-parameter-name]
-        def batch(
-            umat_name: str,
-            etot: np.ndarray,
-            Detot: np.ndarray,
-            F0: np.ndarray,
-            F1: np.ndarray,
-            sigma: np.ndarray,
-            DR: np.ndarray,
-            props: np.ndarray,
-            statev: np.ndarray,
-            time: float,
-            dtime: float,
-            Wm: np.ndarray,
-            temp: np.ndarray | None = None,
-            *,
-            start: bool | None = None,
-            **options: object,
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-            del dtime
-            _validate_small_strain_call(
-                umat_name,
-                etot,
-                Detot,
-                F0,
-                F1,
-                sigma,
-                DR,
-                statev,
-                time,
-                Wm,
-                temp,
-                start=start,
-                options=options,
-            )
-            if property_count is not None and props.size != property_count:
-                msg = f"Expected {property_count} properties for the supplied point law"
-                raise ValueError(msg)
-            flat_props, bulk, shear, strength, hardening, root = _parse_solid_props(
-                props, pass_props=pass_props
-            )
-            arrays = [
-                np.ascontiguousarray(np.asarray(field).T, dtype=np.float64)
-                for field in (etot, Detot, sigma, statev, Wm)
-            ]
-            point_count = len(arrays[0])
-            fields = [wp.array(arr, dtype=wp.float64, device=device) for arr in arrays]
-            props_dev = wp.array(flat_props, dtype=wp.float64, device=device)
-            outputs = [
-                wp.empty((point_count, width), dtype=wp.float64, device=device)
-                for width in (6, 8, 4, 36)
-            ]
-            wp.launch(
-                _solid_j2_batch_kernel(point, pass_props=pass_props),
-                dim=point_count,
-                inputs=[
-                    *fields,
-                    props_dev,
-                    bulk,
-                    shear,
-                    strength,
-                    hardening,
-                    root,
-                ],
-                outputs=outputs,
-                device=device,
-            )
-            stress_out, state_out, work_out, tangent_out = (
-                field.numpy() for field in outputs
-            )
-            return (
-                stress_out.T,
-                state_out.T,
-                work_out.T,
-                tangent_out.reshape(point_count, 6, 6).T,
-            )
-
+        batch = _point_batch(
+            point,
+            device,
+            plane=False,
+            pass_props=pass_props,
+            property_count=property_count,
+        )
         return cls(batch, point, pass_props=pass_props, property_count=property_count)
 
 
@@ -805,95 +844,7 @@ class PlaneJ2(_PairedJ2):
             msg = "PlaneJ2.from_point requires a Warp @wp.func"
             raise TypeError(msg)
 
-        # Keep Simcoon's argument names and positional calling convention.
-        # ruff: ignore[non-lowercase-parameter-name]
-        def batch(
-            umat_name: str,
-            etot: np.ndarray,
-            Detot: np.ndarray,
-            F0: np.ndarray,
-            F1: np.ndarray,
-            sigma: np.ndarray,
-            DR: np.ndarray,
-            props: np.ndarray,
-            statev: np.ndarray,
-            time: float,
-            dtime: float,
-            Wm: np.ndarray,
-            temp: np.ndarray | None = None,
-            *,
-            start: bool | None = None,
-            **options: object,
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-            del dtime
-            _validate_small_strain_call(
-                umat_name,
-                etot,
-                Detot,
-                F0,
-                F1,
-                sigma,
-                DR,
-                statev,
-                time,
-                Wm,
-                temp,
-                start=start,
-                options=options,
-            )
-            if props.shape not in {(6,), (6, 1)} or np.iscomplexobj(props):
-                msg = "EPICP requires one homogeneous set of six real properties"
-                raise ValueError(msg)
-            young, poisson, alpha, strength, hardening, exponent = [
-                float(v) for v in props.ravel()
-            ]
-            if (
-                not np.isfinite(props).all()
-                or young <= 0
-                or not -1 < poisson < _MAX_POISSON
-            ):
-                msg = "Invalid plane material properties"
-                raise ValueError(msg)
-            if not np.isclose(alpha, 0.0, atol=0.0) or not np.isclose(
-                exponent, _LINEAR_EXPONENT, atol=0.0
-            ):
-                msg = (
-                    "PlaneJ2 requires zero thermal expansion and linear hardening (m=1)"
-                )
-                raise NotImplementedError(msg)
-            arrays = [
-                np.ascontiguousarray(np.asarray(field).T, dtype=np.float64)
-                for field in (etot, Detot, sigma, statev, Wm)
-            ]
-            point_count = len(arrays[0])
-            fields = [wp.array(arr, dtype=wp.float64, device=device) for arr in arrays]
-            outputs = [
-                wp.empty((point_count, width), dtype=wp.float64, device=device)
-                for width in (6, 8, 4, 36)
-            ]
-            wp.launch(
-                _plane_j2_batch_kernel(point),
-                dim=point_count,
-                inputs=[
-                    *fields,
-                    young / (2.0 * (1.0 + poisson)),
-                    young / (3.0 * (1.0 - 2.0 * poisson)),
-                    strength,
-                    hardening,
-                ],
-                outputs=outputs,
-                device=device,
-            )
-            stress_out, state_out, work_out, tangent_out = (
-                field.numpy() for field in outputs
-            )
-            return (
-                stress_out.T,
-                state_out.T,
-                work_out.T,
-                tangent_out.reshape(point_count, 6, 6).T,
-            )
-
+        batch = _point_batch(point, device, plane=True)
         return cls(batch, point)
 
     def bind(self, engine: Any, *, structured: bool) -> Callable[[Field64], None]:
