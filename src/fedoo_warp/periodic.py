@@ -6,7 +6,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import warp as wp
-from simcoon_warp.chaboche import _epcha_primal, epcha_consistent_tangent, vec6d
+from simcoon_warp.chaboche import _epcha_primal, epcha_consistent_tangent
+from simcoon_warp.chaboche import vec6d as VoigtVector
 from simcoon_warp.hyperelastic import neohc_cauchy_and_pk1
 from simcoon_warp.plasticity import epicp_3d_point
 from simcoon_warp.viscoelastic import (
@@ -18,10 +19,10 @@ from warp.optim.linear import LinearOperator, cg, preconditioner
 from warp.sparse import bsr_from_triplets
 
 from .solid_kernels import (
-    I3,
-    D,
-    M,
-    V,
+    IDENTITY,
+    Float64,
+    Tensor3D,
+    Vector3D,
     _reference_rule,
     _solid_assemble_general,
     _solid_geom,
@@ -31,91 +32,101 @@ from .solid_kernels import (
 _IJ = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
 
 if TYPE_CHECKING:
-    ArrI = Arr2DI = ArrD = Arr2DD = Arr3DD = ArrV = ArrM = Arr2DM = Arr3DV = Any
+    IndexArray = IndexField = ScalarArray = ScalarField = ScalarField3D = (
+        VectorArray
+    ) = TensorArray = TensorField = VectorField3D = Any
 else:
-    ArrI = wp.array[wp.int32]
-    Arr2DI = wp.array2d[wp.int32]
-    ArrD = wp.array[D]
-    Arr2DD = wp.array2d[D]
-    Arr3DD = wp.array3d[D]
-    ArrV = wp.array[V]
-    ArrM = wp.array[M]
-    Arr2DM = wp.array2d[M]
-    Arr3DV = wp.array3d[V]
+    IndexArray = wp.array[wp.int32]
+    IndexField = wp.array2d[wp.int32]
+    ScalarArray = wp.array[Float64]
+    ScalarField = wp.array2d[Float64]
+    ScalarField3D = wp.array3d[Float64]
+    VectorArray = wp.array[Vector3D]
+    TensorArray = wp.array[Tensor3D]
+    TensorField = wp.array2d[Tensor3D]
+    VectorField3D = wp.array3d[Vector3D]
 
 
 def periodic_mapping(mesh: Any) -> tuple[np.ndarray, int]:
     """Identify periodic node pairs on a unit cube [0, 1]^3 with matching opposite faces."""
-    x = np.asarray(mesh.nodes, dtype=np.float64)
-    if not np.isfinite(x).all() or np.any((x < -1e-12) | (x > 1.0 + 1e-12)):
+    coordinates = np.asarray(mesh.nodes, dtype=np.float64)
+    if not np.isfinite(coordinates).all() or np.any(
+        (coordinates < -1e-12) | (coordinates > 1.0 + 1e-12)
+    ):
         raise ValueError("periodic_mapping expects unit cube [0, 1]^3")
-    if len(np.unique(np.round(x, 12), axis=0)) != len(x):
+    if len(np.unique(np.round(coordinates, 12), axis=0)) != len(coordinates):
         raise ValueError("duplicate periodic coordinates")
-    folded = np.where(np.abs(x - 1.0) <= 1e-12, 0.0, x)
-    unique, ids, counts = np.unique(
+    folded = np.where(np.abs(coordinates - 1.0) <= 1e-12, 0.0, coordinates)
+    unique, node_ids, counts = np.unique(
         np.round(folded, 12), axis=0, return_inverse=True, return_counts=True
     )
     if not np.array_equal(
         counts, 2 ** np.sum(unique == 0.0, axis=1)
     ) or not np.array_equal(unique[0], [0.0, 0.0, 0.0]):
         raise ValueError("opposite faces must match on [0, 1]^3")
-    return ids.ravel()[mesh.elements].astype(np.int32), len(unique)
+    return node_ids.ravel()[mesh.elements].astype(np.int32), len(unique)
 
 
 @wp.kernel
-def _pbpx_restrict(x: ArrV, b: ArrV, m: int):
-    t = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    n = 2 * m
-    i = 2 * (t // (m * m))
-    j = 2 * ((t // m) % m)
-    k = 2 * (t % m)
-    total = V()
+def _pbpx_restrict(fine: VectorArray, coarse: VectorArray, coarse_side: int):
+    node = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    fine_side = 2 * coarse_side
+    i = 2 * (node // (coarse_side * coarse_side))
+    j = 2 * ((node // coarse_side) % coarse_side)
+    k = 2 * (node % coarse_side)
+    total = Vector3D()
     for a in range(3):
         for d in range(3):
             for e in range(3):
-                q = ((i + a + n - 1) % n * n + (j + d + n - 1) % n) * n + (
-                    k + e + n - 1
-                ) % n
-                w = (2 - wp.abs(a - 1)) * (2 - wp.abs(d - 1)) * (2 - wp.abs(e - 1))
-                total += x[q] * D(w)
-    b[t] = total * D(0.125)
+                q = (
+                    (i + a + fine_side - 1) % fine_side * fine_side
+                    + (j + d + fine_side - 1) % fine_side
+                ) * fine_side + (k + e + fine_side - 1) % fine_side
+                weight = (2 - wp.abs(a - 1)) * (2 - wp.abs(d - 1)) * (2 - wp.abs(e - 1))
+                total += fine[q] * Float64(weight)
+    coarse[node] = total * Float64(0.125)
 
 
 @wp.kernel
-def _pbpx_prolong(coarse: ArrV, x: ArrV, n: int, scale: D):
-    t = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    m = n // 2
-    i = t // (n * n)
-    j = (t // n) % n
-    k = t % n
-    val = V()
+def _pbpx_prolong(
+    coarse: VectorArray, fine: VectorArray, fine_side: int, scale: Float64
+):
+    node = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    coarse_side = fine_side // 2
+    i = node // (fine_side * fine_side)
+    j = (node // fine_side) % fine_side
+    k = node % fine_side
+    correction = Vector3D()
     for a in range(2):
         for d in range(2):
             for e in range(2):
-                q = (((i + a) // 2 % m) * m + (j + d) // 2 % m) * m + (k + e) // 2 % m
-                val += coarse[q]
-    x[t] = x[t] * scale + val * D(0.125)
+                q = (
+                    ((i + a) // 2 % coarse_side) * coarse_side
+                    + (j + d) // 2 % coarse_side
+                ) * coarse_side + (k + e) // 2 % coarse_side
+                correction += coarse[q]
+    fine[node] = fine[node] * scale + correction * Float64(0.125)
 
 
 @wp.kernel
-def _pbpx_anchor(rhs: ArrV, total: ArrV):
+def _pbpx_anchor(rhs: VectorArray, total: VectorArray):
     rhs[0] -= total[0]
 
 
 @wp.kernel
-def _pbpx_pin(corr: ArrV, out: ArrV):
+def _pbpx_pin(corr: VectorArray, out: VectorArray):
     i = wp.tid()
     out[i] = corr[i] - corr[0]
 
 
 @wp.kernel
-def _pbpx_scatter(x: ArrV, indices: ArrI, fine: ArrV):
+def _pbpx_scatter(x: VectorArray, indices: IndexArray, fine: VectorArray):
     i = wp.tid()
     fine[indices[i]] = x[i]
 
 
 @wp.kernel
-def _pbpx_gather(fine: ArrV, indices: ArrI, out: ArrV):
+def _pbpx_gather(fine: VectorArray, indices: IndexArray, out: VectorArray):
     i = wp.tid()
     out[i] = fine[indices[i]] - fine[0]
 
@@ -135,12 +146,12 @@ def periodic_bpx(side: int, coordinates: np.ndarray | None = None) -> LinearOper
             raise ValueError("invalid periodic BPX lattice embedding")
         count = len(ids)
         indices = wp.array(ids, dtype=wp.int32)
-    levels = [(side, wp.empty(side**3, dtype=V))]
+    levels = [(side, wp.empty(side**3, dtype=Vector3D))]
     cur = side
     while cur > 3 and cur % 2 == 0:
         cur //= 2
-        levels.append((cur, wp.empty(cur**3, dtype=V)))
-    total = wp.empty(1, dtype=V)
+        levels.append((cur, wp.empty(cur**3, dtype=Vector3D)))
+    total = wp.empty(1, dtype=Vector3D)
     n0, fine = levels[0]
 
     def apply(x, y, z, alpha, beta):
@@ -159,7 +170,9 @@ def periodic_bpx(side: int, coordinates: np.ndarray | None = None) -> LinearOper
             prev = buf
         for m, buf in reversed(levels[:-1]):
             wp.launch(
-                _pbpx_prolong, m**3, inputs=[prev, buf, m, D(float(m) / float(cur))]
+                _pbpx_prolong,
+                m**3,
+                inputs=[prev, buf, m, Float64(float(m) / float(cur))],
             )
             prev = buf
         if indices is None:
@@ -167,392 +180,468 @@ def periodic_bpx(side: int, coordinates: np.ndarray | None = None) -> LinearOper
         else:
             wp.launch(_pbpx_gather, count, inputs=[fine, indices, z])
 
-    return LinearOperator((3 * count, 3 * count), D, wp.get_device(), apply)
+    return LinearOperator((3 * count, 3 * count), Float64, wp.get_device(), apply)
 
 
 @wp.kernel
 def _per_blocks_iso(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    mat: Arr2DD,
-    rows: ArrI,
-    cols: ArrI,
-    blocks: ArrM,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    moduli: ScalarField,
+    rows: IndexArray,
+    cols: IndexArray,
+    blocks: TensorArray,
 ):
-    e, a, b = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element, local_row, local_column = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     width = cells.shape[1]
-    nq = weight.shape[1]
-    i = cells[e, a]
-    j = cells[e, b]
-    idx = (e * width + a) * width + b
-    rows[idx] = i
-    cols[idx] = j
-    blk = M()
-    if i != 0 and j != 0:
-        bulk = mat[e, 0]
-        shear = mat[e, 1]
-        lam = bulk - D(2.0) * shear / D(3.0)
-        for q in range(nq):
-            wq = weight[e, q]
-            gx = grad[e, q, a]
-            gy = grad[e, q, b]
-            dot_xy = wp.dot(gx, gy)
-            for r in range(3):
-                for s in range(3):
-                    blk[r, s] = blk[r, s] + wq * (
-                        lam * gx[r] * gy[s]
-                        + shear * (gx[s] * gy[r] + (dot_xy if r == s else D(0.0)))
+    quadrature_count = weight.shape[1]
+    row_node = cells[element, local_row]
+    column_node = cells[element, local_column]
+    block_index = (element * width + local_row) * width + local_column
+    rows[block_index] = row_node
+    cols[block_index] = column_node
+    block = Tensor3D()
+    if row_node != 0 and column_node != 0:
+        bulk = moduli[element, 0]
+        shear = moduli[element, 1]
+        lame_lambda = bulk - Float64(2.0) * shear / Float64(3.0)
+        for quadrature in range(quadrature_count):
+            point_weight = weight[element, quadrature]
+            row_gradient = grad[element, quadrature, local_row]
+            column_gradient = grad[element, quadrature, local_column]
+            dot_xy = wp.dot(row_gradient, column_gradient)
+            for row in range(3):
+                for column in range(3):
+                    block[row, column] = block[row, column] + point_weight * (
+                        lame_lambda * row_gradient[row] * column_gradient[column]
+                        + shear
+                        * (
+                            row_gradient[column] * column_gradient[row]
+                            + (dot_xy if row == column else Float64(0.0))
+                        )
                     )
-    elif i == j and a == b:
-        blk = I3
-    blocks[idx] = blk
+    elif row_node == column_node and local_row == local_column:
+        block = IDENTITY
+    blocks[block_index] = block
 
 
 @wp.kernel
 def _per_response_iso(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    mat: Arr2DD,
-    u: ArrV,
-    macro: M,
-    rhs: ArrV,
-    avg_stress: ArrM,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    moduli: ScalarField,
+    displacement: VectorArray,
+    macro: Tensor3D,
+    rhs: VectorArray,
+    avg_stress: TensorArray,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     width = cells.shape[1]
     strain = macro
-    for a in range(width):
-        v = wp.outer(u[cells[e, a]], grad[e, q, a])
-        strain += (v + wp.transpose(v)) * D(0.5)  # ty: ignore[unsupported-operator]
-    sig = isotropic_3d(strain, mat[e, 0], mat[e, 1]) * weight[e, q]
-    avg_stress[e * weight.shape[1] + q] = sig
-    for a in range(width):
-        if cells[e, a] != 0:
-            wp.atomic_add(rhs, cells[e, a], -(sig * grad[e, q, a]))
+    for local_node in range(width):
+        v = wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
+        strain += (v + wp.transpose(v)) * Float64(0.5)  # ty: ignore[unsupported-operator]
+    weighted_stress = (
+        isotropic_3d(strain, moduli[element, 0], moduli[element, 1])
+        * weight[element, quadrature]
+    )
+    avg_stress[element * weight.shape[1] + quadrature] = weighted_stress
+    for local_node in range(width):
+        if cells[element, local_node] != 0:
+            wp.atomic_add(
+                rhs,
+                cells[element, local_node],
+                -(weighted_stress * grad[element, quadrature, local_node]),
+            )
 
 
 @wp.kernel
 def _per_eval_neohc(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    phases: ArrI,
-    phase_props: Arr2DD,
-    u: ArrV,
-    macro: M,
-    tang81: Arr2DD,
-    rhs: ArrV,
-    avg_stress: Arr2DD,
-    bad: ArrI,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    phases: IndexArray,
+    phase_props: ScalarField,
+    displacement: VectorArray,
+    macro: Tensor3D,
+    full_tangent: ScalarField,
+    rhs: VectorArray,
+    avg_stress: ScalarField,
+    failure_flag: IndexArray,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    ph = phases[e]
-    mu0 = phase_props[ph, 0]
-    kappa = phase_props[ph, 1]
-    F = I3 + macro
-    for a in range(width):
-        F += wp.outer(u[cells[e, a]], grad[e, q, a])
-    ok, cauchy, pk1, invT, J, mu, v, tr = neohc_cauchy_and_pk1(mu0, kappa, F)
+    point = quadrature * element_count + element
+    phase = phases[element]
+    shear_modulus = phase_props[phase, 0]
+    bulk_modulus = phase_props[phase, 1]
+    deformation_gradient = IDENTITY + macro
+    for local_node in range(width):
+        deformation_gradient += wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
+    (
+        ok,
+        cauchy,
+        pk1,
+        inverse_transpose,
+        jacobian,
+        scaled_shear,
+        volumetric_stress,
+        trace,
+    ) = neohc_cauchy_and_pk1(shear_modulus, bulk_modulus, deformation_gradient)
     if ok == 0:
-        wp.atomic_max(bad, 0, 1)
+        wp.atomic_max(failure_flag, 0, 1)
         return
-    wq = weight[e, q]
+    point_weight = weight[element, quadrature]
     for k in range(6):
-        avg_stress[k, t] = cauchy[k] * wq
-    c_bulk = v + kappa * J + D(2.0) * mu * tr / D(9.0)
-    c_iso = v - mu * tr / D(3.0)
+        avg_stress[k, point] = cauchy[k] * point_weight
+    c_bulk = (
+        volumetric_stress
+        + bulk_modulus * jacobian
+        + Float64(2.0) * scaled_shear * trace / Float64(9.0)
+    )
+    c_iso = volumetric_stress - scaled_shear * trace / Float64(3.0)
     for i in range(3):
         for j in range(3):
-            x = invT[i, j]
+            x = inverse_transpose[i, j]
             row9 = 3 * i + j
             for k in range(3):
                 for l in range(3):
-                    y = invT[k, l]
+                    y = inverse_transpose[k, l]
                     col9 = 3 * k + l
-                    tang81[t, 9 * row9 + col9] = (
-                        (mu if (i == k and j == l) else D(0.0))
-                        - (D(2.0) * mu / D(3.0)) * (x * F[k, l] + y * F[i, j])
+                    full_tangent[point, 9 * row9 + col9] = (
+                        (scaled_shear if (i == k and j == l) else Float64(0.0))
+                        - (Float64(2.0) * scaled_shear / Float64(3.0))
+                        * (
+                            x * deformation_gradient[k, l]
+                            + y * deformation_gradient[i, j]
+                        )
                         + c_bulk * x * y
-                        - c_iso * invT[i, l] * invT[k, j]
+                        - c_iso * inverse_transpose[i, l] * inverse_transpose[k, j]
                     )
-    for a in range(width):
-        if cells[e, a] != 0:
-            wp.atomic_add(rhs, cells[e, a], -(pk1 * grad[e, q, a]) * wq)
+    for local_node in range(width):
+        if cells[element, local_node] != 0:
+            wp.atomic_add(
+                rhs,
+                cells[element, local_node],
+                -(pk1 * grad[element, quadrature, local_node]) * point_weight,
+            )
 
 
 @wp.kernel
 def _per_eval_epcha(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    phases: ArrI,
-    phase_props: Arr2DD,
-    u: ArrV,
-    macro: M,
-    old_strain: Arr2DD,
-    old_state: Arr2DD,
-    trial_strain: Arr2DD,
-    trial_state: Arr2DD,
-    tang81: Arr2DD,
-    rhs: ArrV,
-    avg_stress: Arr2DD,
-    bad: ArrI,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    phases: IndexArray,
+    phase_props: ScalarField,
+    displacement: VectorArray,
+    macro: Tensor3D,
+    old_strain: ScalarField,
+    old_state: ScalarField,
+    trial_strain: ScalarField,
+    trial_state: ScalarField,
+    full_tangent: ScalarField,
+    rhs: VectorArray,
+    avg_stress: ScalarField,
+    failure_flag: IndexArray,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    ph = phases[e]
-    du = macro
-    for a in range(width):
-        du += wp.outer(u[cells[e, a]], grad[e, q, a])
-    en = vec6d(
-        du[0, 0],
-        du[1, 1],
-        du[2, 2],
-        du[0, 1] + du[1, 0],
-        du[0, 2] + du[2, 0],
-        du[1, 2] + du[2, 1],
+    point = quadrature * element_count + element
+    phase = phases[element]
+    displacement_gradient = macro
+    for local_node in range(width):
+        displacement_gradient += wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
+    strain_vector = VoigtVector(
+        displacement_gradient[0, 0],
+        displacement_gradient[1, 1],
+        displacement_gradient[2, 2],
+        displacement_gradient[0, 1] + displacement_gradient[1, 0],
+        displacement_gradient[0, 2] + displacement_gradient[2, 0],
+        displacement_gradient[1, 2] + displacement_gradient[2, 1],
     )
-    eo = vec6d(
-        old_strain[0, t],
-        old_strain[1, t],
-        old_strain[2, t],
-        old_strain[3, t],
-        old_strain[4, t],
-        old_strain[5, t],
+    previous_strain_vector = VoigtVector(
+        old_strain[0, point],
+        old_strain[1, point],
+        old_strain[2, point],
+        old_strain[3, point],
+        old_strain[4, point],
+        old_strain[5, point],
     )
-    de = en - eo
-    ep0 = vec6d(
-        old_state[2, t],
-        old_state[3, t],
-        old_state[4, t],
-        old_state[5, t],
-        old_state[6, t],
-        old_state[7, t],
+    strain_increment = strain_vector - previous_strain_vector
+    previous_plastic_strain = VoigtVector(
+        old_state[2, point],
+        old_state[3, point],
+        old_state[4, point],
+        old_state[5, point],
+        old_state[6, point],
+        old_state[7, point],
     )
-    a10 = vec6d(
-        old_state[8, t],
-        old_state[9, t],
-        old_state[10, t],
-        old_state[11, t],
-        old_state[12, t],
-        old_state[13, t],
+    previous_backstrain_1 = VoigtVector(
+        old_state[8, point],
+        old_state[9, point],
+        old_state[10, point],
+        old_state[11, point],
+        old_state[12, point],
+        old_state[13, point],
     )
-    a20 = vec6d(
-        old_state[14, t],
-        old_state[15, t],
-        old_state[16, t],
-        old_state[17, t],
-        old_state[18, t],
-        old_state[19, t],
+    previous_backstrain_2 = VoigtVector(
+        old_state[14, point],
+        old_state[15, point],
+        old_state[16, point],
+        old_state[17, point],
+        old_state[18, point],
+        old_state[19, point],
     )
-    p0_v = old_state[1, t]
-    ok, p_new, ep_new, a1_new, a2_new, s_out, dp, _den, _nv = _epcha_primal(
-        phase_props[ph, 0],
-        phase_props[ph, 1],
-        phase_props[ph, 3],
-        phase_props[ph, 4],
-        phase_props[ph, 5],
-        phase_props[ph, 6],
-        phase_props[ph, 7],
-        phase_props[ph, 8],
-        phase_props[ph, 9],
-        eo,
-        de,
-        p0_v,
-        ep0,
-        a10,
-        a20,
+    previous_equivalent_strain = old_state[1, point]
+    (
+        ok,
+        equivalent_strain,
+        plastic_strain,
+        backstrain_1,
+        backstrain_2,
+        stress_vector,
+        plastic_increment,
+        _den,
+        _nv,
+    ) = _epcha_primal(
+        phase_props[phase, 0],
+        phase_props[phase, 1],
+        phase_props[phase, 3],
+        phase_props[phase, 4],
+        phase_props[phase, 5],
+        phase_props[phase, 6],
+        phase_props[phase, 7],
+        phase_props[phase, 8],
+        phase_props[phase, 9],
+        previous_strain_vector,
+        strain_increment,
+        previous_equivalent_strain,
+        previous_plastic_strain,
+        previous_backstrain_1,
+        previous_backstrain_2,
     )
     if ok == 0:
-        wp.atomic_max(bad, 0, 1)
+        wp.atomic_max(failure_flag, 0, 1)
         return
-    ok_t, c = epcha_consistent_tangent(
-        phase_props[ph, 0],
-        phase_props[ph, 1],
-        phase_props[ph, 3],
-        phase_props[ph, 4],
-        phase_props[ph, 5],
-        phase_props[ph, 6],
-        phase_props[ph, 7],
-        phase_props[ph, 8],
-        phase_props[ph, 9],
-        eo,
-        de,
-        p0_v,
-        ep0,
-        a10,
-        a20,
-        dp,
+    tangent_ok, material_tangent = epcha_consistent_tangent(
+        phase_props[phase, 0],
+        phase_props[phase, 1],
+        phase_props[phase, 3],
+        phase_props[phase, 4],
+        phase_props[phase, 5],
+        phase_props[phase, 6],
+        phase_props[phase, 7],
+        phase_props[phase, 8],
+        phase_props[phase, 9],
+        previous_strain_vector,
+        strain_increment,
+        previous_equivalent_strain,
+        previous_plastic_strain,
+        previous_backstrain_1,
+        previous_backstrain_2,
+        plastic_increment,
         1,
     )
-    if ok_t == 0:
-        wp.atomic_max(bad, 0, 1)
+    if tangent_ok == 0:
+        wp.atomic_max(failure_flag, 0, 1)
         return
-    trial_state[1, t] = p_new
-    wq = weight[e, q]
+    trial_state[1, point] = equivalent_strain
+    point_weight = weight[element, quadrature]
     for k in range(6):
-        trial_strain[k, t] = en[k]
-        trial_state[2 + k, t] = ep_new[k]
-        trial_state[8 + k, t] = a1_new[k]
-        trial_state[14 + k, t] = a2_new[k]
-        avg_stress[k, t] = s_out[k] * wq
+        trial_strain[k, point] = strain_vector[k]
+        trial_state[2 + k, point] = plastic_strain[k]
+        trial_state[8 + k, point] = backstrain_1[k]
+        trial_state[14 + k, point] = backstrain_2[k]
+        avg_stress[k, point] = stress_vector[k] * point_weight
     for i in range(9):
-        ri = _voigt_idx(i // 3, i % 3)
+        voigt_row = _voigt_idx(i // 3, i % 3)
         for j in range(9):
-            rj = _voigt_idx(j // 3, j % 3)
-            tang81[t, 9 * i + j] = c[ri, rj]
-    sig = M(
-        s_out[0],
-        s_out[3],
-        s_out[4],
-        s_out[3],
-        s_out[1],
-        s_out[5],
-        s_out[4],
-        s_out[5],
-        s_out[2],
+            voigt_column = _voigt_idx(j // 3, j % 3)
+            full_tangent[point, 9 * i + j] = material_tangent[voigt_row, voigt_column]
+    stress_tensor = Tensor3D(
+        stress_vector[0],
+        stress_vector[3],
+        stress_vector[4],
+        stress_vector[3],
+        stress_vector[1],
+        stress_vector[5],
+        stress_vector[4],
+        stress_vector[5],
+        stress_vector[2],
     )
-    for a in range(width):
-        if cells[e, a] != 0:
-            wp.atomic_add(rhs, cells[e, a], -(sig * grad[e, q, a]) * wq)
+    for local_node in range(width):
+        if cells[element, local_node] != 0:
+            wp.atomic_add(
+                rhs,
+                cells[element, local_node],
+                -(stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+            )
 
 
 @wp.kernel
 def _per_eval_epicp(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    phases: ArrI,
-    phase_props: Arr2DD,
-    u: ArrV,
-    macro: M,
-    old_strain: Arr2DD,
-    old_state: Arr2DD,
-    trial_strain: Arr2DD,
-    trial_state: Arr2DD,
-    tang81: Arr2DD,
-    rhs: ArrV,
-    avg_stress: Arr2DD,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    phases: IndexArray,
+    phase_props: ScalarField,
+    displacement: VectorArray,
+    macro: Tensor3D,
+    old_strain: ScalarField,
+    old_state: ScalarField,
+    trial_strain: ScalarField,
+    trial_state: ScalarField,
+    full_tangent: ScalarField,
+    rhs: VectorArray,
+    avg_stress: ScalarField,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    ph = phases[e]
-    du = macro
-    for a in range(width):
-        du += wp.outer(u[cells[e, a]], grad[e, q, a])
-    en = vec6d(
-        du[0, 0],
-        du[1, 1],
-        du[2, 2],
-        du[0, 1] + du[1, 0],
-        du[0, 2] + du[2, 0],
-        du[1, 2] + du[2, 1],
+    point = quadrature * element_count + element
+    phase = phases[element]
+    displacement_gradient = macro
+    for local_node in range(width):
+        displacement_gradient += wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
+    strain_vector = VoigtVector(
+        displacement_gradient[0, 0],
+        displacement_gradient[1, 1],
+        displacement_gradient[2, 2],
+        displacement_gradient[0, 1] + displacement_gradient[1, 0],
+        displacement_gradient[0, 2] + displacement_gradient[2, 0],
+        displacement_gradient[1, 2] + displacement_gradient[2, 1],
     )
-    eo = vec6d(
-        old_strain[0, t],
-        old_strain[1, t],
-        old_strain[2, t],
-        old_strain[3, t],
-        old_strain[4, t],
-        old_strain[5, t],
+    previous_strain_vector = VoigtVector(
+        old_strain[0, point],
+        old_strain[1, point],
+        old_strain[2, point],
+        old_strain[3, point],
+        old_strain[4, point],
+        old_strain[5, point],
     )
-    ep0 = vec6d(
-        old_state[2, t],
-        old_state[3, t],
-        old_state[4, t],
-        old_state[5, t],
-        old_state[6, t],
-        old_state[7, t],
+    previous_plastic_strain = VoigtVector(
+        old_state[2, point],
+        old_state[3, point],
+        old_state[4, point],
+        old_state[5, point],
+        old_state[6, point],
+        old_state[7, point],
     )
-    zero = vec6d(D(0.0))
-    young = phase_props[ph, 0]
-    nu = phase_props[ph, 1]
-    bulk = young / (D(3.0) * (D(1.0) - D(2.0) * nu))
-    shear = young / (D(2.0) * (D(1.0) + nu))
-    s_out, p_new, ep_new, c, _w0, _w1, _w2, _w3 = epicp_3d_point(
-        en,
-        eo,
+    zero = VoigtVector(Float64(0.0))
+    young = phase_props[phase, 0]
+    nu = phase_props[phase, 1]
+    bulk = young / (Float64(3.0) * (Float64(1.0) - Float64(2.0) * nu))
+    shear = young / (Float64(2.0) * (Float64(1.0) + nu))
+    (
+        stress_vector,
+        equivalent_strain,
+        plastic_strain,
+        material_tangent,
+        _w0,
+        _w1,
+        _w2,
+        _w3,
+    ) = epicp_3d_point(
+        strain_vector,
+        previous_strain_vector,
         zero,
-        old_state[1, t],
-        ep0,
+        old_state[1, point],
+        previous_plastic_strain,
         bulk,
         shear,
-        phase_props[ph, 3],
-        phase_props[ph, 4],
-        phase_props[ph, 5] == D(0.5),
+        phase_props[phase, 3],
+        phase_props[phase, 4],
+        phase_props[phase, 5] == Float64(0.5),
     )
-    trial_state[1, t] = p_new
-    wq = weight[e, q]
+    trial_state[1, point] = equivalent_strain
+    point_weight = weight[element, quadrature]
     for k in range(6):
-        trial_strain[k, t] = en[k]
-        trial_state[2 + k, t] = ep_new[k]
-        avg_stress[k, t] = s_out[k] * wq
+        trial_strain[k, point] = strain_vector[k]
+        trial_state[2 + k, point] = plastic_strain[k]
+        avg_stress[k, point] = stress_vector[k] * point_weight
     for i in range(9):
-        ri = _voigt_idx(i // 3, i % 3)
+        voigt_row = _voigt_idx(i // 3, i % 3)
         for j in range(9):
-            rj = _voigt_idx(j // 3, j % 3)
-            tang81[t, 9 * i + j] = c[ri, rj]
-    sig = M(
-        s_out[0],
-        s_out[3],
-        s_out[4],
-        s_out[3],
-        s_out[1],
-        s_out[5],
-        s_out[4],
-        s_out[5],
-        s_out[2],
+            voigt_column = _voigt_idx(j // 3, j % 3)
+            full_tangent[point, 9 * i + j] = material_tangent[voigt_row, voigt_column]
+    stress_tensor = Tensor3D(
+        stress_vector[0],
+        stress_vector[3],
+        stress_vector[4],
+        stress_vector[3],
+        stress_vector[1],
+        stress_vector[5],
+        stress_vector[4],
+        stress_vector[5],
+        stress_vector[2],
     )
-    for a in range(width):
-        if cells[e, a] != 0:
-            wp.atomic_add(rhs, cells[e, a], -(sig * grad[e, q, a]) * wq)
+    for local_node in range(width):
+        if cells[element, local_node] != 0:
+            wp.atomic_add(
+                rhs,
+                cells[element, local_node],
+                -(stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+            )
 
 
 @wp.kernel
 def _per_eval_visco(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    phases: ArrI,
-    mat: Arr2DD,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    phases: IndexArray,
+    mat: ScalarField,
     zener: int,
-    dt: D,
-    u: ArrV,
-    macro: M,
-    ev_old: Arr2DM,
-    ev_new: Arr2DM,
-    acc_old: Arr2DD,
-    acc_new: Arr2DD,
-    prev_strain_m: ArrM,
-    prev_stress_m: ArrM,
-    trial_strain_m: ArrM,
-    trial_stress_m: ArrM,
-    work_old: Arr2DD,
-    work_new: Arr2DD,
-    rhs: ArrV,
-    avg_stress: Arr2DD,
+    dt: Float64,
+    displacement: VectorArray,
+    macro: Tensor3D,
+    ev_old: TensorField,
+    ev_new: TensorField,
+    acc_old: ScalarField,
+    acc_new: ScalarField,
+    prev_strain_m: TensorArray,
+    prev_stress_m: TensorArray,
+    trial_strain_m: TensorArray,
+    trial_stress_m: TensorArray,
+    work_old: ScalarField,
+    work_new: ScalarField,
+    rhs: VectorArray,
+    avg_stress: ScalarField,
     write_trial: int,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    du = macro
-    for a in range(width):
-        du += wp.outer(u[cells[e, a]], grad[e, q, a])
-    strain = (du + wp.transpose(du)) * D(0.5)
-    sig = visco_point_update(
-        t,
-        phases[e] * (ev_old.shape[1] + 1),
+    point = quadrature * element_count + element
+    displacement_gradient = macro
+    for local_node in range(width):
+        displacement_gradient += wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
+    strain = (displacement_gradient + wp.transpose(displacement_gradient)) * Float64(
+        0.5
+    )
+    stress_tensor = visco_point_update(
+        point,
+        phases[element] * (ev_old.shape[1] + 1),
         strain,
         mat,
         zener,
@@ -567,26 +656,30 @@ def _per_eval_visco(
         work_new,
         write_trial,
     )
-    wq = weight[e, q]
+    point_weight = weight[element, quadrature]
     if write_trial != 0:
-        trial_strain_m[t] = strain
-        trial_stress_m[t] = sig
-        avg_stress[0, t] = sig[0, 0] * wq
-        avg_stress[1, t] = sig[1, 1] * wq
-        avg_stress[2, t] = sig[2, 2] * wq
-        avg_stress[3, t] = sig[0, 1] * wq
-        avg_stress[4, t] = sig[0, 2] * wq
-        avg_stress[5, t] = sig[1, 2] * wq
-    for a in range(width):
-        if cells[e, a] != 0:
-            wp.atomic_add(rhs, cells[e, a], -(sig * grad[e, q, a]) * wq)
+        trial_strain_m[point] = strain
+        trial_stress_m[point] = stress_tensor
+        avg_stress[0, point] = stress_tensor[0, 0] * point_weight
+        avg_stress[1, point] = stress_tensor[1, 1] * point_weight
+        avg_stress[2, point] = stress_tensor[2, 2] * point_weight
+        avg_stress[3, point] = stress_tensor[0, 1] * point_weight
+        avg_stress[4, point] = stress_tensor[0, 2] * point_weight
+        avg_stress[5, point] = stress_tensor[1, 2] * point_weight
+    for local_node in range(width):
+        if cells[element, local_node] != 0:
+            wp.atomic_add(
+                rhs,
+                cells[element, local_node],
+                -(stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+            )
 
 
 @wp.kernel
-def _per_add_du(u: ArrV, du: ArrV, alpha: D):
-    i = wp.tid()
-    if i != 0:
-        u[i] = u[i] + du[i] * alpha
+def _per_add_du(displacement: VectorArray, correction: VectorArray, alpha: Float64):
+    node = wp.tid()
+    if node != 0:
+        displacement[node] = displacement[node] + correction[node] * alpha
 
 
 def _make_periodic_preconditioner(mesh: Any, n_per: int, a: Any, multigrid: bool):
@@ -618,87 +711,95 @@ def periodic_effective_stiffness(
         Bulk and shear moduli ``[K, G]`` per element.
     """
     c_per, n_per = periodic_mapping(mesh)
-    mat = np.ascontiguousarray(material, dtype=np.float64)
-    if mat.shape != (len(c_per), 2) or not np.all(np.isfinite(mat) & (mat > 0.0)):
+    moduli = np.ascontiguousarray(material, dtype=np.float64)
+    if moduli.shape != (len(c_per), 2) or not np.all(
+        np.isfinite(moduli) & (moduli > 0.0)
+    ):
         raise ValueError("expected positive (n_elements, 2) [K, G] moduli")
     ref_d, ref_w = _reference_rule(mesh.elm_type)
-    ne, width = c_per.shape
-    nq = len(ref_w)
+    element_count, width = c_per.shape
+    quadrature_count = len(ref_w)
 
     with wp.ScopedDevice(device):
         raw_cells = wp.array(
             np.ascontiguousarray(mesh.elements, dtype=np.int32), dtype=wp.int32
         )
-        xyz = wp.array(np.ascontiguousarray(mesh.nodes, dtype=np.float64), dtype=V)
-        grad = wp.empty((ne, nq, width), dtype=V)
-        weight = wp.empty((ne, nq), dtype=D)
-        bad = wp.zeros(1, dtype=wp.int32)
+        xyz = wp.array(
+            np.ascontiguousarray(mesh.nodes, dtype=np.float64), dtype=Vector3D
+        )
+        grad = wp.empty((element_count, quadrature_count, width), dtype=Vector3D)
+        weight = wp.empty((element_count, quadrature_count), dtype=Float64)
+        failure_flag = wp.zeros(1, dtype=wp.int32)
         wp.launch(
             _solid_geom,
-            (ne, nq),
+            (element_count, quadrature_count),
             inputs=[
                 raw_cells,
                 xyz,
-                wp.array(ref_d, dtype=D),
-                wp.array(ref_w, dtype=D),
+                wp.array(ref_d, dtype=Float64),
+                wp.array(ref_w, dtype=Float64),
                 grad,
                 weight,
-                bad,
+                failure_flag,
             ],
         )
-        if int(bad.numpy()[0]):
+        if int(failure_flag.numpy()[0]):
             raise ValueError("invalid 3D element orientation")
 
         cells = wp.array(c_per, dtype=wp.int32)
-        mat_d = wp.array(mat, dtype=D)
-        rows = wp.empty(ne * width * width, dtype=wp.int32)
+        mat_d = wp.array(moduli, dtype=Float64)
+        rows = wp.empty(element_count * width * width, dtype=wp.int32)
         cols = wp.empty_like(rows)
-        blocks = wp.empty(rows.size, dtype=M)
+        blocks = wp.empty(rows.size, dtype=Tensor3D)
         wp.launch(
             _per_blocks_iso,
-            (ne, width, width),
+            (element_count, width, width),
             inputs=[cells, grad, weight, mat_d, rows, cols, blocks],
         )
-        a = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
-        pre = _make_periodic_preconditioner(mesh, n_per, a, multigrid)
-        rhs = wp.zeros(n_per, dtype=V)
-        x = wp.zeros(n_per, dtype=V)
-        zero = wp.zeros(n_per, dtype=V)
-        s_gp = wp.zeros(ne * nq, dtype=M)
+        stiffness = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
+        preconditioner_op = _make_periodic_preconditioner(
+            mesh, n_per, stiffness, multigrid
+        )
+        rhs = wp.zeros(n_per, dtype=Vector3D)
+        solution = wp.zeros(n_per, dtype=Vector3D)
+        zero = wp.zeros(n_per, dtype=Vector3D)
+        point_stress = wp.zeros(element_count * quadrature_count, dtype=Tensor3D)
         cols_out = []
         for i, j in _IJ:
-            eps = np.zeros((3, 3), dtype=np.float64)
-            eps[i, j] = eps[j, i] = 1.0 if i == j else 0.5
-            macro = M(*eps.ravel())
+            macro_strain = np.zeros((3, 3), dtype=np.float64)
+            macro_strain[i, j] = macro_strain[j, i] = 1.0 if i == j else 0.5
+            macro = Tensor3D(*macro_strain.ravel())
             rhs.zero_()
             wp.launch(
                 _per_response_iso,
-                (ne, nq),
-                inputs=[cells, grad, weight, mat_d, zero, macro, rhs, s_gp],
+                (element_count, quadrature_count),
+                inputs=[cells, grad, weight, mat_d, zero, macro, rhs, point_stress],
             )
-            x.zero_()
-            res = cg(
-                a,
+            solution.zero_()
+            cg_result = cg(
+                stiffness,
                 rhs,
-                x,
-                M=pre,
+                solution,
+                M=preconditioner_op,
                 tol=1e-11,
                 maxiter=max(1000, 4 * n_per),
                 check_every=10,
             )
-            _, err, target = cast(tuple[int, float, float], res)
-            if not np.isfinite(err) or err > max(target, 1e-8):
-                raise RuntimeError(f"periodic linear CG failed: {err} > {target}")
+            _, residual_error, target = cast(tuple[int, float, float], cg_result)
+            if not np.isfinite(residual_error) or residual_error > max(target, 1e-8):
+                raise RuntimeError(
+                    f"periodic linear CG failed: {residual_error} > {target}"
+                )
             rhs.zero_()
             wp.launch(
                 _per_response_iso,
-                (ne, nq),
-                inputs=[cells, grad, weight, mat_d, x, macro, rhs, s_gp],
+                (element_count, quadrature_count),
+                inputs=[cells, grad, weight, mat_d, solution, macro, rhs, point_stress],
             )
             if float(np.linalg.norm(rhs.numpy())) > 1e-8:
                 raise RuntimeError("unbalanced periodic linear forces")
-            avg = s_gp.numpy().sum(axis=0)
-            cols_out.append([avg[r, k] for r, k in _IJ])
+            average_stress = point_stress.numpy().sum(axis=0)
+            cols_out.append([average_stress[r, k] for r, k in _IJ])
         return np.array(cols_out, dtype=np.float64).T
 
 
@@ -729,7 +830,7 @@ def periodic_rve_solve(
     if law_name not in ("NEOHC", "EPCHA", "EPICP", "ZENER_closed", "PRONK_closed"):
         raise ValueError(f"unsupported periodic law {law_name!r}")
     c_per, n_per = periodic_mapping(mesh)
-    ph = np.ascontiguousarray(phases, dtype=np.int32)
+    phase_ids = np.ascontiguousarray(phases, dtype=np.int32)
     props_arr = np.ascontiguousarray(phase_props, dtype=np.float64)
     if props_arr.ndim == 1:
         props_arr = props_arr[None, :]
@@ -746,110 +847,116 @@ def periodic_rve_solve(
         or np.any(props_arr[:, 4] < 0)
     ):
         raise ValueError("invalid isothermal EPICP properties or hardening exponent")
-    hist = np.ascontiguousarray(macro_history, dtype=np.float64)
-    if hist.ndim != 3 or hist.shape[1:] != (3, 3):
+    strain_history = np.ascontiguousarray(macro_history, dtype=np.float64)
+    if strain_history.ndim != 3 or strain_history.shape[1:] != (3, 3):
         raise ValueError("macro_history must have shape (n_steps, 3, 3)")
-    n_steps = len(hist)
+    n_steps = len(strain_history)
     step_dt = (1.0 / n_steps) if dt is None else float(dt)
 
     ref_d, ref_w = _reference_rule(mesh.elm_type)
-    ne, width = c_per.shape
-    nq = len(ref_w)
-    n_gp = ne * nq
+    element_count, width = c_per.shape
+    quadrature_count = len(ref_w)
+    n_gp = element_count * quadrature_count
 
     with wp.ScopedDevice(device):
         raw_cells = wp.array(
             np.ascontiguousarray(mesh.elements, dtype=np.int32), dtype=wp.int32
         )
-        xyz = wp.array(np.ascontiguousarray(mesh.nodes, dtype=np.float64), dtype=V)
-        grad = wp.empty((ne, nq, width), dtype=V)
-        weight = wp.empty((ne, nq), dtype=D)
-        bad = wp.zeros(1, dtype=wp.int32)
+        xyz = wp.array(
+            np.ascontiguousarray(mesh.nodes, dtype=np.float64), dtype=Vector3D
+        )
+        grad = wp.empty((element_count, quadrature_count, width), dtype=Vector3D)
+        weight = wp.empty((element_count, quadrature_count), dtype=Float64)
+        failure_flag = wp.zeros(1, dtype=wp.int32)
         wp.launch(
             _solid_geom,
-            (ne, nq),
+            (element_count, quadrature_count),
             inputs=[
                 raw_cells,
                 xyz,
-                wp.array(ref_d, dtype=D),
-                wp.array(ref_w, dtype=D),
+                wp.array(ref_d, dtype=Float64),
+                wp.array(ref_w, dtype=Float64),
                 grad,
                 weight,
-                bad,
+                failure_flag,
             ],
         )
-        if int(bad.numpy()[0]):
+        if int(failure_flag.numpy()[0]):
             raise ValueError("invalid 3D element orientation")
 
         cells = wp.array(c_per, dtype=wp.int32)
-        ph_d = wp.array(ph, dtype=wp.int32)
+        device_phases = wp.array(phase_ids, dtype=wp.int32)
         free_np = np.ones((n_per, 3), dtype=np.float64)
         free_np[0] = 0.0
-        free_d = wp.array(free_np, dtype=V)
-        rows = wp.empty(ne * width * width, dtype=wp.int32)
+        free_d = wp.array(free_np, dtype=Vector3D)
+        rows = wp.empty(element_count * width * width, dtype=wp.int32)
         cols = wp.empty_like(rows)
-        blocks = wp.empty(rows.size, dtype=M)
-        u = wp.zeros(n_per, dtype=V)
-        cand = wp.zeros(n_per, dtype=V)
-        du = wp.zeros(n_per, dtype=V)
-        rhs = wp.zeros(n_per, dtype=V)
-        avg_s = wp.zeros((6, n_gp), dtype=D)
+        blocks = wp.empty(rows.size, dtype=Tensor3D)
+        displacement = wp.zeros(n_per, dtype=Vector3D)
+        candidate = wp.zeros(n_per, dtype=Vector3D)
+        correction = wp.zeros(n_per, dtype=Vector3D)
+        rhs = wp.zeros(n_per, dtype=Vector3D)
+        avg_s = wp.zeros((6, n_gp), dtype=Float64)
         stress_history: list[np.ndarray] = []
         cg_iters_total = 0
 
         if law_name in ("ZENER_closed", "PRONK_closed"):
             zener = 1 if law_name == "ZENER_closed" else 0
-            mats, tans = zip(
+            materials, tangents = zip(
                 *(visco_coefficients(law_name, step_dt, row) for row in props_arr),
                 strict=True,
             )
-            nb = len(mats[0]) - 1
+            branch_count = len(materials[0]) - 1
             mat_stack = np.ascontiguousarray(
-                np.stack(mats).reshape(-1, 4), dtype=np.float64
+                np.stack(materials).reshape(-1, 4), dtype=np.float64
             )
-            tan_elem = np.ascontiguousarray(np.stack(tans)[ph], dtype=np.float64)
-            mat_d = wp.array(mat_stack, dtype=D)
+            tan_elem = np.ascontiguousarray(
+                np.stack(tangents)[phase_ids], dtype=np.float64
+            )
+            mat_d = wp.array(mat_stack, dtype=Float64)
             wp.launch(
                 _per_blocks_iso,
-                (ne, width, width),
+                (element_count, width, width),
                 inputs=[
                     cells,
                     grad,
                     weight,
-                    wp.array(tan_elem, dtype=D),
+                    wp.array(tan_elem, dtype=Float64),
                     rows,
                     cols,
                     blocks,
                 ],
             )
-            a = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
-            pre = _make_periodic_preconditioner(mesh, n_per, a, multigrid)
-            ev_old = wp.zeros((n_gp, nb), dtype=M)
-            ev_new = wp.zeros((n_gp, nb), dtype=M)
-            acc_old = wp.zeros((n_gp, nb), dtype=D)
-            acc_new = wp.zeros((n_gp, nb), dtype=D)
-            prev_e = wp.zeros(n_gp, dtype=M)
-            prev_s = wp.zeros(n_gp, dtype=M)
-            trial_e = wp.zeros(n_gp, dtype=M)
-            trial_s = wp.zeros(n_gp, dtype=M)
-            w_old = wp.zeros((4, n_gp), dtype=D)
-            w_new = wp.zeros((4, n_gp), dtype=D)
-            zero = wp.zeros(n_per, dtype=V)
+            stiffness = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
+            preconditioner_op = _make_periodic_preconditioner(
+                mesh, n_per, stiffness, multigrid
+            )
+            ev_old = wp.zeros((n_gp, branch_count), dtype=Tensor3D)
+            ev_new = wp.zeros((n_gp, branch_count), dtype=Tensor3D)
+            acc_old = wp.zeros((n_gp, branch_count), dtype=Float64)
+            acc_new = wp.zeros((n_gp, branch_count), dtype=Float64)
+            prev_e = wp.zeros(n_gp, dtype=Tensor3D)
+            prev_s = wp.zeros(n_gp, dtype=Tensor3D)
+            trial_e = wp.zeros(n_gp, dtype=Tensor3D)
+            trial_s = wp.zeros(n_gp, dtype=Tensor3D)
+            w_old = wp.zeros((4, n_gp), dtype=Float64)
+            w_new = wp.zeros((4, n_gp), dtype=Float64)
+            zero = wp.zeros(n_per, dtype=Vector3D)
 
-            for h_bar in hist:
-                macro = M(*h_bar.ravel())
+            for h_bar in strain_history:
+                macro = Tensor3D(*h_bar.ravel())
                 rhs.zero_()
                 wp.launch(
                     _per_eval_visco,
-                    (ne, nq),
+                    (element_count, quadrature_count),
                     inputs=[
                         cells,
                         grad,
                         weight,
-                        ph_d,
+                        device_phases,
                         mat_d,
                         zener,
-                        D(step_dt),
+                        Float64(step_dt),
                         zero,
                         macro,
                         ev_old,
@@ -867,33 +974,37 @@ def periodic_rve_solve(
                         0,
                     ],
                 )
-                u.zero_()
+                displacement.zero_()
                 res = cg(
-                    a,
+                    stiffness,
                     rhs,
-                    u,
-                    M=pre,
+                    displacement,
+                    M=preconditioner_op,
                     tol=1e-11,
                     maxiter=max(1000, 4 * n_per),
                     check_every=10,
                 )
-                it_cg, err, target = cast(tuple[int, float, float], res)
+                it_cg, residual_error, target = cast(tuple[int, float, float], res)
                 cg_iters_total += it_cg
-                if not np.isfinite(err) or err > max(target, 1e-8):
-                    raise RuntimeError(f"periodic visco CG failed: {err} > {target}")
+                if not np.isfinite(residual_error) or residual_error > max(
+                    target, 1e-8
+                ):
+                    raise RuntimeError(
+                        f"periodic visco CG failed: {residual_error} > {target}"
+                    )
                 rhs.zero_()
                 wp.launch(
                     _per_eval_visco,
-                    (ne, nq),
+                    (element_count, quadrature_count),
                     inputs=[
                         cells,
                         grad,
                         weight,
-                        ph_d,
+                        device_phases,
                         mat_d,
                         zener,
-                        D(step_dt),
-                        u,
+                        Float64(step_dt),
+                        displacement,
                         macro,
                         ev_old,
                         ev_new,
@@ -920,18 +1031,18 @@ def periodic_rve_solve(
                 stress_history.append(avg_s.numpy().sum(axis=1))
             return {
                 "macro_stress": np.stack(stress_history),
-                "fluctuation": u.numpy().T,
+                "fluctuation": displacement.numpy().T,
                 "cg_iterations": cg_iters_total,
             }
 
         # Nonlinear periodic Newton (NEOHC, EPCHA, EPICP)
-        props_d = wp.array(props_arr, dtype=D)
-        tang81 = wp.empty((n_gp, 81), dtype=D)
-        old_strain = wp.zeros((6, n_gp), dtype=D)
-        trial_strain = wp.zeros((6, n_gp), dtype=D)
+        props_d = wp.array(props_arr, dtype=Float64)
+        full_tangent = wp.empty((n_gp, 81), dtype=Float64)
+        old_strain = wp.zeros((6, n_gp), dtype=Float64)
+        trial_strain = wp.zeros((6, n_gp), dtype=Float64)
         n_state = 33 if law_name == "EPCHA" else 8
-        old_state = wp.zeros((n_state, n_gp), dtype=D)
-        trial_state = wp.zeros((n_state, n_gp), dtype=D)
+        old_state = wp.zeros((n_state, n_gp), dtype=Float64)
+        trial_state = wp.zeros((n_state, n_gp), dtype=Float64)
 
         pre_mg = (
             _make_periodic_preconditioner(mesh, n_per, None, True)
@@ -939,122 +1050,141 @@ def periodic_rve_solve(
             else None
         )
 
-        for h_bar in hist:
-            macro = M(*h_bar.ravel())
+        for h_bar in strain_history:
+            macro = Tensor3D(*h_bar.ravel())
             best = float("inf")
             alpha = 1.0
             has_step = False
             converged = False
-            for it in range(max_subiter + 1):
+            for iteration in range(max_subiter + 1):
                 rhs.zero_()
-                bad.zero_()
+                failure_flag.zero_()
                 if law_name == "NEOHC":
                     wp.launch(
                         _per_eval_neohc,
-                        (ne, nq),
+                        (element_count, quadrature_count),
                         inputs=[
                             cells,
                             grad,
                             weight,
-                            ph_d,
+                            device_phases,
                             props_d,
-                            u,
+                            displacement,
                             macro,
-                            tang81,
+                            full_tangent,
                             rhs,
                             avg_s,
-                            bad,
+                            failure_flag,
                         ],
                     )
                 elif law_name == "EPCHA":
                     wp.launch(
                         _per_eval_epcha,
-                        (ne, nq),
+                        (element_count, quadrature_count),
                         inputs=[
                             cells,
                             grad,
                             weight,
-                            ph_d,
+                            device_phases,
                             props_d,
-                            u,
+                            displacement,
                             macro,
                             old_strain,
                             old_state,
                             trial_strain,
                             trial_state,
-                            tang81,
+                            full_tangent,
                             rhs,
                             avg_s,
-                            bad,
+                            failure_flag,
                         ],
                     )
                 else:
                     wp.launch(
                         _per_eval_epicp,
-                        (ne, nq),
+                        (element_count, quadrature_count),
                         inputs=[
                             cells,
                             grad,
                             weight,
-                            ph_d,
+                            device_phases,
                             props_d,
-                            u,
+                            displacement,
                             macro,
                             old_strain,
                             old_state,
                             trial_strain,
                             trial_state,
-                            tang81,
+                            full_tangent,
                             rhs,
                             avg_s,
                         ],
                     )
                 norm = float(np.linalg.norm(rhs.numpy()))
-                is_bad = int(bad.numpy()[0]) != 0 or not np.isfinite(norm)
+                is_bad = int(failure_flag.numpy()[0]) != 0 or not np.isfinite(norm)
                 if is_bad or (has_step and norm > best * 1.05):
                     if not has_step or alpha <= 2**-10:
                         raise RuntimeError(
                             f"periodic Newton failed to converge: norm={norm}"
                         )
                     alpha *= 0.5
-                    wp.copy(u, cand)
-                    wp.launch(_per_add_du, n_per, inputs=[u, du, D(alpha)])
+                    wp.copy(displacement, candidate)
+                    wp.launch(
+                        _per_add_du,
+                        n_per,
+                        inputs=[displacement, correction, Float64(alpha)],
+                    )
                     continue
                 if norm <= tol_nr * max(
                     float(np.linalg.norm(avg_s.numpy().sum(axis=1))), 1.0
                 ):
                     converged = True
                     break
-                if it == max_subiter:
+                if iteration == max_subiter:
                     break
                 best = norm
                 wp.launch(
                     _solid_assemble_general,
-                    (ne, width, width),
-                    inputs=[cells, grad, weight, free_d, tang81, rows, cols, blocks],
+                    (element_count, width, width),
+                    inputs=[
+                        cells,
+                        grad,
+                        weight,
+                        free_d,
+                        full_tangent,
+                        rows,
+                        cols,
+                        blocks,
+                    ],
                 )
-                a = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
-                pre = pre_mg if pre_mg is not None else preconditioner(a, "diag")
-                du.zero_()
+                stiffness = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
+                preconditioner_op = (
+                    pre_mg if pre_mg is not None else preconditioner(stiffness, "diag")
+                )
+                correction.zero_()
                 res = cg(
-                    a,
+                    stiffness,
                     rhs,
-                    du,
-                    M=pre,
+                    correction,
+                    M=preconditioner_op,
                     tol=1e-10,
                     maxiter=max(1000, 4 * n_per),
                     check_every=10,
                 )
-                it_cg, err, target = cast(tuple[int, float, float], res)
+                it_cg, residual_error, target = cast(tuple[int, float, float], res)
                 cg_iters_total += it_cg
-                if not np.isfinite(err) or err > max(target, 1e-7):
+                if not np.isfinite(residual_error) or residual_error > max(
+                    target, 1e-7
+                ):
                     raise RuntimeError(
-                        f"periodic nonlinear CG failed: {err} > {target}"
+                        f"periodic nonlinear CG failed: {residual_error} > {target}"
                     )
-                wp.copy(cand, u)
+                wp.copy(candidate, displacement)
                 alpha = 1.0
                 has_step = True
-                wp.launch(_per_add_du, n_per, inputs=[u, du, D(1.0)])
+                wp.launch(
+                    _per_add_du, n_per, inputs=[displacement, correction, Float64(1.0)]
+                )
             if not converged:
                 raise RuntimeError(f"periodic Newton exceeded {max_subiter} iterations")
             if law_name in ("EPCHA", "EPICP"):
@@ -1064,6 +1194,6 @@ def periodic_rve_solve(
 
         return {
             "macro_stress": np.stack(stress_history),
-            "fluctuation": u.numpy().T,
+            "fluctuation": displacement.numpy().T,
             "cg_iterations": cg_iters_total,
         }

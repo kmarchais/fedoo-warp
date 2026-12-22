@@ -6,126 +6,146 @@ import numpy as np
 import warp as wp
 from warp.optim.linear import LinearOperator
 
-D = wp.float64
+Float64 = wp.float64
 
 if TYPE_CHECKING:
-    V = Any
+    VectorArray = Any
 else:
-    V = wp.array[wp.vec3d]
+    VectorArray = wp.array[wp.vec3d]
 
 
 @wp.kernel
-def _restrict(m: int, fine: V, coarse: V):
+def _restrict(coarse_side: int, fine: VectorArray, coarse: VectorArray):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    n = 2 * m - 1
-    x = 2 * (i % m)
-    y = 2 * ((i // m) % m)
-    z = 2 * (i // (m * m))
-    val = wp.vec3d()
+    fine_side = 2 * coarse_side - 1
+    x = 2 * (i % coarse_side)
+    y = 2 * ((i // coarse_side) % coarse_side)
+    z = 2 * (i // (coarse_side * coarse_side))
+    weighted_sum = wp.vec3d()
     for k in range(27):
-        a = k % 3 - 1
-        b = (k // 3) % 3 - 1
-        c = k // 9 - 1
+        offset_x = k % 3 - 1
+        offset_y = (k // 3) % 3 - 1
+        offset_z = k // 9 - 1
         if (
-            x + a >= 0
-            and x + a < n
-            and y + b >= 0
-            and y + b < n
-            and z + c >= 0
-            and z + c < n
+            x + offset_x >= 0
+            and x + offset_x < fine_side
+            and y + offset_y >= 0
+            and y + offset_y < fine_side
+            and z + offset_z >= 0
+            and z + offset_z < fine_side
         ):
-            w = (2 - wp.abs(a)) * (2 - wp.abs(b)) * (2 - wp.abs(c))
-            val += fine[x + a + n * (y + b + n * (z + c))] * (D(w) * D(0.125))
-    coarse[i] = val
+            weight = (
+                (2 - wp.abs(offset_x)) * (2 - wp.abs(offset_y)) * (2 - wp.abs(offset_z))
+            )
+            weighted_sum += fine[
+                x + offset_x + fine_side * (y + offset_y + fine_side * (z + offset_z))
+            ] * (Float64(weight) * Float64(0.125))
+    coarse[i] = weighted_sum
 
 
 @wp.kernel
-def _add(n: int, mask: V, rhs: V, coarse: V, dst: V, last: int):
+def _add(
+    fine_side: int,
+    mask: VectorArray,
+    rhs: VectorArray,
+    coarse: VectorArray,
+    dst: VectorArray,
+    last: int,
+):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    s = wp.cw_mul(rhs[i], mask[i])
+    correction = wp.cw_mul(rhs[i], mask[i])
     if not last:
-        m = (n + 1) // 2
-        x = i % n
-        y = (i // n) % n
-        z = i // (n * n)
-        base = x // 2 + m * (y // 2 + m * (z // 2))
+        coarse_side = (fine_side + 1) // 2
+        x = i % fine_side
+        y = (i // fine_side) % fine_side
+        z = i // (fine_side * fine_side)
+        base = x // 2 + coarse_side * (y // 2 + coarse_side * (z // 2))
         dx = x % 2
-        dy = (y % 2) * m
-        dz = (z % 2) * m * m
-        val = (
+        dy = (y % 2) * coarse_side
+        dz = (z % 2) * coarse_side * coarse_side
+        coarse_sum = (
             coarse[base]
             + coarse[base + dx]
             + coarse[base + dy]
             + coarse[base + dx + dy]
         )
         base += dz
-        val += (
+        coarse_sum += (
             coarse[base]
             + coarse[base + dx]
             + coarse[base + dy]
             + coarse[base + dx + dy]
         )
         # Trilinear prolongation times h_f / h_c in three dimensions.
-        s += D(0.0625) * val
-    dst[i] = s
+        correction += Float64(0.0625) * coarse_sum
+    dst[i] = correction
 
 
 @wp.kernel
-def _project(z: V, free: V):
+def _project(z: VectorArray, free: VectorArray):
     i = int(wp.tid())  # ty: ignore[invalid-argument-type]
     z[i] = wp.cw_mul(z[i], free[i])
 
 
 def grid_side(nodes):
-    n = round(len(nodes) ** (1 / 3))
-    if n < 9 or n % 2 == 0 or n**3 != len(nodes):
+    side = round(len(nodes) ** (1 / 3))
+    if side < 9 or side % 2 == 0 or side**3 != len(nodes):
         return 0
     span = np.ptp(nodes, axis=0)
     if span.min() <= 0 or span.max() > 2 * span.min():
         return 0
-    loc = (nodes - nodes.min(axis=0)) * ((n - 1) / span)
-    ids = np.arange(len(nodes))
+    coordinates = (nodes - nodes.min(axis=0)) * ((side - 1) / span)
+    node_ids = np.arange(len(nodes))
     if not np.allclose(
-        loc,
-        np.column_stack([ids % n, ids // n % n, ids // (n * n)]),
+        coordinates,
+        np.column_stack(
+            [node_ids % side, node_ids // side % side, node_ids // (side * side)]
+        ),
         rtol=0,
         atol=1.0e-8,
     ):
         return 0
-    return n
+    return side
 
 
 def solid_bpx(n, free, free_host):
     levels = []
-    m = n
+    level_side = n
     while True:
-        stride = (n - 1) // (m - 1)
-        w = free_host.reshape(n, n, n, 3)[::stride, ::stride, ::stride].copy()
+        stride = (n - 1) // (level_side - 1)
+        level_mask = free_host.reshape(n, n, n, 3)[::stride, ::stride, ::stride].copy()
         # Boundary basis functions have half as much support per exposed face.
-        w[[0, -1]] *= 2.0
-        w[:, [0, -1]] *= 2.0
-        w[:, :, [0, -1]] *= 2.0
-        weights = wp.array(w.reshape(-1, 3), dtype=wp.vec3d)
-        levels.append((m, wp.empty(m**3, dtype=wp.vec3d), weights))
-        if m <= 3 or m % 2 == 0:
+        level_mask[[0, -1]] *= 2.0
+        level_mask[:, [0, -1]] *= 2.0
+        level_mask[:, :, [0, -1]] *= 2.0
+        weights = wp.array(level_mask.reshape(-1, 3), dtype=wp.vec3d)
+        levels.append((level_side, wp.empty(level_side**3, dtype=wp.vec3d), weights))
+        if level_side <= 3 or level_side % 2 == 0:
             break
-        m = (m + 1) // 2
+        level_side = (level_side + 1) // 2
 
     def apply(x, y, z, alpha, beta):
         if alpha != 1 or beta != 0:
             raise ValueError("BPX is a PCG preconditioner")
         fine = x
-        for m, v, _ in levels[1:]:
-            wp.launch(_restrict, m**3, inputs=[m, fine, v])
-            fine = v
-        for m, v, w in reversed(levels):
-            dst = z if m == n else v
+        for level_side, level_vector, _ in levels[1:]:
+            wp.launch(_restrict, level_side**3, inputs=[level_side, fine, level_vector])
+            fine = level_vector
+        for level_side, level_vector, level_mask in reversed(levels):
+            dst = z if level_side == n else level_vector
             wp.launch(
                 _add,
-                m**3,
-                inputs=[m, w, x if m == n else v, fine, dst, int(m == levels[-1][0])],
+                level_side**3,
+                inputs=[
+                    level_side,
+                    level_mask,
+                    x if level_side == n else level_vector,
+                    fine,
+                    dst,
+                    int(level_side == levels[-1][0]),
+                ],
             )
             fine = dst
         wp.launch(_project, n**3, inputs=[z, free])
 
-    return LinearOperator((3 * n**3, 3 * n**3), D, wp.get_device(), apply)
+    return LinearOperator((3 * n**3, 3 * n**3), Float64, wp.get_device(), apply)

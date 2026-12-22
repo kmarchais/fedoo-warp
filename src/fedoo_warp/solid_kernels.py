@@ -10,8 +10,8 @@ from simcoon_warp.chaboche import (
     _epcha_primal,
     epcha_consistent_tangent,
     epcha_work_increments,
-    vec6d,
 )
+from simcoon_warp.chaboche import vec6d as VoigtVector
 from simcoon_warp.hyperelastic import (
     hencky_log_strain,
     neohc_cauchy_and_pk1,
@@ -28,26 +28,38 @@ from warp.sparse import bsr_from_triplets
 
 from .solid_grid import grid_side, solid_bpx
 
-D: Any = wp.float64
-V: Any = wp.vec3d
-M: Any = wp.mat33d
-I3: Any = wp.constant(
-    M(D(1.0), D(0.0), D(0.0), D(0.0), D(1.0), D(0.0), D(0.0), D(0.0), D(1.0))
+Float64: Any = wp.float64
+Vector3D: Any = wp.vec3d
+Tensor3D: Any = wp.mat33d
+IDENTITY: Any = wp.constant(
+    Tensor3D(
+        Float64(1.0),
+        Float64(0.0),
+        Float64(0.0),
+        Float64(0.0),
+        Float64(1.0),
+        Float64(0.0),
+        Float64(0.0),
+        Float64(0.0),
+        Float64(1.0),
+    )
 )
 _BUCKETS = 256
 
 if TYPE_CHECKING:
-    ArrI = Arr2DI = ArrD = Arr2DD = Arr3DD = ArrV = ArrM = Arr2DM = Arr3DV = Any
+    IndexArray = IndexField = ScalarArray = ScalarField = ScalarField3D = (
+        VectorArray
+    ) = TensorArray = TensorField = VectorField3D = Any
 else:
-    ArrI = wp.array[wp.int32]
-    Arr2DI = wp.array2d[wp.int32]
-    ArrD = wp.array[D]
-    Arr2DD = wp.array2d[D]
-    Arr3DD = wp.array3d[D]
-    ArrV = wp.array[V]
-    ArrM = wp.array[M]
-    Arr2DM = wp.array2d[M]
-    Arr3DV = wp.array3d[V]
+    IndexArray = wp.array[wp.int32]
+    IndexField = wp.array2d[wp.int32]
+    ScalarArray = wp.array[Float64]
+    ScalarField = wp.array2d[Float64]
+    ScalarField3D = wp.array3d[Float64]
+    VectorArray = wp.array[Vector3D]
+    TensorArray = wp.array[Tensor3D]
+    TensorField = wp.array2d[Tensor3D]
+    VectorField3D = wp.array3d[Vector3D]
 
 
 @wp.func
@@ -57,380 +69,448 @@ def _voigt_idx(i: int, j: int) -> int:
 
 @wp.kernel
 def _solid_geom(
-    cells: Arr2DI,
-    xyz: ArrV,
-    ref_d: Arr3DD,
-    ref_w: ArrD,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    bad: ArrI,
+    cells: IndexField,
+    xyz: VectorArray,
+    reference_gradients: ScalarField3D,
+    reference_weights: ScalarArray,
+    grad: VectorField3D,
+    weight: ScalarField,
+    failure_flag: IndexArray,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     width = cells.shape[1]
-    j = M()
-    for a in range(width):
-        p = xyz[cells[e, a]]
-        d0 = ref_d[q, 0, a]
-        d1 = ref_d[q, 1, a]
-        d2 = ref_d[q, 2, a]
-        j[0, 0] = j[0, 0] + d0 * p[0]
-        j[0, 1] = j[0, 1] + d0 * p[1]
-        j[0, 2] = j[0, 2] + d0 * p[2]
-        j[1, 0] = j[1, 0] + d1 * p[0]
-        j[1, 1] = j[1, 1] + d1 * p[1]
-        j[1, 2] = j[1, 2] + d1 * p[2]
-        j[2, 0] = j[2, 0] + d2 * p[0]
-        j[2, 1] = j[2, 1] + d2 * p[1]
-        j[2, 2] = j[2, 2] + d2 * p[2]
-    det = wp.determinant(j)
-    if not (det > D(0.0)):
-        wp.atomic_max(bad, 0, 1)
+    jacobian = Tensor3D()
+    for local_node in range(width):
+        position = xyz[cells[element, local_node]]
+        d0 = reference_gradients[quadrature, 0, local_node]
+        d1 = reference_gradients[quadrature, 1, local_node]
+        d2 = reference_gradients[quadrature, 2, local_node]
+        jacobian[0, 0] = jacobian[0, 0] + d0 * position[0]
+        jacobian[0, 1] = jacobian[0, 1] + d0 * position[1]
+        jacobian[0, 2] = jacobian[0, 2] + d0 * position[2]
+        jacobian[1, 0] = jacobian[1, 0] + d1 * position[0]
+        jacobian[1, 1] = jacobian[1, 1] + d1 * position[1]
+        jacobian[1, 2] = jacobian[1, 2] + d1 * position[2]
+        jacobian[2, 0] = jacobian[2, 0] + d2 * position[0]
+        jacobian[2, 1] = jacobian[2, 1] + d2 * position[1]
+        jacobian[2, 2] = jacobian[2, 2] + d2 * position[2]
+    determinant = wp.determinant(jacobian)
+    if not (determinant > Float64(0.0)):
+        wp.atomic_max(failure_flag, 0, 1)
         return
-    inv_j = wp.inverse(j)
-    weight[e, q] = ref_w[q] * det
-    for a in range(width):
-        d0 = ref_d[q, 0, a]
-        d1 = ref_d[q, 1, a]
-        d2 = ref_d[q, 2, a]
+    inv_j = wp.inverse(jacobian)
+    weight[element, quadrature] = reference_weights[quadrature] * determinant
+    for local_node in range(width):
+        d0 = reference_gradients[quadrature, 0, local_node]
+        d1 = reference_gradients[quadrature, 1, local_node]
+        d2 = reference_gradients[quadrature, 2, local_node]
         g0 = inv_j[0, 0] * d0 + inv_j[0, 1] * d1 + inv_j[0, 2] * d2  # ty: ignore[not-subscriptable]
         g1 = inv_j[1, 0] * d0 + inv_j[1, 1] * d1 + inv_j[1, 2] * d2  # ty: ignore[not-subscriptable]
         g2 = inv_j[2, 0] * d0 + inv_j[2, 1] * d1 + inv_j[2, 2] * d2  # ty: ignore[not-subscriptable]
-        grad[e, q, a] = V(g0, g1, g2)
+        grad[element, quadrature, local_node] = Vector3D(g0, g1, g2)
 
 
 @wp.kernel
 def _solid_assemble_general(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    free: ArrV,
-    tang81: Arr2DD,
-    rows: ArrI,
-    cols: ArrI,
-    blocks: ArrM,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    free: VectorArray,
+    full_tangent: ScalarField,
+    rows: IndexArray,
+    cols: IndexArray,
+    blocks: TensorArray,
 ):
     """Assemble BSR 3x3 blocks from 81-entry 4th-order GP tangents (q*ne + e)."""
-    e, a, b = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, local_row, local_column = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    nq = weight.shape[1]
-    i = cells[e, a]
-    j = cells[e, b]
-    idx = (e * width + a) * width + b
-    rows[idx] = i
-    cols[idx] = j
-    fi = free[i]
-    fj = free[j]
-    blk = M()
-    for q in range(nq):
-        t = q * ne + e
-        wq = weight[e, q]
-        gx = grad[e, q, a]
-        gy = grad[e, q, b]
-        for r in range(3):
-            if fi[r] == D(0.0):
+    quadrature_count = weight.shape[1]
+    row_node = cells[element, local_row]
+    column_node = cells[element, local_column]
+    block_index = (element * width + local_row) * width + local_column
+    rows[block_index] = row_node
+    cols[block_index] = column_node
+    row_mask = free[row_node]
+    column_mask = free[column_node]
+    block = Tensor3D()
+    for quadrature in range(quadrature_count):
+        point = quadrature * element_count + element
+        point_weight = weight[element, quadrature]
+        row_gradient = grad[element, quadrature, local_row]
+        column_gradient = grad[element, quadrature, local_column]
+        for row in range(3):
+            if row_mask[row] == Float64(0.0):
                 continue
-            for s in range(3):
-                if fj[s] == D(0.0):
+            for column in range(3):
+                if column_mask[column] == Float64(0.0):
                     continue
-                acc = D(0.0)
+                entry = Float64(0.0)
                 for k in range(3):
-                    row9 = 3 * r + k
+                    row9 = 3 * row + k
                     for l in range(3):
-                        col9 = 3 * s + l
-                        acc += gx[k] * tang81[t, 9 * row9 + col9] * gy[l]
-                blk[r, s] = blk[r, s] + wq * acc
-    if i == j and a == b:
-        for r in range(3):
-            if fi[r] == D(0.0):
-                blk[r, r] = D(1.0)
-    blocks[idx] = blk
+                        col9 = 3 * column + l
+                        entry += (
+                            row_gradient[k]
+                            * full_tangent[point, 9 * row9 + col9]
+                            * column_gradient[l]
+                        )
+                block[row, column] = block[row, column] + point_weight * entry
+    if row_node == column_node and local_row == local_column:
+        for row in range(3):
+            if row_mask[row] == Float64(0.0):
+                block[row, row] = Float64(1.0)
+    blocks[block_index] = block
 
 
 @wp.kernel
 def _solid_assemble_isotropic(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    free: ArrV,
-    bulk: D,
-    shear: D,
-    rows: ArrI,
-    cols: ArrI,
-    blocks: ArrM,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    free: VectorArray,
+    bulk: Float64,
+    shear: Float64,
+    rows: IndexArray,
+    cols: IndexArray,
+    blocks: TensorArray,
 ):
-    e, a, b = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element, local_row, local_column = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     width = cells.shape[1]
-    nq = weight.shape[1]
-    i = cells[e, a]
-    j = cells[e, b]
-    idx = (e * width + a) * width + b
-    rows[idx] = i
-    cols[idx] = j
-    fi = free[i]
-    fj = free[j]
-    lam = bulk - D(2.0) * shear / D(3.0)
-    blk = M()
-    for q in range(nq):
-        wq = weight[e, q]
-        gx = grad[e, q, a]
-        gy = grad[e, q, b]
-        dot_xy = wp.dot(gx, gy)
-        for r in range(3):
-            if fi[r] == D(0.0):
+    quadrature_count = weight.shape[1]
+    row_node = cells[element, local_row]
+    column_node = cells[element, local_column]
+    block_index = (element * width + local_row) * width + local_column
+    rows[block_index] = row_node
+    cols[block_index] = column_node
+    row_mask = free[row_node]
+    column_mask = free[column_node]
+    lame_lambda = bulk - Float64(2.0) * shear / Float64(3.0)
+    block = Tensor3D()
+    for quadrature in range(quadrature_count):
+        point_weight = weight[element, quadrature]
+        row_gradient = grad[element, quadrature, local_row]
+        column_gradient = grad[element, quadrature, local_column]
+        dot_xy = wp.dot(row_gradient, column_gradient)
+        for row in range(3):
+            if row_mask[row] == Float64(0.0):
                 continue
-            for s in range(3):
-                if fj[s] == D(0.0):
+            for column in range(3):
+                if column_mask[column] == Float64(0.0):
                     continue
-                val = lam * gx[r] * gy[s] + shear * (
-                    gx[s] * gy[r] + (dot_xy if r == s else D(0.0))
+                val = lame_lambda * row_gradient[row] * column_gradient[
+                    column
+                ] + shear * (
+                    row_gradient[column] * column_gradient[row]
+                    + (dot_xy if row == column else Float64(0.0))
                 )
-                blk[r, s] = blk[r, s] + wq * val
-    if i == j and a == b:
-        for r in range(3):
-            if fi[r] == D(0.0):
-                blk[r, r] = D(1.0)
-    blocks[idx] = blk
+                block[row, column] = block[row, column] + point_weight * val
+    if row_node == column_node and local_row == local_column:
+        for row in range(3):
+            if row_mask[row] == Float64(0.0):
+                block[row, row] = Float64(1.0)
+    blocks[block_index] = block
 
 
 @wp.kernel
 def _solid_bc_rhs(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    free: ArrV,
-    tang81: Arr2DD,
-    du_bc: ArrV,
-    rhs: ArrV,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    free: VectorArray,
+    full_tangent: ScalarField,
+    du_bc: VectorArray,
+    rhs: VectorArray,
 ):
     """Subtract K_fc * du_bc from rhs on free DOFs for clean initial prediction."""
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    wq = weight[e, q]
+    point = quadrature * element_count + element
+    point_weight = weight[element, quadrature]
     # Compute dF = sum_b du_bc[b] outer grad[b]
-    df = M()
+    gradient_increment = Tensor3D()
     any_nz = wp.int32(0)  # Mutable loop flag in Warp codegen.
     for b in range(width):
-        ub = du_bc[cells[e, b]]
-        if ub[0] != D(0.0) or ub[1] != D(0.0) or ub[2] != D(0.0):
+        prescribed_increment = du_bc[cells[element, b]]
+        if (
+            prescribed_increment[0] != Float64(0.0)
+            or prescribed_increment[1] != Float64(0.0)
+            or prescribed_increment[2] != Float64(0.0)
+        ):
             any_nz = 1
-            gb = grad[e, q, b]
+            column_gradient = grad[element, quadrature, b]
             for s in range(3):
                 for l in range(3):
-                    df[s, l] = df[s, l] + ub[s] * gb[l]
+                    gradient_increment[s, l] = (
+                        gradient_increment[s, l]
+                        + prescribed_increment[s] * column_gradient[l]
+                    )
     if any_nz == 0:
         return
     # dP_{r,k} = sum_{s,l} tang81[t, 9*(3r+k) + 3s+l] * df[s,l]
-    dp = M()
+    stress_increment = Tensor3D()
     for r in range(3):
         for k in range(3):
             row9 = 3 * r + k
-            acc = D(0.0)
+            acc = Float64(0.0)
             for s in range(3):
                 for l in range(3):
-                    acc += tang81[t, 9 * row9 + 3 * s + l] * df[s, l]
-            dp[r, k] = acc
+                    acc += (
+                        full_tangent[point, 9 * row9 + 3 * s + l]
+                        * gradient_increment[s, l]
+                    )
+            stress_increment[r, k] = acc
     for a in range(width):
-        i = cells[e, a]
-        fi = free[i]
-        ga = grad[e, q, a]
-        f_loc = dp * ga
-        out = V(
-            -wq * fi[0] * f_loc[0],
-            -wq * fi[1] * f_loc[1],
-            -wq * fi[2] * f_loc[2],
+        i = cells[element, a]
+        free_mask = free[i]
+        row_gradient = grad[element, quadrature, a]
+        f_loc = stress_increment * row_gradient
+        out = Vector3D(
+            -point_weight * free_mask[0] * f_loc[0],
+            -point_weight * free_mask[1] * f_loc[1],
+            -point_weight * free_mask[2] * f_loc[2],
         )
         wp.atomic_add(rhs, i, out)
 
 
 @wp.kernel
 def _solid_bc_rhs_iso(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    free: ArrV,
-    bulk: D,
-    shear: D,
-    du_bc: ArrV,
-    rhs: ArrV,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    free: VectorArray,
+    bulk: Float64,
+    shear: Float64,
+    du_bc: VectorArray,
+    rhs: VectorArray,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     width = cells.shape[1]
-    wq = weight[e, q]
-    du = M()
+    point_weight = weight[element, quadrature]
+    displacement_gradient = Tensor3D()
     any_nz = wp.int32(0)  # Mutable loop flag in Warp codegen.
     for b in range(width):
-        ub = du_bc[cells[e, b]]
-        if ub[0] != D(0.0) or ub[1] != D(0.0) or ub[2] != D(0.0):
+        prescribed_increment = du_bc[cells[element, b]]
+        if (
+            prescribed_increment[0] != Float64(0.0)
+            or prescribed_increment[1] != Float64(0.0)
+            or prescribed_increment[2] != Float64(0.0)
+        ):
             any_nz = 1
-            du += wp.outer(ub, grad[e, q, b])
+            displacement_gradient += wp.outer(
+                prescribed_increment, grad[element, quadrature, b]
+            )
     if any_nz == 0:
         return
-    strain = (du + wp.transpose(du)) * D(0.5)
+    strain = (displacement_gradient + wp.transpose(displacement_gradient)) * Float64(
+        0.5
+    )
     dsigma = isotropic_3d(strain, bulk, shear)
     for a in range(width):
-        i = cells[e, a]
-        fi = free[i]
-        f_loc = dsigma * grad[e, q, a]
-        out = V(
-            -wq * fi[0] * f_loc[0],
-            -wq * fi[1] * f_loc[1],
-            -wq * fi[2] * f_loc[2],
+        i = cells[element, a]
+        free_mask = free[i]
+        f_loc = dsigma * grad[element, quadrature, a]
+        out = Vector3D(
+            -point_weight * free_mask[0] * f_loc[0],
+            -point_weight * free_mask[1] * f_loc[1],
+            -point_weight * free_mask[2] * f_loc[2],
         )
         wp.atomic_add(rhs, i, out)
 
 
 @wp.kernel
 def _solid_eval_neohc(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    u: ArrV,
-    mu0: D,
-    kappa: D,
-    old_f: ArrM,
-    old_strain: Arr2DD,
-    old_work: Arr2DD,
-    trial_f: ArrM,
-    trial_strain: Arr2DD,
-    trial_stress: Arr2DD,
-    trial_work: Arr2DD,
-    tang81: Arr2DD,
-    fint: ArrV,
-    bad: ArrI,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    displacement: VectorArray,
+    shear_modulus: Float64,
+    bulk_modulus: Float64,
+    old_f: TensorArray,
+    old_strain: ScalarField,
+    old_work: ScalarField,
+    trial_f: TensorArray,
+    trial_strain: ScalarField,
+    trial_stress: ScalarField,
+    trial_work: ScalarField,
+    full_tangent: ScalarField,
+    internal_force: VectorArray,
+    failure_flag: IndexArray,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    F = I3
-    for a in range(width):
-        F += wp.outer(u[cells[e, a]], grad[e, q, a])
-    ok, cauchy, pk1, invT, J, mu, v, tr = neohc_cauchy_and_pk1(mu0, kappa, F)
+    point = quadrature * element_count + element
+    deformation_gradient = IDENTITY
+    for local_node in range(width):
+        deformation_gradient += wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
+    (
+        ok,
+        cauchy,
+        pk1,
+        inverse_transpose,
+        jacobian,
+        scaled_shear,
+        volumetric_stress,
+        trace,
+    ) = neohc_cauchy_and_pk1(shear_modulus, bulk_modulus, deformation_gradient)
     if ok == 0:
-        wp.atomic_max(bad, 0, 1)
+        wp.atomic_max(failure_flag, 0, 1)
         return
-    e_new = hencky_log_strain(F)
-    de = vec6d(
-        e_new[0] - old_strain[0, t],
-        e_new[1] - old_strain[1, t],
-        e_new[2] - old_strain[2, t],
-        e_new[3] - old_strain[3, t],
-        e_new[4] - old_strain[4, t],
-        e_new[5] - old_strain[5, t],
+    e_new = hencky_log_strain(deformation_gradient)
+    strain_increment = VoigtVector(
+        e_new[0] - old_strain[0, point],
+        e_new[1] - old_strain[1, point],
+        e_new[2] - old_strain[2, point],
+        e_new[3] - old_strain[3, point],
+        e_new[4] - old_strain[4, point],
+        e_new[5] - old_strain[5, point],
     )
-    dw = neohc_work_increment(mu0, kappa, F, old_f[t], de)
-    trial_f[t] = F
+    work_increment = neohc_work_increment(
+        shear_modulus,
+        bulk_modulus,
+        deformation_gradient,
+        old_f[point],
+        strain_increment,
+    )
+    trial_f[point] = deformation_gradient
     for k in range(6):
-        trial_strain[k, t] = e_new[k]
-        trial_stress[k, t] = cauchy[k]
-    trial_work[0, t] = old_work[0, t] + dw
-    trial_work[1, t] = old_work[1, t] + dw
-    trial_work[2, t] = old_work[2, t]
-    trial_work[3, t] = old_work[3, t]
+        trial_strain[k, point] = e_new[k]
+        trial_stress[k, point] = cauchy[k]
+    trial_work[0, point] = old_work[0, point] + work_increment
+    trial_work[1, point] = old_work[1, point] + work_increment
+    trial_work[2, point] = old_work[2, point]
+    trial_work[3, point] = old_work[3, point]
 
-    c_bulk = v + kappa * J + D(2.0) * mu * tr / D(9.0)
-    c_iso = v - mu * tr / D(3.0)
+    c_bulk = (
+        volumetric_stress
+        + bulk_modulus * jacobian
+        + Float64(2.0) * scaled_shear * trace / Float64(9.0)
+    )
+    c_iso = volumetric_stress - scaled_shear * trace / Float64(3.0)
     for i in range(3):
         for j in range(3):
-            x = invT[i, j]
+            x = inverse_transpose[i, j]
             row9 = 3 * i + j
             for k in range(3):
                 for l in range(3):
-                    y = invT[k, l]
+                    y = inverse_transpose[k, l]
                     col9 = 3 * k + l
                     val = (
-                        (mu if (i == k and j == l) else D(0.0))
-                        - (D(2.0) * mu / D(3.0)) * (x * F[k, l] + y * F[i, j])
+                        (scaled_shear if (i == k and j == l) else Float64(0.0))
+                        - (Float64(2.0) * scaled_shear / Float64(3.0))
+                        * (
+                            x * deformation_gradient[k, l]
+                            + y * deformation_gradient[i, j]
+                        )
                         + c_bulk * x * y
-                        - c_iso * invT[i, l] * invT[k, j]
+                        - c_iso * inverse_transpose[i, l] * inverse_transpose[k, j]
                     )
-                    tang81[t, 9 * row9 + col9] = val
+                    full_tangent[point, 9 * row9 + col9] = val
 
-    wq = weight[e, q]
-    for a in range(width):
-        wp.atomic_add(fint, cells[e, a], (pk1 * grad[e, q, a]) * wq)
+    point_weight = weight[element, quadrature]
+    for local_node in range(width):
+        wp.atomic_add(
+            internal_force,
+            cells[element, local_node],
+            (pk1 * grad[element, quadrature, local_node]) * point_weight,
+        )
 
 
 @wp.kernel
 def _solid_eval_epcha(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    u: ArrV,
-    props: ArrD,
-    old_strain: Arr2DD,
-    old_stress: Arr2DD,
-    old_state: Arr2DD,
-    old_work: Arr2DD,
-    trial_strain: Arr2DD,
-    trial_stress: Arr2DD,
-    trial_state: Arr2DD,
-    trial_work: Arr2DD,
-    tang81: Arr2DD,
-    fint: ArrV,
-    bad: ArrI,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    displacement: VectorArray,
+    props: ScalarArray,
+    old_strain: ScalarField,
+    old_stress: ScalarField,
+    old_state: ScalarField,
+    old_work: ScalarField,
+    trial_strain: ScalarField,
+    trial_stress: ScalarField,
+    trial_state: ScalarField,
+    trial_work: ScalarField,
+    full_tangent: ScalarField,
+    internal_force: VectorArray,
+    failure_flag: IndexArray,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    du = M()
-    for a in range(width):
-        du += wp.outer(u[cells[e, a]], grad[e, q, a])
-    en = vec6d(
-        du[0, 0],
-        du[1, 1],
-        du[2, 2],
-        du[0, 1] + du[1, 0],
-        du[0, 2] + du[2, 0],
-        du[1, 2] + du[2, 1],
+    point = quadrature * element_count + element
+    displacement_gradient = Tensor3D()
+    for local_node in range(width):
+        displacement_gradient += wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
+    strain_vector = VoigtVector(
+        displacement_gradient[0, 0],
+        displacement_gradient[1, 1],
+        displacement_gradient[2, 2],
+        displacement_gradient[0, 1] + displacement_gradient[1, 0],
+        displacement_gradient[0, 2] + displacement_gradient[2, 0],
+        displacement_gradient[1, 2] + displacement_gradient[2, 1],
     )
-    eo = vec6d(
-        old_strain[0, t],
-        old_strain[1, t],
-        old_strain[2, t],
-        old_strain[3, t],
-        old_strain[4, t],
-        old_strain[5, t],
+    previous_strain_vector = VoigtVector(
+        old_strain[0, point],
+        old_strain[1, point],
+        old_strain[2, point],
+        old_strain[3, point],
+        old_strain[4, point],
+        old_strain[5, point],
     )
-    de = en - eo
-    so = vec6d(
-        old_stress[0, t],
-        old_stress[1, t],
-        old_stress[2, t],
-        old_stress[3, t],
-        old_stress[4, t],
-        old_stress[5, t],
+    strain_increment = strain_vector - previous_strain_vector
+    previous_stress_vector = VoigtVector(
+        old_stress[0, point],
+        old_stress[1, point],
+        old_stress[2, point],
+        old_stress[3, point],
+        old_stress[4, point],
+        old_stress[5, point],
     )
-    ep0 = vec6d(
-        old_state[2, t],
-        old_state[3, t],
-        old_state[4, t],
-        old_state[5, t],
-        old_state[6, t],
-        old_state[7, t],
+    previous_plastic_strain = VoigtVector(
+        old_state[2, point],
+        old_state[3, point],
+        old_state[4, point],
+        old_state[5, point],
+        old_state[6, point],
+        old_state[7, point],
     )
-    a10 = vec6d(
-        old_state[8, t],
-        old_state[9, t],
-        old_state[10, t],
-        old_state[11, t],
-        old_state[12, t],
-        old_state[13, t],
+    previous_backstrain_1 = VoigtVector(
+        old_state[8, point],
+        old_state[9, point],
+        old_state[10, point],
+        old_state[11, point],
+        old_state[12, point],
+        old_state[13, point],
     )
-    a20 = vec6d(
-        old_state[14, t],
-        old_state[15, t],
-        old_state[16, t],
-        old_state[17, t],
-        old_state[18, t],
-        old_state[19, t],
+    previous_backstrain_2 = VoigtVector(
+        old_state[14, point],
+        old_state[15, point],
+        old_state[16, point],
+        old_state[17, point],
+        old_state[18, point],
+        old_state[19, point],
     )
-    p0_v = old_state[1, t]
-    ok, p_new, ep_new, a1_new, a2_new, s_out, dp, _den, _nv = _epcha_primal(
+    previous_equivalent_strain = old_state[1, point]
+    (
+        ok,
+        equivalent_strain,
+        plastic_strain,
+        backstrain_1,
+        backstrain_2,
+        stress_vector,
+        plastic_increment,
+        _den,
+        _nv,
+    ) = _epcha_primal(
         props[0],
         props[1],
         props[3],
@@ -440,17 +520,17 @@ def _solid_eval_epcha(
         props[7],
         props[8],
         props[9],
-        eo,
-        de,
-        p0_v,
-        ep0,
-        a10,
-        a20,
+        previous_strain_vector,
+        strain_increment,
+        previous_equivalent_strain,
+        previous_plastic_strain,
+        previous_backstrain_1,
+        previous_backstrain_2,
     )
     if ok == 0:
-        wp.atomic_max(bad, 0, 1)
+        wp.atomic_max(failure_flag, 0, 1)
         return
-    ok_t, c = epcha_consistent_tangent(
+    tangent_ok, material_tangent = epcha_consistent_tangent(
         props[0],
         props[1],
         props[3],
@@ -460,247 +540,301 @@ def _solid_eval_epcha(
         props[7],
         props[8],
         props[9],
-        eo,
-        de,
-        p0_v,
-        ep0,
-        a10,
-        a20,
-        dp,
+        previous_strain_vector,
+        strain_increment,
+        previous_equivalent_strain,
+        previous_plastic_strain,
+        previous_backstrain_1,
+        previous_backstrain_2,
+        plastic_increment,
         1,
     )
-    if ok_t == 0:
-        wp.atomic_max(bad, 0, 1)
+    if tangent_ok == 0:
+        wp.atomic_max(failure_flag, 0, 1)
         return
-    dw0, dw1, dw2, dw3 = epcha_work_increments(
+    total_work, elastic_work, stored_work, dissipation = epcha_work_increments(
         props[4],
         props[5],
         props[6],
         props[8],
-        de,
-        so,
-        s_out,
-        p0_v,
-        p_new,
-        ep0,
-        ep_new,
-        a10,
-        a1_new,
-        a20,
-        a2_new,
+        strain_increment,
+        previous_stress_vector,
+        stress_vector,
+        previous_equivalent_strain,
+        equivalent_strain,
+        previous_plastic_strain,
+        plastic_strain,
+        previous_backstrain_1,
+        backstrain_1,
+        previous_backstrain_2,
+        backstrain_2,
     )
-    trial_state[0, t] = old_state[0, t]
-    trial_state[1, t] = p_new
+    trial_state[0, point] = old_state[0, point]
+    trial_state[1, point] = equivalent_strain
     for k in range(6):
-        trial_strain[k, t] = en[k]
-        trial_stress[k, t] = s_out[k]
-        trial_state[2 + k, t] = ep_new[k]
-        trial_state[8 + k, t] = a1_new[k]
-        trial_state[14 + k, t] = a2_new[k]
+        trial_strain[k, point] = strain_vector[k]
+        trial_stress[k, point] = stress_vector[k]
+        trial_state[2 + k, point] = plastic_strain[k]
+        trial_state[8 + k, point] = backstrain_1[k]
+        trial_state[14 + k, point] = backstrain_2[k]
     for k in range(20, 33):
-        trial_state[k, t] = old_state[k, t]
-    trial_work[0, t] = old_work[0, t] + dw0
-    trial_work[1, t] = old_work[1, t] + dw1
-    trial_work[2, t] = old_work[2, t] + dw2
-    trial_work[3, t] = old_work[3, t] + dw3
+        trial_state[k, point] = old_state[k, point]
+    trial_work[0, point] = old_work[0, point] + total_work
+    trial_work[1, point] = old_work[1, point] + elastic_work
+    trial_work[2, point] = old_work[2, point] + stored_work
+    trial_work[3, point] = old_work[3, point] + dissipation
 
     for i in range(9):
-        ri = _voigt_idx(i // 3, i % 3)
+        voigt_row = _voigt_idx(i // 3, i % 3)
         for j in range(9):
-            rj = _voigt_idx(j // 3, j % 3)
-            tang81[t, 9 * i + j] = c[ri, rj]
+            voigt_column = _voigt_idx(j // 3, j % 3)
+            full_tangent[point, 9 * i + j] = material_tangent[voigt_row, voigt_column]
 
-    sig = M(
-        s_out[0],
-        s_out[3],
-        s_out[4],
-        s_out[3],
-        s_out[1],
-        s_out[5],
-        s_out[4],
-        s_out[5],
-        s_out[2],
+    stress_tensor = Tensor3D(
+        stress_vector[0],
+        stress_vector[3],
+        stress_vector[4],
+        stress_vector[3],
+        stress_vector[1],
+        stress_vector[5],
+        stress_vector[4],
+        stress_vector[5],
+        stress_vector[2],
     )
-    wq = weight[e, q]
-    for a in range(width):
-        wp.atomic_add(fint, cells[e, a], (sig * grad[e, q, a]) * wq)
+    point_weight = weight[element, quadrature]
+    for local_node in range(width):
+        wp.atomic_add(
+            internal_force,
+            cells[element, local_node],
+            (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+        )
 
 
 @wp.kernel
 def _solid_eval_epicp(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    u: ArrV,
-    bulk: D,
-    shear: D,
-    sy: D,
-    h: D,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    displacement: VectorArray,
+    bulk: Float64,
+    shear: Float64,
+    yield_stress: Float64,
+    hardening_modulus: Float64,
     root: bool,
-    old_strain: Arr2DD,
-    old_stress: Arr2DD,
-    old_state: Arr2DD,
-    old_work: Arr2DD,
-    trial_strain: Arr2DD,
-    trial_stress: Arr2DD,
-    trial_state: Arr2DD,
-    trial_work: Arr2DD,
-    tang81: Arr2DD,
-    fint: ArrV,
+    old_strain: ScalarField,
+    old_stress: ScalarField,
+    old_state: ScalarField,
+    old_work: ScalarField,
+    trial_strain: ScalarField,
+    trial_stress: ScalarField,
+    trial_state: ScalarField,
+    trial_work: ScalarField,
+    full_tangent: ScalarField,
+    internal_force: VectorArray,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    du = M()
-    for a in range(width):
-        du += wp.outer(u[cells[e, a]], grad[e, q, a])
-    en = vec6d(
-        du[0, 0],
-        du[1, 1],
-        du[2, 2],
-        du[0, 1] + du[1, 0],
-        du[0, 2] + du[2, 0],
-        du[1, 2] + du[2, 1],
+    point = quadrature * element_count + element
+    displacement_gradient = Tensor3D()
+    for local_node in range(width):
+        displacement_gradient += wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
+    strain_vector = VoigtVector(
+        displacement_gradient[0, 0],
+        displacement_gradient[1, 1],
+        displacement_gradient[2, 2],
+        displacement_gradient[0, 1] + displacement_gradient[1, 0],
+        displacement_gradient[0, 2] + displacement_gradient[2, 0],
+        displacement_gradient[1, 2] + displacement_gradient[2, 1],
     )
-    eo = vec6d(
-        old_strain[0, t],
-        old_strain[1, t],
-        old_strain[2, t],
-        old_strain[3, t],
-        old_strain[4, t],
-        old_strain[5, t],
+    previous_strain_vector = VoigtVector(
+        old_strain[0, point],
+        old_strain[1, point],
+        old_strain[2, point],
+        old_strain[3, point],
+        old_strain[4, point],
+        old_strain[5, point],
     )
-    so = vec6d(
-        old_stress[0, t],
-        old_stress[1, t],
-        old_stress[2, t],
-        old_stress[3, t],
-        old_stress[4, t],
-        old_stress[5, t],
+    previous_stress_vector = VoigtVector(
+        old_stress[0, point],
+        old_stress[1, point],
+        old_stress[2, point],
+        old_stress[3, point],
+        old_stress[4, point],
+        old_stress[5, point],
     )
-    ep0 = vec6d(
-        old_state[2, t],
-        old_state[3, t],
-        old_state[4, t],
-        old_state[5, t],
-        old_state[6, t],
-        old_state[7, t],
+    previous_plastic_strain = VoigtVector(
+        old_state[2, point],
+        old_state[3, point],
+        old_state[4, point],
+        old_state[5, point],
+        old_state[6, point],
+        old_state[7, point],
     )
-    s_out, p_new, ep_new, c, dw0, dw1, dw2, dw3 = epicp_3d_point(
-        en, eo, so, old_state[1, t], ep0, bulk, shear, sy, h, root
+    (
+        stress_vector,
+        equivalent_strain,
+        plastic_strain,
+        material_tangent,
+        total_work,
+        elastic_work,
+        stored_work,
+        dissipation,
+    ) = epicp_3d_point(
+        strain_vector,
+        previous_strain_vector,
+        previous_stress_vector,
+        old_state[1, point],
+        previous_plastic_strain,
+        bulk,
+        shear,
+        yield_stress,
+        hardening_modulus,
+        root,
     )
-    trial_state[0, t] = old_state[0, t]
-    trial_state[1, t] = p_new
+    trial_state[0, point] = old_state[0, point]
+    trial_state[1, point] = equivalent_strain
     for k in range(6):
-        trial_strain[k, t] = en[k]
-        trial_stress[k, t] = s_out[k]
-        trial_state[2 + k, t] = ep_new[k]
-    trial_work[0, t] = old_work[0, t] + dw0
-    trial_work[1, t] = old_work[1, t] + dw1
-    trial_work[2, t] = old_work[2, t] + dw2
-    trial_work[3, t] = old_work[3, t] + dw3
+        trial_strain[k, point] = strain_vector[k]
+        trial_stress[k, point] = stress_vector[k]
+        trial_state[2 + k, point] = plastic_strain[k]
+    trial_work[0, point] = old_work[0, point] + total_work
+    trial_work[1, point] = old_work[1, point] + elastic_work
+    trial_work[2, point] = old_work[2, point] + stored_work
+    trial_work[3, point] = old_work[3, point] + dissipation
     for i in range(9):
-        ri = _voigt_idx(i // 3, i % 3)
+        voigt_row = _voigt_idx(i // 3, i % 3)
         for j in range(9):
-            rj = _voigt_idx(j // 3, j % 3)
-            tang81[t, 9 * i + j] = c[ri, rj]
-    sig = M(
-        s_out[0],
-        s_out[3],
-        s_out[4],
-        s_out[3],
-        s_out[1],
-        s_out[5],
-        s_out[4],
-        s_out[5],
-        s_out[2],
+            voigt_column = _voigt_idx(j // 3, j % 3)
+            full_tangent[point, 9 * i + j] = material_tangent[voigt_row, voigt_column]
+    stress_tensor = Tensor3D(
+        stress_vector[0],
+        stress_vector[3],
+        stress_vector[4],
+        stress_vector[3],
+        stress_vector[1],
+        stress_vector[5],
+        stress_vector[4],
+        stress_vector[5],
+        stress_vector[2],
     )
-    wq = weight[e, q]
-    for a in range(width):
-        wp.atomic_add(fint, cells[e, a], (sig * grad[e, q, a]) * wq)
+    point_weight = weight[element, quadrature]
+    for local_node in range(width):
+        wp.atomic_add(
+            internal_force,
+            cells[element, local_node],
+            (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+        )
 
 
 @wp.kernel
 def _solid_eval_eliso(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    u: ArrV,
-    bulk: D,
-    shear: D,
-    old_strain: Arr2DD,
-    old_stress: Arr2DD,
-    old_work: Arr2DD,
-    trial_strain: Arr2DD,
-    trial_stress: Arr2DD,
-    trial_work: Arr2DD,
-    fint: ArrV,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    displacement: VectorArray,
+    bulk: Float64,
+    shear: Float64,
+    old_strain: ScalarField,
+    old_stress: ScalarField,
+    old_work: ScalarField,
+    trial_strain: ScalarField,
+    trial_stress: ScalarField,
+    trial_work: ScalarField,
+    internal_force: VectorArray,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    du = M()
-    for a in range(width):
-        du += wp.outer(u[cells[e, a]], grad[e, q, a])
-    strain = (du + wp.transpose(du)) * D(0.5)
-    sig = isotropic_3d(strain, bulk, shear)
-    en = vec6d(
+    point = quadrature * element_count + element
+    displacement_gradient = Tensor3D()
+    for local_node in range(width):
+        displacement_gradient += wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
+    strain = (displacement_gradient + wp.transpose(displacement_gradient)) * Float64(
+        0.5
+    )
+    stress_tensor = isotropic_3d(strain, bulk, shear)
+    strain_vector = VoigtVector(
         strain[0, 0],
         strain[1, 1],
         strain[2, 2],
-        D(2.0) * strain[0, 1],
-        D(2.0) * strain[0, 2],
-        D(2.0) * strain[1, 2],
+        Float64(2.0) * strain[0, 1],
+        Float64(2.0) * strain[0, 2],
+        Float64(2.0) * strain[1, 2],
     )
-    sn = vec6d(sig[0, 0], sig[1, 1], sig[2, 2], sig[0, 1], sig[0, 2], sig[1, 2])
-    dw = D(0.0)
+    sn = VoigtVector(
+        stress_tensor[0, 0],
+        stress_tensor[1, 1],
+        stress_tensor[2, 2],
+        stress_tensor[0, 1],
+        stress_tensor[0, 2],
+        stress_tensor[1, 2],
+    )
+    work_increment = Float64(0.0)
     for k in range(6):
-        trial_strain[k, t] = en[k]
-        trial_stress[k, t] = sn[k]
-        dw += D(0.5) * (old_stress[k, t] + sn[k]) * (en[k] - old_strain[k, t])
-    trial_work[0, t] = old_work[0, t] + dw
-    trial_work[1, t] = old_work[1, t] + dw
-    trial_work[2, t] = old_work[2, t]
-    trial_work[3, t] = old_work[3, t]
-    wq = weight[e, q]
-    for a in range(width):
-        wp.atomic_add(fint, cells[e, a], (sig * grad[e, q, a]) * wq)
+        trial_strain[k, point] = strain_vector[k]
+        trial_stress[k, point] = sn[k]
+        work_increment += (
+            Float64(0.5)
+            * (old_stress[k, point] + sn[k])
+            * (strain_vector[k] - old_strain[k, point])
+        )
+    trial_work[0, point] = old_work[0, point] + work_increment
+    trial_work[1, point] = old_work[1, point] + work_increment
+    trial_work[2, point] = old_work[2, point]
+    trial_work[3, point] = old_work[3, point]
+    point_weight = weight[element, quadrature]
+    for local_node in range(width):
+        wp.atomic_add(
+            internal_force,
+            cells[element, local_node],
+            (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+        )
 
 
 @wp.kernel
 def _solid_eval_visco(
-    cells: Arr2DI,
-    grad: Arr3DV,
-    weight: Arr2DD,
-    u: ArrV,
-    mat: Arr2DD,
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    displacement: VectorArray,
+    mat: ScalarField,
     zener: int,
-    dt: D,
-    ev_old: Arr2DM,
-    ev_new: Arr2DM,
-    acc_old: Arr2DD,
-    acc_new: Arr2DD,
-    prev_strain_m: ArrM,
-    prev_stress_m: ArrM,
-    trial_strain_m: ArrM,
-    trial_stress_m: ArrM,
-    work_old: Arr2DD,
-    work_new: Arr2DD,
-    fint: ArrV,
+    dt: Float64,
+    ev_old: TensorField,
+    ev_new: TensorField,
+    acc_old: ScalarField,
+    acc_new: ScalarField,
+    prev_strain_m: TensorArray,
+    prev_stress_m: TensorArray,
+    trial_strain_m: TensorArray,
+    trial_stress_m: TensorArray,
+    work_old: ScalarField,
+    work_new: ScalarField,
+    internal_force: VectorArray,
     write_trial: int,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    du = M()
-    for a in range(width):
-        du += wp.outer(u[cells[e, a]], grad[e, q, a])
-    strain = (du + wp.transpose(du)) * D(0.5)
-    sig = visco_point_update(
-        t,
+    point = quadrature * element_count + element
+    displacement_gradient = Tensor3D()
+    for local_node in range(width):
+        displacement_gradient += wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
+    strain = (displacement_gradient + wp.transpose(displacement_gradient)) * Float64(
+        0.5
+    )
+    stress_tensor = visco_point_update(
+        point,
         0,
         strain,
         mat,
@@ -717,125 +851,165 @@ def _solid_eval_visco(
         write_trial,
     )
     if write_trial != 0:
-        trial_strain_m[t] = strain
-        trial_stress_m[t] = sig
-    wq = weight[e, q]
-    for a in range(width):
-        wp.atomic_add(fint, cells[e, a], (sig * grad[e, q, a]) * wq)
+        trial_strain_m[point] = strain
+        trial_stress_m[point] = stress_tensor
+    point_weight = weight[element, quadrature]
+    for local_node in range(width):
+        wp.atomic_add(
+            internal_force,
+            cells[element, local_node],
+            (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+        )
 
 
 @wp.kernel
 def _solid_residual(
-    ext_force: ArrV,
-    fint: ArrV,
-    free: ArrV,
-    u_trial: ArrV,
-    rhs: ArrV,
-    res_buckets: ArrD,
-    fint_buckets: ArrD,
-    bad: ArrI,
+    ext_force: VectorArray,
+    internal_force: VectorArray,
+    free: VectorArray,
+    u_trial: VectorArray,
+    rhs: VectorArray,
+    res_buckets: ScalarArray,
+    fint_buckets: ScalarArray,
+    bad: IndexArray,
 ):
-    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    ui = u_trial[i]
-    fi = fint[i]
+    node = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    displacement = u_trial[node]
+    internal_force_node = internal_force[node]
     if not (
-        wp.isfinite(ui[0])
-        and wp.isfinite(ui[1])
-        and wp.isfinite(ui[2])
-        and wp.isfinite(fi[0])
-        and wp.isfinite(fi[1])
-        and wp.isfinite(fi[2])
+        wp.isfinite(displacement[0])
+        and wp.isfinite(displacement[1])
+        and wp.isfinite(displacement[2])
+        and wp.isfinite(internal_force_node[0])
+        and wp.isfinite(internal_force_node[1])
+        and wp.isfinite(internal_force_node[2])
     ):
         wp.atomic_max(bad, 0, 1)
-    m = free[i]
-    ext = ext_force[i]
-    rx = m[0] * (ext[0] - fi[0])
-    ry = m[1] * (ext[1] - fi[1])
-    rz = m[2] * (ext[2] - fi[2])
-    rhs[i] = V(rx, ry, rz)
-    b = i & (_BUCKETS - 1)
-    wp.atomic_add(res_buckets, b, rx * rx + ry * ry + rz * rz)
-    wp.atomic_add(fint_buckets, b, fi[0] * fi[0] + fi[1] * fi[1] + fi[2] * fi[2])
+    free_mask = free[node]
+    external_force = ext_force[node]
+    rx = free_mask[0] * (external_force[0] - internal_force_node[0])
+    ry = free_mask[1] * (external_force[1] - internal_force_node[1])
+    rz = free_mask[2] * (external_force[2] - internal_force_node[2])
+    rhs[node] = Vector3D(rx, ry, rz)
+    bucket = node & (_BUCKETS - 1)
+    wp.atomic_add(res_buckets, bucket, rx * rx + ry * ry + rz * rz)
+    wp.atomic_add(
+        fint_buckets,
+        bucket,
+        internal_force_node[0] * internal_force_node[0]
+        + internal_force_node[1] * internal_force_node[1]
+        + internal_force_node[2] * internal_force_node[2],
+    )
 
 
 @wp.kernel
-def _solid_add_du(u: ArrV, du: ArrV, free: ArrV):
-    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    m = free[i]
-    d = du[i]
-    cur = u[i]
-    u[i] = V(cur[0] + m[0] * d[0], cur[1] + m[1] * d[1], cur[2] + m[2] * d[2])
+def _solid_add_du(
+    displacement: VectorArray, correction: VectorArray, free: VectorArray
+):
+    node = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    free_mask = free[node]
+    increment = correction[node]
+    current = displacement[node]
+    displacement[node] = Vector3D(
+        current[0] + free_mask[0] * increment[0],
+        current[1] + free_mask[1] * increment[1],
+        current[2] + free_mask[2] * increment[2],
+    )
 
 
 @wp.kernel
 def _solid_apply_bc_delta(
-    u_old: ArrV, u_bc: ArrV, free: ArrV, u_trial: ArrV, du_bc: ArrV
+    previous_displacement: VectorArray,
+    prescribed_displacement: VectorArray,
+    free: VectorArray,
+    u_trial: VectorArray,
+    boundary_increment: VectorArray,
 ):
-    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    m = free[i]
-    uo = u_old[i]
-    ub = u_bc[i]
-    ut0 = uo[0] if m[0] != D(0.0) else ub[0]
-    ut1 = uo[1] if m[1] != D(0.0) else ub[1]
-    ut2 = uo[2] if m[2] != D(0.0) else ub[2]
-    u_trial[i] = V(ut0, ut1, ut2)
-    du_bc[i] = V(ut0 - uo[0], ut1 - uo[1], ut2 - uo[2])
+    node = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    free_mask = free[node]
+    previous = previous_displacement[node]
+    prescribed = prescribed_displacement[node]
+    ut0 = previous[0] if free_mask[0] != Float64(0.0) else prescribed[0]
+    ut1 = previous[1] if free_mask[1] != Float64(0.0) else prescribed[1]
+    ut2 = previous[2] if free_mask[2] != Float64(0.0) else prescribed[2]
+    u_trial[node] = Vector3D(ut0, ut1, ut2)
+    boundary_increment[node] = Vector3D(
+        ut0 - previous[0], ut1 - previous[1], ut2 - previous[2]
+    )
 
 
 @wp.kernel
-def _solid_finish_sum(buckets: ArrD, out: ArrD):
-    total = D(0.0)
+def _solid_finish_sum(buckets: ScalarArray, out: ScalarArray):
+    total = Float64(0.0)
     for k in range(_BUCKETS):
         total += buckets[k]
     out[0] = total
 
 
 @wp.kernel
-def _solid_grad_hybrid(cells: Arr2DI, grad: Arr3DV, u: ArrV, out_grad: Arr3DD):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+def _solid_grad_hybrid(
+    cells: IndexField,
+    grad: VectorField3D,
+    displacement: VectorArray,
+    out_grad: ScalarField3D,
+):
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    du = M()
-    for a in range(width):
-        du += wp.outer(u[cells[e, a]], grad[e, q, a])
+    point = quadrature * element_count + element
+    displacement_gradient = Tensor3D()
+    for local_node in range(width):
+        displacement_gradient += wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
     for i in range(3):
         for j in range(3):
-            out_grad[i, j, t] = du[i, j]
+            out_grad[i, j, point] = displacement_gradient[i, j]
 
 
 @wp.kernel
 def _solid_vec_hybrid(
-    cells: Arr2DI, grad: Arr3DV, weight: Arr2DD, stress6: Arr2DD, fint: ArrV
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    stress6: ScalarField,
+    internal_force: VectorArray,
 ):
-    e, q = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    ne = cells.shape[0]
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    element_count = cells.shape[0]
     width = cells.shape[1]
-    t = q * ne + e
-    sig = M(
-        stress6[0, t],
-        stress6[3, t],
-        stress6[4, t],
-        stress6[3, t],
-        stress6[1, t],
-        stress6[5, t],
-        stress6[4, t],
-        stress6[5, t],
-        stress6[2, t],
+    point = quadrature * element_count + element
+    stress_tensor = Tensor3D(
+        stress6[0, point],
+        stress6[3, point],
+        stress6[4, point],
+        stress6[3, point],
+        stress6[1, point],
+        stress6[5, point],
+        stress6[4, point],
+        stress6[5, point],
+        stress6[2, point],
     )
-    wq = weight[e, q]
-    for a in range(width):
-        wp.atomic_add(fint, cells[e, a], (sig * grad[e, q, a]) * wq)
+    point_weight = weight[element, quadrature]
+    for local_node in range(width):
+        wp.atomic_add(
+            internal_force,
+            cells[element, local_node],
+            (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+        )
 
 
 @wp.kernel
-def _solid_tang6_to_81(tang6: Arr3DD, tang81: Arr2DD):
-    t = int(wp.tid())  # ty: ignore[invalid-argument-type]
+def _solid_tang6_to_81(voigt_tangent: ScalarField3D, full_tangent: ScalarField):
+    point = int(wp.tid())  # ty: ignore[invalid-argument-type]
     for i in range(9):
-        ri = _voigt_idx(i // 3, i % 3)
+        voigt_row = _voigt_idx(i // 3, i % 3)
         for j in range(9):
-            rj = _voigt_idx(j // 3, j % 3)
-            tang81[t, 9 * i + j] = tang6[ri, rj, t]
+            voigt_column = _voigt_idx(j // 3, j % 3)
+            full_tangent[point, 9 * i + j] = voigt_tangent[
+                voigt_row, voigt_column, point
+            ]
 
 
 def _reference_rule(elm_type: str) -> tuple[np.ndarray, np.ndarray]:
@@ -849,8 +1023,8 @@ def _reference_rule(elm_type: str) -> tuple[np.ndarray, np.ndarray]:
     )
 
 
-def _mat3_to_voigt(a: np.ndarray, *, strain: bool = False) -> np.ndarray:
-    out = a[..., [0, 1, 2, 0, 0, 1], [0, 1, 2, 1, 2, 2]].T.copy()
+def _mat3_to_voigt(tensor: np.ndarray, *, strain: bool = False) -> np.ndarray:
+    out = tensor[..., [0, 1, 2, 0, 0, 1], [0, 1, 2, 1, 2, 2]].T.copy()
     if strain:
         out[3:] *= 2.0
     return out
@@ -899,9 +1073,11 @@ class WarpSolidEngine:
             self.cells = wp.array(
                 np.ascontiguousarray(elements, dtype=np.int32), dtype=wp.int32
             )
-            self.xyz = wp.array(np.ascontiguousarray(nodes, dtype=np.float64), dtype=V)
-            self.grad = wp.empty((self.n_elem, self.nq, self.width), dtype=V)
-            self.weight = wp.empty((self.n_elem, self.nq), dtype=D)
+            self.xyz = wp.array(
+                np.ascontiguousarray(nodes, dtype=np.float64), dtype=Vector3D
+            )
+            self.grad = wp.empty((self.n_elem, self.nq, self.width), dtype=Vector3D)
+            self.weight = wp.empty((self.n_elem, self.nq), dtype=Float64)
             self.bad = wp.zeros(1, dtype=wp.int32)
             wp.launch(
                 _solid_geom,
@@ -909,8 +1085,8 @@ class WarpSolidEngine:
                 inputs=[
                     self.cells,
                     self.xyz,
-                    wp.array(ref_d, dtype=D),
-                    wp.array(ref_w, dtype=D),
+                    wp.array(ref_d, dtype=Float64),
+                    wp.array(ref_w, dtype=Float64),
                     self.grad,
                     self.weight,
                     self.bad,
@@ -919,32 +1095,32 @@ class WarpSolidEngine:
             if int(self.bad.numpy()[0]):
                 raise ValueError("invalid 3D element orientation (detJ <= 0)")
 
-            self.u = wp.zeros(self.n_nodes, dtype=V)
-            self.trial_u = wp.zeros(self.n_nodes, dtype=V)
-            self.u_bc = wp.zeros(self.n_nodes, dtype=V)
-            self.du_bc = wp.zeros(self.n_nodes, dtype=V)
-            self.free = wp.ones(self.n_nodes, dtype=V)
-            self.ext_force = wp.zeros(self.n_nodes, dtype=V)
-            self.fint = wp.zeros(self.n_nodes, dtype=V)
-            self.trial_fint = wp.zeros(self.n_nodes, dtype=V)
-            self.rhs = wp.zeros(self.n_nodes, dtype=V)
-            self.du = wp.zeros(self.n_nodes, dtype=V)
-            self.res_buckets = wp.zeros(_BUCKETS, dtype=D)
-            self.fint_buckets = wp.zeros(_BUCKETS, dtype=D)
-            self.res_sq = wp.zeros(1, dtype=D)
-            self.fint_sq = wp.zeros(1, dtype=D)
+            self.u = wp.zeros(self.n_nodes, dtype=Vector3D)
+            self.trial_u = wp.zeros(self.n_nodes, dtype=Vector3D)
+            self.u_bc = wp.zeros(self.n_nodes, dtype=Vector3D)
+            self.du_bc = wp.zeros(self.n_nodes, dtype=Vector3D)
+            self.free = wp.ones(self.n_nodes, dtype=Vector3D)
+            self.ext_force = wp.zeros(self.n_nodes, dtype=Vector3D)
+            self.fint = wp.zeros(self.n_nodes, dtype=Vector3D)
+            self.trial_fint = wp.zeros(self.n_nodes, dtype=Vector3D)
+            self.rhs = wp.zeros(self.n_nodes, dtype=Vector3D)
+            self.du = wp.zeros(self.n_nodes, dtype=Vector3D)
+            self.res_buckets = wp.zeros(_BUCKETS, dtype=Float64)
+            self.fint_buckets = wp.zeros(_BUCKETS, dtype=Float64)
+            self.res_sq = wp.zeros(1, dtype=Float64)
+            self.fint_sq = wp.zeros(1, dtype=Float64)
 
             size = self.n_elem * self.width * self.width
             self.rows = wp.empty(size, dtype=wp.int32)
             self.cols = wp.empty(size, dtype=wp.int32)
-            self.blocks = wp.empty(size, dtype=M)
+            self.blocks = wp.empty(size, dtype=Tensor3D)
 
-            self.old_strain = wp.zeros((6, self.n_gp), dtype=D)
-            self.trial_strain = wp.zeros((6, self.n_gp), dtype=D)
-            self.old_stress = wp.zeros((6, self.n_gp), dtype=D)
-            self.trial_stress = wp.zeros((6, self.n_gp), dtype=D)
-            self.old_work = wp.zeros((4, self.n_gp), dtype=D)
-            self.trial_work = wp.zeros((4, self.n_gp), dtype=D)
+            self.old_strain = wp.zeros((6, self.n_gp), dtype=Float64)
+            self.trial_strain = wp.zeros((6, self.n_gp), dtype=Float64)
+            self.old_stress = wp.zeros((6, self.n_gp), dtype=Float64)
+            self.trial_stress = wp.zeros((6, self.n_gp), dtype=Float64)
+            self.old_work = wp.zeros((4, self.n_gp), dtype=Float64)
+            self.trial_work = wp.zeros((4, self.n_gp), dtype=Float64)
 
             self.tang81: Any = None
             self.old_state: Any = None
@@ -969,39 +1145,39 @@ class WarpSolidEngine:
                 eye = np.broadcast_to(
                     np.eye(3, dtype=np.float64), (self.n_gp, 3, 3)
                 ).copy()
-                self.old_f = wp.array(eye, dtype=M)
-                self.trial_f = wp.array(eye, dtype=M)
-                self.tang81 = wp.empty((self.n_gp, 81), dtype=D)
+                self.old_f = wp.array(eye, dtype=Tensor3D)
+                self.trial_f = wp.array(eye, dtype=Tensor3D)
+                self.tang81 = wp.empty((self.n_gp, 81), dtype=Float64)
             elif law_name == "EPCHA":
                 assert self.props is not None
-                self.d_props = wp.array(self.props, dtype=D)
-                self.old_state = wp.zeros((33, self.n_gp), dtype=D)
-                self.trial_state = wp.zeros((33, self.n_gp), dtype=D)
-                self.tang81 = wp.empty((self.n_gp, 81), dtype=D)
+                self.d_props = wp.array(self.props, dtype=Float64)
+                self.old_state = wp.zeros((33, self.n_gp), dtype=Float64)
+                self.trial_state = wp.zeros((33, self.n_gp), dtype=Float64)
+                self.tang81 = wp.empty((self.n_gp, 81), dtype=Float64)
             elif law_name == "EPICP":
                 assert self.props is not None
-                self.old_state = wp.zeros((8, self.n_gp), dtype=D)
-                self.trial_state = wp.zeros((8, self.n_gp), dtype=D)
-                self.tang81 = wp.empty((self.n_gp, 81), dtype=D)
+                self.old_state = wp.zeros((8, self.n_gp), dtype=Float64)
+                self.trial_state = wp.zeros((8, self.n_gp), dtype=Float64)
+                self.tang81 = wp.empty((self.n_gp, 81), dtype=Float64)
             elif law_name in ("ZENER_closed", "PRONK_closed"):
                 assert self.props is not None
                 mat, _ = visco_coefficients(law_name, 1.0, self.props)
                 self._visco_mat_host = mat
                 self._nb = len(mat) - 1
-                self.visco_mat_dev = wp.array(mat, dtype=D)
-                self.ev_old = wp.zeros((self.n_gp, self._nb), dtype=M)
-                self.ev_new = wp.zeros((self.n_gp, self._nb), dtype=M)
-                self.acc_old = wp.zeros((self.n_gp, self._nb), dtype=D)
-                self.acc_new = wp.zeros((self.n_gp, self._nb), dtype=D)
-                self.prev_strain_m = wp.zeros(self.n_gp, dtype=M)
-                self.prev_stress_m = wp.zeros(self.n_gp, dtype=M)
-                self.trial_strain_m = wp.zeros(self.n_gp, dtype=M)
-                self.trial_stress_m = wp.zeros(self.n_gp, dtype=M)
+                self.visco_mat_dev = wp.array(mat, dtype=Float64)
+                self.ev_old = wp.zeros((self.n_gp, self._nb), dtype=Tensor3D)
+                self.ev_new = wp.zeros((self.n_gp, self._nb), dtype=Tensor3D)
+                self.acc_old = wp.zeros((self.n_gp, self._nb), dtype=Float64)
+                self.acc_new = wp.zeros((self.n_gp, self._nb), dtype=Float64)
+                self.prev_strain_m = wp.zeros(self.n_gp, dtype=Tensor3D)
+                self.prev_stress_m = wp.zeros(self.n_gp, dtype=Tensor3D)
+                self.trial_strain_m = wp.zeros(self.n_gp, dtype=Tensor3D)
+                self.trial_stress_m = wp.zeros(self.n_gp, dtype=Tensor3D)
             elif law_name == "HYBRID":
-                self.tang81 = wp.empty((self.n_gp, 81), dtype=D)
-                self._hybrid_grad_out = wp.empty((3, 3, self.n_gp), dtype=D)
-                self._hybrid_s6 = wp.empty((6, self.n_gp), dtype=D)
-                self._hybrid_t6 = wp.empty((6, 6, self.n_gp), dtype=D)
+                self.tang81 = wp.empty((self.n_gp, 81), dtype=Float64)
+                self._hybrid_grad_out = wp.empty((3, 3, self.n_gp), dtype=Float64)
+                self._hybrid_s6 = wp.empty((6, self.n_gp), dtype=Float64)
+                self._hybrid_t6 = wp.empty((6, 6, self.n_gp), dtype=Float64)
 
     def _set_free_mask(self, fixed_dof_flat: np.ndarray) -> bytes:
         # Fedoo DOF layout: [Ux(0..N-1), Uy(0..N-1), Uz(0..N-1)] -> (N, 3)
@@ -1015,22 +1191,26 @@ class WarpSolidEngine:
             self._cached_iso_key = None
         return key
 
-    def _linear_solve(self, a, pre, rhs, *, tol: float = 1e-11) -> None:
+    def _linear_solve(
+        self, stiffness_matrix, linear_preconditioner, rhs, *, tol: float = 1e-11
+    ) -> None:
         self.du.zero_()
-        res = cg(
-            a,
+        result = cg(
+            stiffness_matrix,
             rhs,
             self.du,
-            M=pre,
+            M=linear_preconditioner,
             tol=tol,
             maxiter=max(1000, 4 * self.n_nodes),
             check_every=10,
         )
-        if not isinstance(res, tuple):
+        if not isinstance(result, tuple):
             raise TypeError("expected synchronous Warp CG result")
-        it, err, target = cast(tuple[int, float, float], res)
-        if not np.isfinite(err) or err > max(target, 1e-8):
-            raise RuntimeError(f"3D Warp CG failed after {it} iters: {err} > {target}")
+        iteration, residual_error, target = cast(tuple[int, float, float], result)
+        if not np.isfinite(residual_error) or residual_error > max(target, 1e-8):
+            raise RuntimeError(
+                f"3D Warp CG failed after {iteration} iters: {residual_error} > {target}"
+            )
 
     def _eval_nonlinear(self, u_arr) -> bool:
         self.trial_fint.zero_()
@@ -1045,8 +1225,8 @@ class WarpSolidEngine:
                     self.grad,
                     self.weight,
                     u_arr,
-                    D(self.props[0]),
-                    D(self.props[1]),
+                    Float64(self.props[0]),
+                    Float64(self.props[1]),
                     self.old_f,
                     self.old_strain,
                     self.old_work,
@@ -1094,10 +1274,10 @@ class WarpSolidEngine:
                     self.grad,
                     self.weight,
                     u_arr,
-                    D(bulk),
-                    D(shear),
-                    D(self.props[3]),
-                    D(self.props[4]),
+                    Float64(bulk),
+                    Float64(shear),
+                    Float64(self.props[3]),
+                    Float64(self.props[4]),
                     bool(self.props[5] == 0.5),
                     self.old_strain,
                     self.old_stress,
@@ -1153,8 +1333,8 @@ class WarpSolidEngine:
                     self.grad,
                     self.weight,
                     self.free,
-                    D(bulk),
-                    D(shear),
+                    Float64(bulk),
+                    Float64(shear),
                     self.rows,
                     self.cols,
                     self.blocks,
@@ -1199,7 +1379,9 @@ class WarpSolidEngine:
                     shear = self.props[0] / (2.0 * (1.0 + self.props[1]))
                 else:
                     _, (bulk, shear) = visco_coefficients(self.law_name, dt, self.props)
-                a, pre = self._get_iso_bsr(mask_key, float(bulk), float(shear))
+                stiffness, preconditioner_op = self._get_iso_bsr(
+                    mask_key, float(bulk), float(shear)
+                )
                 # Evaluate internal force at u_trial = u_old with new BCs applied
                 wp.launch(
                     _solid_apply_bc_delta,
@@ -1216,8 +1398,8 @@ class WarpSolidEngine:
                             self.grad,
                             self.weight,
                             self.trial_u,
-                            D(bulk),
-                            D(shear),
+                            Float64(bulk),
+                            Float64(shear),
                             self.old_strain,
                             self.old_stress,
                             self.old_work,
@@ -1239,7 +1421,7 @@ class WarpSolidEngine:
                             self.trial_u,
                             self.visco_mat_dev,
                             z,
-                            D(dt),
+                            Float64(dt),
                             self.ev_old,
                             self.ev_new,
                             self.acc_old,
@@ -1255,12 +1437,14 @@ class WarpSolidEngine:
                         ],
                     )
                 self.bad.zero_()
-                ok, err = self._compute_residual()
+                ok, residual_error = self._compute_residual()
                 if not ok:
                     return False, 0, float("inf")
                 n_iter = 0
-                if err > tol_nr:
-                    self._linear_solve(a, pre, self.rhs, tol=1e-11)
+                if residual_error > tol_nr:
+                    self._linear_solve(
+                        stiffness, preconditioner_op, self.rhs, tol=1e-11
+                    )
                     wp.launch(
                         _solid_add_du,
                         self.n_nodes,
@@ -1277,8 +1461,8 @@ class WarpSolidEngine:
                             self.grad,
                             self.weight,
                             self.trial_u,
-                            D(bulk),
-                            D(shear),
+                            Float64(bulk),
+                            Float64(shear),
                             self.old_strain,
                             self.old_stress,
                             self.old_work,
@@ -1300,7 +1484,7 @@ class WarpSolidEngine:
                             self.trial_u,
                             self.visco_mat_dev,
                             z,
-                            D(dt),
+                            Float64(dt),
                             self.ev_old,
                             self.ev_new,
                             self.acc_old,
@@ -1315,9 +1499,9 @@ class WarpSolidEngine:
                             1,
                         ],
                     )
-                ok, err = self._compute_residual()
-                self.has_trial = ok and err <= tol_nr
-                return self.has_trial, n_iter, err
+                ok, residual_error = self._compute_residual()
+                self.has_trial = ok and residual_error <= tol_nr
+                return self.has_trial, n_iter, residual_error
 
             # Nonlinear 3D Newton (NEOHC, EPCHA, EPICP) with tangent BC predictor
             wp.launch(
@@ -1329,10 +1513,10 @@ class WarpSolidEngine:
             # The subsequent Newton iterations still use the plastic tangent.
             if elastic_initial_guess and self.law_name in ("EPICP", "EPCHA"):
                 assert self.props is not None
-                young, nu = self.props[:2]
-                bulk = float(young / (3.0 * (1.0 - 2.0 * nu)))
-                shear = float(young / (2.0 * (1.0 + nu)))
-                a, pre = self._get_iso_bsr(mask_key, bulk, shear)
+                young, poisson_ratio = self.props[:2]
+                bulk = float(young / (3.0 * (1.0 - 2.0 * poisson_ratio)))
+                shear = float(young / (2.0 * (1.0 + poisson_ratio)))
+                stiffness, preconditioner_op = self._get_iso_bsr(mask_key, bulk, shear)
                 wp.copy(self.trial_fint, self.fint)
                 self.bad.zero_()
                 self._compute_residual()
@@ -1344,8 +1528,8 @@ class WarpSolidEngine:
                         self.grad,
                         self.weight,
                         self.free,
-                        D(bulk),
-                        D(shear),
+                        Float64(bulk),
+                        Float64(shear),
                         self.du_bc,
                         self.rhs,
                     ],
@@ -1368,10 +1552,10 @@ class WarpSolidEngine:
                         self.blocks,
                     ],
                 )
-                a = bsr_from_triplets(
+                stiffness = bsr_from_triplets(
                     self.n_nodes, self.n_nodes, self.rows, self.cols, self.blocks
                 )
-                pre = self.grid_pre or preconditioner(a, "diag")
+                preconditioner_op = self.grid_pre or preconditioner(stiffness, "diag")
                 self.bad.zero_()
                 self._compute_residual()
                 wp.launch(
@@ -1387,24 +1571,24 @@ class WarpSolidEngine:
                         self.rhs,
                     ],
                 )
-            self._linear_solve(a, pre, self.rhs, tol=1e-11)
+            self._linear_solve(stiffness, preconditioner_op, self.rhs, tol=1e-11)
             wp.launch(
                 _solid_add_du, self.n_nodes, inputs=[self.trial_u, self.du, self.free]
             )
 
             last_err = float("inf")
-            for it in range(1, max_subiter + 1):
+            for iteration in range(1, max_subiter + 1):
                 if not self._eval_nonlinear(self.trial_u):
                     self.has_trial = False
-                    return False, it, float("inf")
+                    return False, iteration, float("inf")
                 ok, last_err = self._compute_residual()
                 if not ok:
                     self.has_trial = False
-                    return False, it, float("inf")
+                    return False, iteration, float("inf")
                 if last_err <= tol_nr:
                     self.has_trial = True
-                    return True, it, last_err
-                if it == max_subiter:
+                    return True, iteration, last_err
+                if iteration == max_subiter:
                     break
                 wp.launch(
                     _solid_assemble_general,
@@ -1420,11 +1604,11 @@ class WarpSolidEngine:
                         self.blocks,
                     ],
                 )
-                a = bsr_from_triplets(
+                stiffness = bsr_from_triplets(
                     self.n_nodes, self.n_nodes, self.rows, self.cols, self.blocks
                 )
-                pre = self.grid_pre or preconditioner(a, "diag")
-                self._linear_solve(a, pre, self.rhs, tol=1e-11)
+                preconditioner_op = self.grid_pre or preconditioner(stiffness, "diag")
+                self._linear_solve(stiffness, preconditioner_op, self.rhs, tol=1e-11)
                 wp.launch(
                     _solid_add_du,
                     self.n_nodes,
@@ -1489,26 +1673,33 @@ class WarpSolidEngine:
         if self.law_name in ("ZENER_closed", "PRONK_closed"):
             assert self._visco_mat_host is not None
             z = self.law_name == "ZENER_closed"
-            ev = (self.ev_new if self.has_trial else self.ev_old).numpy()
+            viscous_strain = (self.ev_new if self.has_trial else self.ev_old).numpy()
             acc = (self.acc_new if self.has_trial else self.acc_old).numpy()
             state = np.zeros(
                 (8 if z else 7 + 7 * self._nb, self.n_gp), dtype=np.float64
             )
-            for b in range(self._nb):
-                start = 1 if z else 7 + 7 * b
-                state[start] = acc[:, b]
-                state[start + 1 : start + 7] = _mat3_to_voigt(ev[:, b], strain=True)
+            for branch in range(self._nb):
+                start = 1 if z else 7 + 7 * branch
+                state[start] = acc[:, branch]
+                state[start + 1 : start + 7] = _mat3_to_voigt(
+                    viscous_strain[:, branch], strain=True
+                )
                 if not z:
                     ratio = (
-                        self._visco_mat_host[b + 1, :2] / self._visco_mat_host[0, :2]
+                        self._visco_mat_host[branch + 1, :2]
+                        / self._visco_mat_host[0, :2]
                     )
-                    vol = (
-                        np.trace(ev[:, b], axis1=1, axis2=2)[:, None, None]
+                    volumetric_strain = (
+                        np.trace(viscous_strain[:, branch], axis1=1, axis2=2)[
+                            :, None, None
+                        ]
                         * np.eye(3)
                         / 3.0
                     )
                     state[1:7] += _mat3_to_voigt(
-                        ev[:, b] * ratio[1] + vol * (ratio[0] - ratio[1]), strain=True
+                        viscous_strain[:, branch] * ratio[1]
+                        + volumetric_strain * (ratio[0] - ratio[1]),
+                        strain=True,
                     )
             return state
         return (self.trial_state if self.has_trial else self.old_state).numpy()
@@ -1559,12 +1750,16 @@ class WarpSolidEngine:
     ) -> np.ndarray:
         with wp.ScopedDevice(self.device):
             self._set_free_mask(fixed_dof)
-            t6 = np.asarray(tang6, dtype=np.float64)
-            if t6.shape == (6, 6):
-                t6 = np.broadcast_to(t6[:, :, None], (6, 6, self.n_gp)).copy()
-            elif t6.strides[2] == 0:
-                t6 = np.broadcast_to(t6[:, :, :1], (6, 6, self.n_gp)).copy()
-            self._hybrid_t6.assign(np.ascontiguousarray(t6))
+            voigt_tangent = np.asarray(tang6, dtype=np.float64)
+            if voigt_tangent.shape == (6, 6):
+                voigt_tangent = np.broadcast_to(
+                    voigt_tangent[:, :, None], (6, 6, self.n_gp)
+                ).copy()
+            elif voigt_tangent.strides[2] == 0:
+                voigt_tangent = np.broadcast_to(
+                    voigt_tangent[:, :, :1], (6, 6, self.n_gp)
+                ).copy()
+            self._hybrid_t6.assign(np.ascontiguousarray(voigt_tangent))
             wp.launch(
                 _solid_tang6_to_81, self.n_gp, inputs=[self._hybrid_t6, self.tang81]
             )
@@ -1582,14 +1777,14 @@ class WarpSolidEngine:
                     self.blocks,
                 ],
             )
-            a = bsr_from_triplets(
+            stiffness = bsr_from_triplets(
                 self.n_nodes, self.n_nodes, self.rows, self.cols, self.blocks
             )
-            pre = self.grid_pre or preconditioner(a, "diag")
+            preconditioner_op = self.grid_pre or preconditioner(stiffness, "diag")
             self.rhs.assign(
                 np.ascontiguousarray(
                     rhs_flat.reshape(3, self.n_nodes).T, dtype=np.float64
                 )
             )
-            self._linear_solve(a, pre, self.rhs, tol=rtol)
+            self._linear_solve(stiffness, preconditioner_op, self.rhs, tol=rtol)
             return np.ascontiguousarray(self.du.numpy().T.ravel())
