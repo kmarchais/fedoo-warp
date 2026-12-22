@@ -1,6 +1,6 @@
 [project]
 name = "fedoo-warp"
-version = "0.1.0"
+version = "0.1.1"
 requires-python = ">=3.11"
 dependencies = ["numpy>=2", "warp-lang>=1.20.1", "fedoo>=1.3"]
 
@@ -15,7 +15,7 @@ requires = ["uv_build>=0.9,<0.14"]
 build-backend = "uv_build"
 
 [project.optional-dependencies]
-plasticity = ["simcoon-warp>=0.1.0"]
+plasticity = ["simcoon-warp>=0.1.1"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff", "ty"]

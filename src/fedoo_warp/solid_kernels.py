@@ -10,12 +10,7 @@ import numpy as np
 import warp as wp
 from fedoo.lib_elements.hexahedron import Hex8, Hex20
 from fedoo.lib_elements.tetrahedron import Tet4, Tet10
-from simcoon_warp.chaboche import (
-    _epcha_primal,  # ruff: ignore[import-private-name]  # Same point update as the Simcoon batch.
-    epcha_consistent_tangent,
-    epcha_work_increments,
-)
-from simcoon_warp.chaboche import vec6d as VoigtVector  # ruff: ignore[lowercase-imported-as-non-lowercase]  # Public alias in the original material package.
+from simcoon_warp.chaboche import VoigtVector, epcha_point, load_voigt
 from simcoon_warp.hyperelastic import (
     hencky_log_strain,
     neohc_cauchy_and_pk1,
@@ -83,42 +78,76 @@ def _voigt_idx(i: int, j: int) -> int:
 @wp.func
 def _store_sym21(material_tangent: Any, point: int, tang21: ScalarField) -> None:
     """Pack a symmetric 6x6 Voigt tangent into 21 contiguous FP64 entries per point."""
-    half = Float64(0.5)
-    tang21[point, 0] = Float64(material_tangent[0, 0])
-    tang21[point, 1] = Float64(half * (material_tangent[0, 1] + material_tangent[1, 0]))
-    tang21[point, 2] = Float64(half * (material_tangent[0, 2] + material_tangent[2, 0]))
-    tang21[point, 3] = Float64(half * (material_tangent[0, 3] + material_tangent[3, 0]))
-    tang21[point, 4] = Float64(half * (material_tangent[0, 4] + material_tangent[4, 0]))
-    tang21[point, 5] = Float64(half * (material_tangent[0, 5] + material_tangent[5, 0]))
-    tang21[point, 6] = Float64(material_tangent[1, 1])
-    tang21[point, 7] = Float64(half * (material_tangent[1, 2] + material_tangent[2, 1]))
-    tang21[point, 8] = Float64(half * (material_tangent[1, 3] + material_tangent[3, 1]))
-    tang21[point, 9] = Float64(half * (material_tangent[1, 4] + material_tangent[4, 1]))
-    tang21[point, 10] = Float64(
-        half * (material_tangent[1, 5] + material_tangent[5, 1])
+    for row in range(6):
+        # The upper triangle is stored row by row.
+        start = row * (13 - row) // 2
+        for column in range(6):
+            if column == row:
+                tang21[point, start] = Float64(material_tangent[row, row])
+            elif column > row:
+                tang21[point, start + column - row] = Float64(0.5) * (
+                    material_tangent[row, column] + material_tangent[column, row]
+                )
+
+
+@wp.func
+def _small_strain(
+    cells: IndexField,
+    grad: VectorField3D,
+    displacement: VectorArray,
+    element: int,
+    quadrature: int,
+    initial: Tensor3D,
+) -> VoigtVector:
+    """Add the given macro gradient before computing engineering strain."""
+    grad_u = initial
+    for local_node in range(cells.shape[1]):
+        grad_u += wp.outer(
+            displacement[cells[element, local_node]],
+            grad[element, quadrature, local_node],
+        )
+    return VoigtVector(
+        grad_u[0, 0],
+        grad_u[1, 1],
+        grad_u[2, 2],
+        grad_u[0, 1] + grad_u[1, 0],
+        grad_u[0, 2] + grad_u[2, 0],
+        grad_u[1, 2] + grad_u[2, 1],
     )
-    tang21[point, 11] = Float64(material_tangent[2, 2])
-    tang21[point, 12] = Float64(
-        half * (material_tangent[2, 3] + material_tangent[3, 2])
+
+
+@wp.func
+def _stress_tensor(stress_vector: VoigtVector) -> Tensor3D:
+    return Tensor3D(
+        stress_vector[0],
+        stress_vector[3],
+        stress_vector[4],
+        stress_vector[3],
+        stress_vector[1],
+        stress_vector[5],
+        stress_vector[4],
+        stress_vector[5],
+        stress_vector[2],
     )
-    tang21[point, 13] = Float64(
-        half * (material_tangent[2, 4] + material_tangent[4, 2])
-    )
-    tang21[point, 14] = Float64(
-        half * (material_tangent[2, 5] + material_tangent[5, 2])
-    )
-    tang21[point, 15] = Float64(material_tangent[3, 3])
-    tang21[point, 16] = Float64(
-        half * (material_tangent[3, 4] + material_tangent[4, 3])
-    )
-    tang21[point, 17] = Float64(
-        half * (material_tangent[3, 5] + material_tangent[5, 3])
-    )
-    tang21[point, 18] = Float64(material_tangent[4, 4])
-    tang21[point, 19] = Float64(
-        half * (material_tangent[4, 5] + material_tangent[5, 4])
-    )
-    tang21[point, 20] = Float64(material_tangent[5, 5])
+
+
+@wp.func
+def _scatter_force(
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    element: int,
+    quadrature: int,
+    stress_tensor: Tensor3D,
+    internal_force: VectorArray,
+) -> None:
+    point_weight = weight[element, quadrature]
+    for local_node in range(cells.shape[1]):
+        wp.atomic_add(
+            internal_force,
+            cells[element, local_node],
+            (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
+        )
 
 
 @kernel
@@ -719,169 +748,39 @@ def _epcha_kernel() -> wp.Kernel:
         :math:`\Delta\varepsilon=\varepsilon-\varepsilon_n` at fixed history.
         """
         element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-        element_count = cells.shape[0]
-        width = cells.shape[1]
-        point = quadrature * element_count + element
-        grad_u = Tensor3D()
-        for local_node in range(width):
-            grad_u += wp.outer(
-                displacement[cells[element, local_node]],
-                grad[element, quadrature, local_node],
-            )
-        strain_vector = VoigtVector(
-            grad_u[0, 0],
-            grad_u[1, 1],
-            grad_u[2, 2],
-            grad_u[0, 1] + grad_u[1, 0],
-            grad_u[0, 2] + grad_u[2, 0],
-            grad_u[1, 2] + grad_u[2, 1],
+        point = quadrature * cells.shape[0] + element
+        strain = _small_strain(
+            cells, grad, displacement, element, quadrature, Tensor3D()
         )
-        strain_old = VoigtVector(
-            old_strain[0, point],
-            old_strain[1, point],
-            old_strain[2, point],
-            old_strain[3, point],
-            old_strain[4, point],
-            old_strain[5, point],
-        )
-        delta_strain = strain_vector - strain_old
-        stress_old = VoigtVector(
-            old_stress[0, point],
-            old_stress[1, point],
-            old_stress[2, point],
-            old_stress[3, point],
-            old_stress[4, point],
-            old_stress[5, point],
-        )
-        plastic_old = VoigtVector(
-            old_state[2, point],
-            old_state[3, point],
-            old_state[4, point],
-            old_state[5, point],
-            old_state[6, point],
-            old_state[7, point],
-        )
-        backstrain_1_old = VoigtVector(
-            old_state[8, point],
-            old_state[9, point],
-            old_state[10, point],
-            old_state[11, point],
-            old_state[12, point],
-            old_state[13, point],
-        )
-        backstrain_2_old = VoigtVector(
-            old_state[14, point],
-            old_state[15, point],
-            old_state[16, point],
-            old_state[17, point],
-            old_state[18, point],
-            old_state[19, point],
-        )
-        eqp_old = old_state[1, point]
-        (
-            ok,
-            eqp,
-            plastic_strain,
-            backstrain_1,
-            backstrain_2,
-            stress_vector,
-            delta_p,
-            _den,
-            _nv,
-        ) = _epcha_primal(
-            props[0],
-            props[1],
-            props[3],
-            props[4],
-            props[5],
-            props[6],
-            props[7],
-            props[8],
-            props[9],
-            strain_old,
-            delta_strain,
-            eqp_old,
-            plastic_old,
-            backstrain_1_old,
-            backstrain_2_old,
+        previous = load_voigt(old_strain, 0, point)
+        ok, stress, tangent, increments = epcha_point(
+            props,
+            previous,
+            strain - previous,
+            load_voigt(old_stress, 0, point),
+            old_state,
+            trial_state,
+            point,
+            1,
         )
         if ok == 0:
             wp.atomic_max(failure_flag, 0, 1)
             return
-        tangent_ok, material_tangent = epcha_consistent_tangent(
-            props[0],
-            props[1],
-            props[3],
-            props[4],
-            props[5],
-            props[6],
-            props[7],
-            props[8],
-            props[9],
-            strain_old,
-            delta_strain,
-            eqp_old,
-            plastic_old,
-            backstrain_1_old,
-            backstrain_2_old,
-            delta_p,
-            1,
-        )
-        if tangent_ok == 0:
-            wp.atomic_max(failure_flag, 0, 1)
-            return
-        total_work, elastic_work, stored_work, dissipation = epcha_work_increments(
-            props[4],
-            props[5],
-            props[6],
-            props[8],
-            delta_strain,
-            stress_old,
-            stress_vector,
-            eqp_old,
-            eqp,
-            plastic_old,
-            plastic_strain,
-            backstrain_1_old,
-            backstrain_1,
-            backstrain_2_old,
-            backstrain_2,
-        )
-        trial_state[0, point] = old_state[0, point]
-        trial_state[1, point] = eqp
         for k in range(6):
-            trial_strain[k, point] = strain_vector[k]
-            trial_stress[k, point] = stress_vector[k]
-            trial_state[2 + k, point] = plastic_strain[k]
-            trial_state[8 + k, point] = backstrain_1[k]
-            trial_state[14 + k, point] = backstrain_2[k]
-        for k in range(20, 33):
-            trial_state[k, point] = old_state[k, point]
-        trial_work[0, point] = old_work[0, point] + total_work
-        trial_work[1, point] = old_work[1, point] + elastic_work
-        trial_work[2, point] = old_work[2, point] + stored_work
-        trial_work[3, point] = old_work[3, point] + dissipation
-
-        _store_sym21(material_tangent, point, tang21)
-
-        stress_tensor = Tensor3D(
-            stress_vector[0],
-            stress_vector[3],
-            stress_vector[4],
-            stress_vector[3],
-            stress_vector[1],
-            stress_vector[5],
-            stress_vector[4],
-            stress_vector[5],
-            stress_vector[2],
+            trial_strain[k, point] = strain[k]
+            trial_stress[k, point] = stress[k]
+        for k in range(4):
+            trial_work[k, point] = old_work[k, point] + increments[k]
+        _store_sym21(tangent, point, tang21)
+        _scatter_force(
+            cells,
+            grad,
+            weight,
+            element,
+            quadrature,
+            _stress_tensor(stress),
+            internal_force,
         )
-        point_weight = weight[element, quadrature]
-        for local_node in range(width):
-            wp.atomic_add(
-                internal_force,
-                cells[element, local_node],
-                (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
-            )
 
     return _solid_eval_epcha
 
@@ -923,47 +822,13 @@ def _epicp_kernel(
         bad: IndexArray,
     ) -> None:
         element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-        element_count = cells.shape[0]
-        width = cells.shape[1]
-        point = quadrature * element_count + element
-        grad_u = Tensor3D()
-        for local_node in range(width):
-            grad_u += wp.outer(
-                displacement[cells[element, local_node]],
-                grad[element, quadrature, local_node],
-            )
-        strain_vector = VoigtVector(
-            grad_u[0, 0],
-            grad_u[1, 1],
-            grad_u[2, 2],
-            grad_u[0, 1] + grad_u[1, 0],
-            grad_u[0, 2] + grad_u[2, 0],
-            grad_u[1, 2] + grad_u[2, 1],
+        point = quadrature * cells.shape[0] + element
+        strain_vector = _small_strain(
+            cells, grad, displacement, element, quadrature, Tensor3D()
         )
-        strain_old = VoigtVector(
-            old_strain[0, point],
-            old_strain[1, point],
-            old_strain[2, point],
-            old_strain[3, point],
-            old_strain[4, point],
-            old_strain[5, point],
-        )
-        stress_old = VoigtVector(
-            old_stress[0, point],
-            old_stress[1, point],
-            old_stress[2, point],
-            old_stress[3, point],
-            old_stress[4, point],
-            old_stress[5, point],
-        )
-        plastic_old = VoigtVector(
-            old_state[2, point],
-            old_state[3, point],
-            old_state[4, point],
-            old_state[5, point],
-            old_state[6, point],
-            old_state[7, point],
-        )
+        strain_old = load_voigt(old_strain, 0, point)
+        stress_old = load_voigt(old_stress, 0, point)
+        plastic_old = load_voigt(old_state, 2, point)
         if wp.static(pass_props):
             (
                 stress_vector,
@@ -1033,24 +898,15 @@ def _epicp_kernel(
         trial_work[2, point] = old_work[2, point] + stored_work
         trial_work[3, point] = old_work[3, point] + dissipation
         _store_sym21(material_tangent, point, tang21)
-        stress_tensor = Tensor3D(
-            stress_vector[0],
-            stress_vector[3],
-            stress_vector[4],
-            stress_vector[3],
-            stress_vector[1],
-            stress_vector[5],
-            stress_vector[4],
-            stress_vector[5],
-            stress_vector[2],
+        _scatter_force(
+            cells,
+            grad,
+            weight,
+            element,
+            quadrature,
+            _stress_tensor(stress_vector),
+            internal_force,
         )
-        point_weight = weight[element, quadrature]
-        for local_node in range(width):
-            wp.atomic_add(
-                internal_force,
-                cells[element, local_node],
-                (stress_tensor * grad[element, quadrature, local_node]) * point_weight,
-            )
 
     return _solid_eval_epicp
 
