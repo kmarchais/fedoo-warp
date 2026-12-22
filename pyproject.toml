@@ -77,27 +77,29 @@ runtime-evaluated-decorators = ["warp.kernel", "warp.func", "fedoo_warp._typing.
 ]
 # Warp specializes scalar types at launch. Host callbacks also use optional
 # attributes specific to each of the two experimental Fedoo branches.
-"src/fedoo_warp/{periodic,point_law,backend,resident,solid_kernels,plane_accel}.py" = ["any-type"]
+"src/fedoo_warp/{periodic,point_law,backend,experimental,resident,solid_kernels,plane_accel}.py" = ["any-type"]
 # Preserve the NumPy and Fedoo callback arguments, including unused context.
 "src/fedoo_warp/{backend,resident,point_law}.py" = ["unused-method-parameter"]
 "tests/test_warp_backend.py" = ["unused-method-parameter"]
 # Element dimension, tensor rank and material property counts follow Fedoo and
 # Simcoon. Exact zeros select boundary conditions and constitutive branches.
-"src/fedoo_warp/{backend,periodic,plane_accel,plane_kernels,solid_grid}.py" = ["magic-value-comparison"]
+"src/fedoo_warp/{backend,experimental,periodic,plane_accel,plane_kernels,solid_grid}.py" = ["magic-value-comparison"]
 "src/fedoo_warp/{backend,periodic,plane_kernels,solid_kernels}.py" = ["float-equality-comparison"]
-# The optional backend uses Fedoo internals and imports both experimental APIs
-# lazily. Material dispatch rejects unsupported laws and layouts early.
-"src/fedoo_warp/backend.py" = [
+# Fedoo adapters access assembly internals and defer imports until dispatch.
+"src/fedoo_warp/{backend,experimental}.py" = [
     "private-member-access",
     "import-outside-top-level",
-    "unused-self",
+    "too-many-boolean-expressions",
+]
+# Model selection must reject unsupported materials, quadratures and layouts.
+"src/fedoo_warp/backend.py" = [
     "too-many-return-statements",
     "complex-structure",
     "too-many-branches",
     "too-many-locals",
-    "too-many-boolean-expressions",
-    "too-many-parameters",
 ]
+# Match the callback signatures in the experimental execution fork.
+"src/fedoo_warp/experimental.py" = ["unused-self", "too-many-parameters"]
 "src/fedoo_warp/solid_grid.py" = ["too-many-boolean-expressions"]
 # The verification cases compare full host and device histories.
 "tests/{test_explicit,test_implicit}.py" = ["too-many-locals"]

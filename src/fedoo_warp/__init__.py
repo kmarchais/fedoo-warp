@@ -8,35 +8,51 @@ from typing import TYPE_CHECKING
 from .solver import PreparedCG, solve
 
 if TYPE_CHECKING:
-    from .backend import (
-        DeviceStatev,
-        WarpHybridPlaneBackend,
-        WarpHybridSolidBackend,
-        WarpPlaneExecutionBackend,
-        WarpSolidExecutionBackend,
-        attach,
-        verified_solver,
-    )
-    from .periodic import (
-        periodic_bpx,
-        periodic_effective_stiffness,
-        periodic_mapping,
-        periodic_rve_solve,
-    )
+    from .backend import DeviceStatev as DeviceStatev
+    from .backend import WarpPlaneExecutionBackend as WarpPlaneExecutionBackend
+    from .backend import WarpSolidExecutionBackend as WarpSolidExecutionBackend
+    from .backend import verified_solver
+    from .experimental import WarpHybridPlaneBackend as WarpHybridPlaneBackend
+    from .experimental import WarpHybridSolidBackend as WarpHybridSolidBackend
+    from .experimental import attach as attach
+    from .periodic import periodic_bpx as periodic_bpx
+    from .periodic import periodic_effective_stiffness as periodic_effective_stiffness
+    from .periodic import periodic_mapping as periodic_mapping
+    from .periodic import periodic_rve_solve as periodic_rve_solve
     from .point_law import PlaneStrainLaw
     from .resident import resident_solver
 
+__all__ = [
+    "PlaneStrainLaw",
+    "PreparedCG",
+    "resident_solver",
+    "solve",
+    "verified_solver",
+]
+
 
 def __getattr__(name: str) -> object:
-    """Keep the basic sparse solver usable without the plasticity extra."""
-    if name not in __all__:
+    """Load optional solvers only when a caller requests them."""
+    # Existing scripts may still import the experimental and periodic helpers by name.
+    modules = {
+        "DeviceStatev": ".backend",
+        "WarpPlaneExecutionBackend": ".backend",
+        "WarpSolidExecutionBackend": ".backend",
+        "verified_solver": ".backend",
+        "WarpHybridPlaneBackend": ".experimental",
+        "WarpHybridSolidBackend": ".experimental",
+        "attach": ".experimental",
+        "periodic_bpx": ".periodic",
+        "periodic_effective_stiffness": ".periodic",
+        "periodic_mapping": ".periodic",
+        "periodic_rve_solve": ".periodic",
+        "PlaneStrainLaw": ".point_law",
+        "resident_solver": ".resident",
+    }
+    module = modules.get(name)
+    if module is None:
         msg = f"module {__name__!r} has no attribute {name!r}"
         raise AttributeError(msg)
-    module = ".periodic" if name.startswith("periodic_") else ".backend"
-    if name == "PlaneStrainLaw":
-        module = ".point_law"
-    if name == "resident_solver":
-        module = ".resident"
     try:
         value = getattr(import_module(module, __name__), name)
     except ModuleNotFoundError as exc:
@@ -46,22 +62,3 @@ def __getattr__(name: str) -> object:
         raise
     globals()[name] = value
     return value
-
-
-__all__ = [
-    "DeviceStatev",
-    "PlaneStrainLaw",
-    "PreparedCG",
-    "WarpHybridPlaneBackend",
-    "WarpHybridSolidBackend",
-    "WarpPlaneExecutionBackend",
-    "WarpSolidExecutionBackend",
-    "attach",
-    "periodic_bpx",
-    "periodic_effective_stiffness",
-    "periodic_mapping",
-    "periodic_rve_solve",
-    "resident_solver",
-    "solve",
-    "verified_solver",
-]

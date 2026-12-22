@@ -1,6 +1,10 @@
 # fedoo-warp
 
-Use a Warp conjugate gradient solver with Fedoo for real symmetric positive definite systems. The basic solver runs with stock Fedoo. Choose a device when setting the solver on a linear problem.
+Build the mesh, material, loads and boundary conditions in Fedoo. Choose a Warp solver on the same Fedoo problem. Fedoo controls the load steps and provides the results.
+
+## Linear problems with stock Fedoo
+
+Install from this checkout with `uv pip install .`. For a real symmetric positive definite system, select the solver before calling `solve`.
 
 ```python
 import fedoo_warp
@@ -9,53 +13,46 @@ problem.set_solver(fedoo_warp.solve, device="cuda:0")
 problem.solve()
 ```
 
-Install the package from this checkout with `uv pip install .`. The basic solver works without the plasticity extra. To exercise the nonlinear solvers and run the test suite, clone [simcoon-warp](https://github.com/kmarchais/simcoon-warp) next to this checkout and use a Python 3.12 environment.
+Fedoo assembles the matrix on the CPU. Warp solves the reduced system with conjugate gradients. For repeated right-hand sides with an unchanged matrix, reuse `fedoo_warp.PreparedCG(matrix)`.
+
+## Nonlinear static problems
+
+The nonlinear plugin needs [Fedoo’s increment hook](https://github.com/3MAH/fedoo/pull/123) and [simcoon-warp](https://github.com/kmarchais/simcoon-warp). Clone both Warp packages next to each other. From the fedoo-warp checkout, install the tested revision in an active Python 3.12 environment.
 
 ```sh
-uv venv --python 3.12
-uv pip install "../simcoon-warp" ".[plasticity]" pytest
-uv run --no-sync python -m pytest -q
+uv pip install "../simcoon-warp" ".[plasticity]" "fedoo @ git+https://github.com/3MAH/fedoo.git@de810c1fea14af4023ee8cbf676f28caeaf23d00"
 ```
 
-## Verified static increments
-
-Both nonlinear providers use the external solver hook in [Fedoo #123](https://github.com/3MAH/fedoo/pull/123). Install the tested Fedoo revision in the same environment. The other Fedoo performance changes are optional.
-
-```sh
-uv pip install "fedoo @ git+https://github.com/3MAH/fedoo.git@dd5fb454ebbecd25151259b22e892da6aa0d2c21"
-```
-
-Set the loads and force convergence criterion on a fresh nonlinear problem before creating the solver.
+On a fresh problem with loads and boundary conditions already defined, select a force criterion and pass the solver to Fedoo.
 
 ```python
-provider = fedoo_warp.verified_solver(problem, fallback="cpu")
-problem.nlsolve(dt=0.25, tmax=1.0, tol_nr=1e-8, increment_solver=provider)
+import fedoo_warp
+
+problem.set_nr_criterion("Force")
+problem.nlsolve(
+    dt=0.25,
+    tmax=1.0,
+    tol_nr=1e-8,
+    increment_solver=fedoo_warp.resident_solver(problem),
+)
 ```
 
-Fedoo checks constraints, material state and force equilibrium on the CPU. The provider supports selected static plane strain Tri3 and solid displacement problems. Unsupported configurations warn and use Fedoo with this fallback setting. Numerical failures propagate.
+- **`resident_solver`** keeps material history on the device. Fedoo checks the displacement constraints and force residual using Warp's internal forces. Read fields through the original assembly or `problem.get_results` and copy arrays to keep snapshots. Host stiffness and displacement gradients are unavailable. Calling `problem.reset()` restores the CPU assembly and clears the solution.
+- **`verified_solver`** asks Fedoo to recompute the material response on the CPU for an independent check. Use it in place of `resident_solver` on a fresh problem.
 
-## Resident static increments
+Both require a single stress equilibrium assembly and zero initial state. For Tri3 plane strain, set `n_elm_gp=1` when you create the assembly. For Hex8, Hex20, Tet4 and Tet10 solids, use the default quadrature. For a stateless custom plane strain material, use `PlaneStrainLaw`. General Python material callbacks, multipoint constraints, plane stress and dynamics need a different solver.
 
-To run the same problem with GPU material updates, install the same Fedoo proposal and select the resident provider on a fresh problem.
+By default, unsupported problems raise an error. Pass `fallback="cpu"` to either solver to warn and let Fedoo handle an unsupported configuration. Missing dependencies and numerical failures still raise errors.
 
-```python
-provider = fedoo_warp.resident_solver(problem)
-problem.nlsolve(dt=0.25, tmax=1.0, tol_nr=1e-8, increment_solver=provider)
-```
+## Other interfaces
 
-Fedoo applies boundary conditions, checks displacement constraints and tests force equilibrium using internal forces supplied by Warp. Use `verified_solver` to recompute the material response independently on the CPU. Both providers leave step acceptance and retries to Fedoo.
+Periodic homogenization helpers live in `fedoo_warp.periodic`. The hybrid solvers and `attach` in `fedoo_warp.experimental` require the separate Fedoo execution fork. Existing explicit imports from `fedoo_warp` still work.
 
-The resident provider installs a custom assembly. Read fields after each accepted step through the original assembly or `problem.get_results`. Copy arrays to keep snapshots. The device holds the material history, and the assembly downloads requested fields on demand. A host stiffness matrix and displacement gradients are unavailable. Call `problem.reset()` to restore the CPU assembly and clear the solution.
-
-Use `fallback="cpu"` to warn and keep the original assembly if the provider declines an unsupported configuration before the solve. The default raises an error. Start with a static force criterion, a single stress equilibrium assembly and zero initial state. Multipoint constraints, dynamics, plane stress and general Python material callbacks require other execution paths.
-
-The experimental `attach` interface requires the separate execution fork. Its tests skip when that API is absent.
+The standalone transient and static research solvers moved to `benchmarks.experiments` in this checkout. The wheel contains only the plugin. For research scripts, replace the `fedoo_warp` prefix on imports of `explicit`, `implicit`, `mesh` and `multilevel` with `benchmarks.experiments`.
 
 ## Local checks
 
-With the package and its test dependencies installed in the active environment, run these checks from the repository root.
-
-The CPU benchmark group supplies PyPardiso on x86-64 Windows and Linux. It is optional for applications. The nonlinear tests also need the plasticity extra described above.
+With the nonlinear dependencies installed, run the checks from the checkout. The optional CPU benchmark group supplies PyPardiso on x86-64 Windows and Linux.
 
 ```sh
 uv pip install --group dev --group cpu
