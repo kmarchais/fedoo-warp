@@ -1,21 +1,24 @@
-"""Fast FP32 structured stencil assembly, scaled BPX and CUDA-graph CG for 3D solids."""
+"""Mixed CUDA-graph CG with structured or sparse block matrices."""
 
 from __future__ import annotations
 
 import gc
 import math
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
+from warp.sparse import bsr_set_from_mapped_values, bsr_set_from_triplets, bsr_zeros
 
-from ._typing import kernel
+from ._typing import kernel, override
 
 Float32: Any = wp.float32
 Float64: Any = wp.float64
 Vector3F: Any = wp.vec3f
 Vector3D: Any = wp.vec3d
 Matrix3F: Any = wp.mat33f
+Matrix3D: Any = wp.mat33d
 _TILE_DIM = 256
 _STENCIL_SLOTS = 27
 _DIAG_SLOT = 13
@@ -23,14 +26,14 @@ _HEX8_NODES = 8
 _HEX8_PAIRS = 36
 _CG_BATCH = 10
 _CG_CHECK_STRIDE = 5
-_WARMED_DEVICES: set[str] = set()
+_WARMED_DEVICES: set[tuple[str, str]] = set()
 
 if TYPE_CHECKING:
     IndexArray = IndexField = ScalarArray32 = ScalarArray64 = ScalarField32 = (
         ScalarField64
     ) = ScalarField3D32 = VectorArray3F = VectorArray3D = VectorField2D3F = (
         VectorField3D
-    ) = MatrixArray3F = Any
+    ) = MatrixArray3F = MatrixArray3D = Any
 else:
     IndexArray = wp.array[wp.int32]
     IndexField = wp.array2d[wp.int32]
@@ -44,6 +47,7 @@ else:
     VectorField2D3F = wp.array2d[Vector3F]
     VectorField3D = wp.array3d[Vector3D]
     MatrixArray3F = wp.array[Matrix3F]
+    MatrixArray3D = wp.array[Matrix3D]
 
 
 def _upper_pairs(width: int) -> tuple[np.ndarray, np.ndarray]:
@@ -880,7 +884,218 @@ def _unpack_du_f64(
     )
 
 
-class StructuredSolidCG:
+class _GraphCG(ABC):
+    """Share rescaling, FP64 reductions, convergence checks and graph replay."""
+
+    device: str
+    n_nodes: int
+
+    @abstractmethod
+    def _apply_matrix(self) -> None: ...
+
+    @abstractmethod
+    def _precondition(self, rho_dst: ScalarArray64) -> None: ...
+
+    def _allocate_cg(self) -> None:
+        self.n_blocks_n = (self.n_nodes + _TILE_DIM - 1) // _TILE_DIM
+        self.x32 = wp.zeros(self.n_nodes, dtype=Vector3F)
+        self.r32 = wp.zeros(self.n_nodes, dtype=Vector3F)
+        self.p32 = wp.zeros(self.n_nodes, dtype=Vector3F)
+        self.z32 = wp.zeros(self.n_nodes, dtype=Vector3F)
+        self.ap32 = wp.zeros(self.n_nodes, dtype=Vector3F)
+
+        self.pap_partial = wp.zeros(self.n_blocks_n, dtype=Float64)
+        self.rho_partial = wp.zeros(self.n_blocks_n, dtype=Float64)
+        self.err_partial = wp.zeros(self.n_blocks_n, dtype=Float64)
+        self.norm_partial = wp.zeros(self.n_blocks_n, dtype=Float64)
+
+        self.rho = wp.zeros(1, dtype=Float64)
+        self.next_rho = wp.zeros(1, dtype=Float64)
+        self.pap = wp.zeros(1, dtype=Float64)
+        self.err_sq = wp.zeros(1, dtype=Float64)
+        self.tol_sq = wp.zeros(1, dtype=Float64)
+        self.norm_sq = wp.zeros(1, dtype=Float64)
+        self.rhs_scale = wp.zeros(1, dtype=Float64)
+        self.done = wp.zeros(1, dtype=wp.int32)
+        self.cg_iters = wp.zeros(1, dtype=wp.int32)
+        self.zero_done = wp.zeros(1, dtype=wp.int32)
+
+        self._init_graph: Any = None
+        self._batch_graph: Any = None
+        self._build_graphs()
+
+    def _run_init_unpacked(self) -> None:
+        self._precondition(self.rho)
+        wp.launch(_cg_copy_p_f32, self.n_nodes, inputs=[self.z32, self.p32, self.done])
+
+    def _run_batch_unpacked(self, batch: int) -> None:
+        rho_a, rho_b = self.rho, self.next_rho
+        for step in range(1, batch + 1):
+            do_check = 1 if (step % _CG_CHECK_STRIDE == 0) else 0
+            self._apply_matrix()
+            wp.launch_tiled(
+                _tile_finish_f64,
+                dim=[1],
+                inputs=[self.pap_partial, self.n_blocks_n, self.pap, self.done],
+                block_dim=_TILE_DIM,
+            )
+            wp.launch_tiled(
+                _cg_step_tiled_f32,
+                dim=[self.n_blocks_n],
+                inputs=[
+                    self.n_nodes,
+                    self.r32,
+                    self.ap32,
+                    rho_a,
+                    self.pap,
+                    self.err_partial,
+                    do_check,
+                    self.done,
+                ],
+                block_dim=_TILE_DIM,
+            )
+            if do_check:
+                wp.launch_tiled(
+                    _tile_finish_f64,
+                    dim=[1],
+                    inputs=[self.err_partial, self.n_blocks_n, self.err_sq, self.done],
+                    block_dim=_TILE_DIM,
+                )
+            self._precondition(rho_b)
+            wp.launch(
+                _cg_dir_x_f32,
+                self.n_nodes,
+                inputs=[
+                    self.x32,
+                    self.p32,
+                    self.z32,
+                    rho_b,
+                    rho_a,
+                    self.pap,
+                    self.done,
+                ],
+            )
+            if do_check:
+                wp.launch(
+                    _cg_check_f64,
+                    1,
+                    inputs=[
+                        self.err_sq,
+                        self.tol_sq,
+                        self.pap,
+                        rho_b,
+                        self.done,
+                        self.cg_iters,
+                        _CG_CHECK_STRIDE,
+                    ],
+                )
+            rho_a, rho_b = rho_b, rho_a
+
+    def _build_graphs(self) -> None:
+        if not wp.get_device(self.device).is_cuda:
+            return
+        with wp.ScopedDevice(self.device):
+            key = (self.device, type(self).__name__)
+            if key not in _WARMED_DEVICES:
+                self.done.fill_(1)
+                self._run_init_unpacked()
+                self._run_batch_unpacked(_CG_BATCH)
+                wp.synchronize()
+                self.done.zero_()
+                _WARMED_DEVICES.add(key)
+            was_gc = gc.isenabled()
+            gc.disable()
+            try:
+                wp.synchronize()
+                with wp.ScopedCapture(force_module_load=False) as cap_init:
+                    self._run_init_unpacked()
+                self._init_graph = cap_init.graph
+                with wp.ScopedCapture(force_module_load=False) as cap_batch:
+                    self._run_batch_unpacked(_CG_BATCH)
+                self._batch_graph = cap_batch.graph
+            finally:
+                if was_gc:
+                    gc.enable()
+
+    def solve(
+        self,
+        rhs64: VectorArray3D,
+        free64: VectorArray3D,
+        du64: VectorArray3D,
+        *,
+        rtol: float = 1e-4,
+        abs_tol: float = 0.0,
+        maxiter: int = 1000,
+    ) -> tuple[int, float]:
+        """Solve K du = rhs64 using rescaled FP32 PCG and return (iters, rel_err)."""
+        wp.launch_tiled(
+            _norm_sq_vec3d_tiled,
+            dim=[self.n_blocks_n],
+            inputs=[self.n_nodes, rhs64, free64, self.norm_partial],
+            block_dim=_TILE_DIM,
+        )
+        wp.launch_tiled(
+            _tile_finish_f64,
+            dim=[1],
+            inputs=[self.norm_partial, self.n_blocks_n, self.norm_sq, self.zero_done],
+            block_dim=_TILE_DIM,
+        )
+        wp.launch(
+            _scale_rhs_to_f32,
+            self.n_nodes,
+            inputs=[
+                rhs64,
+                free64,
+                self.norm_sq,
+                self.rhs_scale,
+                self.r32,
+                self.x32,
+                self.done,
+                self.cg_iters,
+            ],
+        )
+        wp.launch(
+            _init_cg_tol,
+            1,
+            inputs=[
+                self.rhs_scale,
+                Float64(rtol),
+                Float64(abs_tol),
+                self.tol_sq,
+                self.done,
+            ],
+        )
+        status = 0
+        batches = max(1, (maxiter + _CG_BATCH - 1) // _CG_BATCH)
+        if self._init_graph is not None and self._batch_graph is not None:
+            wp.capture_launch(self._init_graph)
+            for _ in range(batches):
+                wp.capture_launch(self._batch_graph)
+                if status := int(self.done.numpy()[0]):
+                    break
+        else:
+            self._run_init_unpacked()
+            for _ in range(batches):
+                self._run_batch_unpacked(_CG_BATCH)
+                if status := int(self.done.numpy()[0]):
+                    break
+        if status != 1:
+            msg = (
+                "Mixed CG broke down" if status else "Mixed CG iteration limit reached"
+            )
+            raise RuntimeError(msg)
+        wp.launch(
+            _unpack_du_f64,
+            self.n_nodes,
+            inputs=[self.x32, free64, self.rhs_scale, du64],
+        )
+        iters = int(self.cg_iters.numpy()[0])
+        err_sq = float(self.err_sq.numpy()[0]) if iters > 0 else 0.0
+        rel_err = math.sqrt(err_sq) if (0.0 <= err_sq < math.inf) else float("inf")
+        return iters, rel_err
+
+
+class StructuredSolidCG(_GraphCG):
     """Zero-atomic 27-point FP32 stencil assembly and CUDA-graph CG on regular Hex8."""
 
     def __init__(
@@ -895,7 +1110,6 @@ class StructuredSolidCG:
         self.n_nodes = side**3
         self.device = device
         self.w_coarse = Float32(w_coarse)
-        self.n_blocks_n = (self.n_nodes + _TILE_DIM - 1) // _TILE_DIM
 
         with wp.ScopedDevice(device):
             self.color_elems = [wp.array(c, dtype=wp.int32) for c in colors]
@@ -927,31 +1141,25 @@ class StructuredSolidCG:
                     break
                 level_side = (level_side + 1) // 2
 
-            self.x32 = wp.zeros(self.n_nodes, dtype=Vector3F)
-            self.r32 = wp.zeros(self.n_nodes, dtype=Vector3F)
-            self.p32 = wp.zeros(self.n_nodes, dtype=Vector3F)
-            self.z32 = wp.zeros(self.n_nodes, dtype=Vector3F)
-            self.ap32 = wp.zeros(self.n_nodes, dtype=Vector3F)
+            self._allocate_cg()
 
-            self.pap_partial = wp.zeros(self.n_blocks_n, dtype=Float64)
-            self.rho_partial = wp.zeros(self.n_blocks_n, dtype=Float64)
-            self.err_partial = wp.zeros(self.n_blocks_n, dtype=Float64)
-            self.norm_partial = wp.zeros(self.n_blocks_n, dtype=Float64)
-
-            self.rho = wp.zeros(1, dtype=Float64)
-            self.next_rho = wp.zeros(1, dtype=Float64)
-            self.pap = wp.zeros(1, dtype=Float64)
-            self.err_sq = wp.zeros(1, dtype=Float64)
-            self.tol_sq = wp.zeros(1, dtype=Float64)
-            self.norm_sq = wp.zeros(1, dtype=Float64)
-            self.rhs_scale = wp.zeros(1, dtype=Float64)
-            self.done = wp.zeros(1, dtype=wp.int32)
-            self.cg_iters = wp.zeros(1, dtype=wp.int32)
-            self.zero_done = wp.zeros(1, dtype=wp.int32)
-
-            self._init_graph: Any = None
-            self._batch_graph: Any = None
-            self._build_graphs()
+    @override
+    def _apply_matrix(self) -> None:
+        wp.launch_tiled(
+            _stencil_action_dot_f32,
+            dim=[self.n_blocks_n],
+            inputs=[
+                self.side,
+                self.n_nodes,
+                self.k_stencil,
+                self.free32,
+                self.p32,
+                self.ap32,
+                self.pap_partial,
+                self.done,
+            ],
+            block_dim=_TILE_DIM,
+        )
 
     def set_uniform_geometry(self, grad0: np.ndarray, weight0: np.ndarray) -> None:
         """Cache shared FP32 Hex8 gradients and weights for uniform Cartesian grids."""
@@ -1084,7 +1292,8 @@ class StructuredSolidCG:
                 )
         self._finalize_diag_and_levels()
 
-    def _run_bpx(self, rho_dst: ScalarArray64) -> None:
+    @override
+    def _precondition(self, rho_dst: ScalarArray64) -> None:
         fine = self.r32
         for level_side, vec_c, _, _, _ in self.levels[1:]:
             wp.launch(
@@ -1133,187 +1342,186 @@ class StructuredSolidCG:
             block_dim=_TILE_DIM,
         )
 
-    def _run_init_unpacked(self) -> None:
-        self._run_bpx(self.rho)
-        wp.launch(_cg_copy_p_f32, self.n_nodes, inputs=[self.z32, self.p32, self.done])
 
-    def _run_batch_unpacked(self, batch: int) -> None:
-        rho_a, rho_b = self.rho, self.next_rho
-        for step in range(1, batch + 1):
-            do_check = 1 if (step % _CG_CHECK_STRIDE == 0) else 0
-            wp.launch_tiled(
-                _stencil_action_dot_f32,
-                dim=[self.n_blocks_n],
-                inputs=[
-                    self.side,
-                    self.n_nodes,
-                    self.k_stencil,
-                    self.free32,
-                    self.p32,
-                    self.ap32,
-                    self.pap_partial,
-                    self.done,
-                ],
-                block_dim=_TILE_DIM,
-            )
-            wp.launch_tiled(
-                _tile_finish_f64,
-                dim=[1],
-                inputs=[self.pap_partial, self.n_blocks_n, self.pap, self.done],
-                block_dim=_TILE_DIM,
-            )
-            wp.launch_tiled(
-                _cg_step_tiled_f32,
-                dim=[self.n_blocks_n],
-                inputs=[
-                    self.n_nodes,
-                    self.r32,
-                    self.ap32,
-                    rho_a,
-                    self.pap,
-                    self.err_partial,
-                    do_check,
-                    self.done,
-                ],
-                block_dim=_TILE_DIM,
-            )
-            if do_check:
-                wp.launch_tiled(
-                    _tile_finish_f64,
-                    dim=[1],
-                    inputs=[self.err_partial, self.n_blocks_n, self.err_sq, self.done],
-                    block_dim=_TILE_DIM,
+_SLICE = 32
+
+
+@kernel
+def _pack_sparse(
+    offsets: IndexArray,
+    columns: IndexArray,
+    blocks: MatrixArray3D,
+    slices: IndexArray,
+    neighbors: IndexArray,
+    coefficients: ScalarField32,
+    inverse: MatrixArray3F,
+) -> None:
+    """Transpose each group of 32 block rows for contiguous warp reads."""
+    row = int(wp.tid())  # ty: ignore[invalid-argument-type]
+    index = slices[row // _SLICE] + row % _SLICE
+    for pos in range(offsets[row], offsets[row + 1]):
+        block = blocks[pos]
+        neighbors[index] = columns[pos]
+        for j in range(3):
+            for k in range(3):
+                coefficients[3 * j + k, index] = Float32(block[j, k])
+        if columns[pos] == row:
+            inv = wp.inverse(block)
+            diagonal = Matrix3F()
+            for j in range(3):
+                for k in range(3):
+                    diagonal[j, k] = Float32(inv[j, k])  # ty: ignore[not-subscriptable]  # Warp matrix overload.
+            inverse[row] = diagonal
+        index += _SLICE
+
+
+@kernel
+def _sparse_action_dot(
+    node_count: int,
+    offsets: IndexArray,
+    slices: IndexArray,
+    neighbors: IndexArray,
+    coefficients: ScalarField32,
+    direction: VectorArray3F,
+    product: VectorArray3F,
+    partial: ScalarArray64,
+    done: IndexArray,
+) -> None:
+    if done[0] != 0:
+        return
+    bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    row = bid * _TILE_DIM + tid
+    dot = Float64(0.0)
+    if row < node_count:
+        index = slices[row // _SLICE] + row % _SLICE
+        value = Vector3F()
+        for slot in range(offsets[row + 1] - offsets[row]):
+            pos = index + slot * _SLICE
+            vec = direction[neighbors[pos]]
+            for j in range(3):
+                value[j] = (
+                    value[j]
+                    + coefficients[3 * j, pos] * vec[0]
+                    + coefficients[3 * j + 1, pos] * vec[1]
+                    + coefficients[3 * j + 2, pos] * vec[2]
                 )
-            self._run_bpx(rho_b)
-            wp.launch(
-                _cg_dir_x_f32,
-                self.n_nodes,
-                inputs=[
-                    self.x32,
-                    self.p32,
-                    self.z32,
-                    rho_b,
-                    rho_a,
-                    self.pap,
-                    self.done,
-                ],
+        product[row] = value
+        for j in range(3):
+            dot += Float64(direction[row][j]) * Float64(value[j])
+    wp.tile_store(partial, wp.tile_sum(wp.tile(dot)), offset=bid)  # ty: ignore[no-matching-overload]
+
+
+@kernel
+def _block_jacobi_dot(
+    node_count: int,
+    inverse: MatrixArray3F,
+    residual: VectorArray3F,
+    preconditioned: VectorArray3F,
+    partial: ScalarArray64,
+    done: IndexArray,
+) -> None:
+    if done[0] != 0:
+        return
+    bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    row = bid * _TILE_DIM + tid
+    dot = Float64(0.0)
+    if row < node_count:
+        rhs = residual[row]
+        value = inverse[row] * rhs
+        preconditioned[row] = value
+        for j in range(3):
+            dot += Float64(rhs[j]) * Float64(value[j])
+    wp.tile_store(partial, wp.tile_sum(wp.tile(dot)), offset=bid)  # ty: ignore[no-matching-overload]
+
+
+class SparseSolidCG(_GraphCG):
+    """Reuse the element-to-block map for a fixed mesh, including masked entries."""
+
+    def __init__(self, nodes: int, device: str) -> None:
+        self.n_nodes = nodes
+        self.device = device
+        self.matrix: Any = bsr_zeros(nodes, nodes, Matrix3D, device=device)
+        self.mapping = None
+
+    def assemble(
+        self, rows: IndexArray, columns: IndexArray, blocks: MatrixArray3D
+    ) -> None:
+        """Sum in FP64 before rounding each assembled block once for PCG."""
+        if self.mapping is None:
+            self.mapping = bsr_set_from_triplets(
+                self.matrix,
+                rows,
+                columns,
+                blocks,
+                prune_numerical_zeros=False,
+                build_mapping=True,
             )
-            if do_check:
-                wp.launch(
-                    _cg_check_f64,
-                    1,
-                    inputs=[
-                        self.err_sq,
-                        self.tol_sq,
-                        self.pap,
-                        rho_b,
-                        self.done,
-                        self.cg_iters,
-                        _CG_CHECK_STRIDE,
-                    ],
-                )
-            rho_a, rho_b = rho_b, rho_a
+            self.matrix.nnz_sync()
+            widths = np.diff(self.matrix.offsets.numpy())
+            if np.any(widths == 0):
+                msg = "Mixed CG requires a connected element at every node"
+                raise ValueError(msg)
+            maxima = np.maximum.reduceat(widths, np.arange(0, self.n_nodes, _SLICE))
+            ends = np.cumsum(maxima, dtype=np.int64) * _SLICE
+            capacity = int(ends[-1])
+            self.slices = wp.array(np.r_[0, ends[:-1]].astype(np.int32), dtype=wp.int32)
+            self.neighbors = wp.empty(capacity, dtype=wp.int32)
+            self.coefficients = wp.empty((9, capacity), dtype=Float32)
+            self.inverse = wp.zeros(self.n_nodes, dtype=Matrix3F)
+            self._allocate_cg()
+        else:
+            bsr_set_from_mapped_values(self.matrix, self.mapping, blocks)
+        wp.launch(
+            _pack_sparse,
+            self.n_nodes,
+            inputs=[
+                self.matrix.offsets,
+                self.matrix.columns,
+                self.matrix.values,
+                self.slices,
+                self.neighbors,
+                self.coefficients,
+                self.inverse,
+            ],
+        )
 
-    def _build_graphs(self) -> None:
-        if not wp.get_device(self.device).is_cuda:
-            return
-        with wp.ScopedDevice(self.device):
-            if self.device not in _WARMED_DEVICES:
-                self.done.fill_(1)
-                self._run_init_unpacked()
-                self._run_batch_unpacked(_CG_BATCH)
-                wp.synchronize()
-                self.done.zero_()
-                _WARMED_DEVICES.add(self.device)
-            was_gc = gc.isenabled()
-            gc.disable()
-            try:
-                wp.synchronize()
-                with wp.ScopedCapture(force_module_load=False) as cap_init:
-                    self._run_init_unpacked()
-                self._init_graph = cap_init.graph
-                with wp.ScopedCapture(force_module_load=False) as cap_batch:
-                    self._run_batch_unpacked(_CG_BATCH)
-                self._batch_graph = cap_batch.graph
-            finally:
-                if was_gc:
-                    gc.enable()
-
-    def solve(
-        self,
-        rhs64: VectorArray3D,
-        free64: VectorArray3D,
-        du64: VectorArray3D,
-        *,
-        rtol: float = 1e-4,
-        abs_tol: float = 0.0,
-        maxiter: int = 1000,
-    ) -> tuple[int, float]:
-        """Solve K du = rhs64 using rescaled FP32 PCG and return (iters, rel_err)."""
+    @override
+    def _apply_matrix(self) -> None:
         wp.launch_tiled(
-            _norm_sq_vec3d_tiled,
+            _sparse_action_dot,
             dim=[self.n_blocks_n],
-            inputs=[self.n_nodes, rhs64, free64, self.norm_partial],
+            inputs=[
+                self.n_nodes,
+                self.matrix.offsets,
+                self.slices,
+                self.neighbors,
+                self.coefficients,
+                self.p32,
+                self.ap32,
+                self.pap_partial,
+                self.done,
+            ],
+            block_dim=_TILE_DIM,
+        )
+
+    @override
+    def _precondition(self, rho_dst: ScalarArray64) -> None:
+        wp.launch_tiled(
+            _block_jacobi_dot,
+            dim=[self.n_blocks_n],
+            inputs=[
+                self.n_nodes,
+                self.inverse,
+                self.r32,
+                self.z32,
+                self.rho_partial,
+                self.done,
+            ],
             block_dim=_TILE_DIM,
         )
         wp.launch_tiled(
             _tile_finish_f64,
             dim=[1],
-            inputs=[self.norm_partial, self.n_blocks_n, self.norm_sq, self.zero_done],
+            inputs=[self.rho_partial, self.n_blocks_n, rho_dst, self.done],
             block_dim=_TILE_DIM,
         )
-        wp.launch(
-            _scale_rhs_to_f32,
-            self.n_nodes,
-            inputs=[
-                rhs64,
-                free64,
-                self.norm_sq,
-                self.rhs_scale,
-                self.r32,
-                self.x32,
-                self.done,
-                self.cg_iters,
-            ],
-        )
-        wp.launch(
-            _init_cg_tol,
-            1,
-            inputs=[
-                self.rhs_scale,
-                Float64(rtol),
-                Float64(abs_tol),
-                self.tol_sq,
-                self.done,
-            ],
-        )
-        status = 0
-        batches = max(1, (maxiter + _CG_BATCH - 1) // _CG_BATCH)
-        if self._init_graph is not None and self._batch_graph is not None:
-            wp.capture_launch(self._init_graph)
-            for _ in range(batches):
-                wp.capture_launch(self._batch_graph)
-                if status := int(self.done.numpy()[0]):
-                    break
-        else:
-            self._run_init_unpacked()
-            for _ in range(batches):
-                self._run_batch_unpacked(_CG_BATCH)
-                if status := int(self.done.numpy()[0]):
-                    break
-        if status != 1:
-            msg = (
-                "Stencil CG broke down"
-                if status
-                else "Stencil CG iteration limit reached"
-            )
-            raise RuntimeError(msg)
-        wp.launch(
-            _unpack_du_f64,
-            self.n_nodes,
-            inputs=[self.x32, free64, self.rhs_scale, du64],
-        )
-        iters = int(self.cg_iters.numpy()[0])
-        err_sq = float(self.err_sq.numpy()[0]) if iters > 0 else 0.0
-        rel_err = math.sqrt(err_sq) if (0.0 <= err_sq < math.inf) else float("inf")
-        return iters, rel_err
