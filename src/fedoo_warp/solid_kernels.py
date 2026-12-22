@@ -8,8 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import warp as wp
-from fedoo.lib_elements.hexahedron import Hex8, Hex20
-from fedoo.lib_elements.tetrahedron import Tet4, Tet10
+from fedoo.lib_elements.operators import reference_rule
 from simcoon_warp.chaboche import VoigtVector, epcha_point, load_voigt
 from simcoon_warp.hyperelastic import (
     hencky_log_strain,
@@ -1249,13 +1248,41 @@ def _solid_tang6_to_81(voigt_tangent: ScalarField3D, full_tangent: ScalarField) 
             ]
 
 
-def _reference_rule(elm_type: str) -> tuple[np.ndarray, np.ndarray]:
-
-    rule = {"hex8": Hex8, "hex20": Hex20, "tet4": Tet4, "tet10": Tet10}[elm_type]()
-    return (
-        np.ascontiguousarray(rule.shape_function_derivative_gp, dtype=np.float64),
-        np.ascontiguousarray(rule.w_pg, dtype=np.float64),
+def _solid_geometry(
+    nodes: np.ndarray, elements: np.ndarray, elm_type: str
+) -> tuple[IndexField, VectorField3D, ScalarField, IndexArray]:
+    """Apply Fedoo's quadrature on the device for ordinary and periodic solids."""
+    if elm_type not in {"hex8", "hex20", "tet4", "tet10"}:
+        msg = f"Unsupported 3D element type {elm_type!r}"
+        raise ValueError(msg)
+    ref_d, ref_w = reference_rule(elm_type)
+    n_elem, width = elements.shape
+    nq = len(ref_w)
+    if ref_d.shape != (nq, 3, width) or nodes.shape[1:] != (3,):
+        msg = "Incompatible solid connectivity or coordinates"
+        raise ValueError(msg)
+    cells = wp.array(np.ascontiguousarray(elements, dtype=np.int32), dtype=wp.int32)
+    xyz = wp.array(np.ascontiguousarray(nodes, dtype=np.float64), dtype=Vector3D)
+    grad = wp.empty((n_elem, nq, width), dtype=Vector3D)
+    weight = wp.empty((n_elem, nq), dtype=Float64)
+    bad = wp.zeros(1, dtype=wp.int32)
+    wp.launch(
+        _solid_geom,
+        (n_elem, nq),
+        inputs=[
+            cells,
+            xyz,
+            wp.array(ref_d, dtype=Float64),
+            wp.array(ref_w, dtype=Float64),
+            grad,
+            weight,
+            bad,
+        ],
     )
+    if int(bad.numpy()[0]):
+        msg = "invalid 3D element orientation (detJ <= 0)"
+        raise ValueError(msg)
+    return cells, grad, weight, bad
 
 
 def _mat3_to_voigt(tensor: np.ndarray, *, strain: bool = False) -> np.ndarray:
@@ -1319,9 +1346,6 @@ class WarpSolidEngine:
             else None
         )
         self.n_elem, self.width = elements.shape
-        ref_d, ref_w = _reference_rule(elm_type)
-        self.nq = len(ref_w)
-        self.n_gp = self.n_elem * self.nq
         self.props = (
             np.empty(0, dtype=np.float64)
             if props is None
@@ -1335,31 +1359,11 @@ class WarpSolidEngine:
         self._visco_mat_host: np.ndarray | None = None
 
         with wp.ScopedDevice(device):
-            self.cells = wp.array(
-                np.ascontiguousarray(elements, dtype=np.int32), dtype=wp.int32
+            self.cells, self.grad, self.weight, self.bad = _solid_geometry(
+                nodes, elements, elm_type
             )
-            self.xyz = wp.array(
-                np.ascontiguousarray(nodes, dtype=np.float64), dtype=Vector3D
-            )
-            self.grad = wp.empty((self.n_elem, self.nq, self.width), dtype=Vector3D)
-            self.weight = wp.empty((self.n_elem, self.nq), dtype=Float64)
-            self.bad = wp.zeros(1, dtype=wp.int32)
-            wp.launch(
-                _solid_geom,
-                (self.n_elem, self.nq),
-                inputs=[
-                    self.cells,
-                    self.xyz,
-                    wp.array(ref_d, dtype=Float64),
-                    wp.array(ref_w, dtype=Float64),
-                    self.grad,
-                    self.weight,
-                    self.bad,
-                ],
-            )
-            if int(self.bad.numpy()[0]):
-                msg = "invalid 3D element orientation (detJ <= 0)"
-                raise ValueError(msg)
+            self.nq = self.weight.shape[1]
+            self.n_gp = self.n_elem * self.nq
             if self.stencil is not None:
                 # All elements on a uniform Cartesian cube share one reference cell
                 # when every element uses the same local node ordering.

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
+from fedoo.lib_elements.operators import element_operators
 from simcoon_warp.plasticity import epicp_plane_point
 
 from . import plane_accel
@@ -2749,28 +2750,10 @@ def _tri3_geometry(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute shape gradients (6, L), area (L,) and CSR node->element adjacency."""
     triangles = np.ascontiguousarray(elements, dtype=np.int32)
-    coordinates = np.asarray(nodes, dtype=np.float64)
-    n_nodes = len(coordinates)
-    n_elem = len(triangles)
-    x0, x1, x2 = (
-        coordinates[triangles[:, 0]],
-        coordinates[triangles[:, 1]],
-        coordinates[triangles[:, 2]],
-    )
-    determinant = (x1[:, 0] - x0[:, 0]) * (x2[:, 1] - x0[:, 1]) - (
-        x1[:, 1] - x0[:, 1]
-    ) * (x2[:, 0] - x0[:, 0])
-    if np.any(determinant == 0.0) or not np.isfinite(determinant).all():
-        msg = "degenerate tri3 element"
-        raise ValueError(msg)
-    area = np.abs(determinant) * 0.5
-    gradients = np.empty((6, n_elem), dtype=np.float64)
-    gradients[0] = (x1[:, 1] - x2[:, 1]) / determinant
-    gradients[1] = (x2[:, 1] - x0[:, 1]) / determinant
-    gradients[2] = (x0[:, 1] - x1[:, 1]) / determinant
-    gradients[3] = (x2[:, 0] - x1[:, 0]) / determinant
-    gradients[4] = (x0[:, 0] - x2[:, 0]) / determinant
-    gradients[5] = (x1[:, 0] - x0[:, 0]) / determinant
+    n_nodes = len(nodes)
+    gradients, weights = element_operators("tri3", nodes, elements, 1)
+    gradients = np.ascontiguousarray(gradients[0].reshape(len(elements), 6).T)
+    area = np.ascontiguousarray(weights[0])
 
     flat = triangles.ravel()
     counts = np.bincount(flat, minlength=n_nodes)

@@ -23,10 +23,9 @@ from .solid_kernels import (
     Float64,
     Tensor3D,
     Vector3D,
-    _reference_rule,
     _small_strain,
     _solid_assemble_general,
-    _solid_geom,
+    _solid_geometry,
     _stress_tensor,
     _voigt_idx,
 )
@@ -609,37 +608,12 @@ def periodic_effective_stiffness(
     ):
         msg = "expected positive (n_elements, 2) [K, G] moduli"
         raise ValueError(msg)
-    ref_d, ref_w = _reference_rule(mesh.elm_type)
     element_count, width = c_per.shape
-    quadrature_count = len(ref_w)
-
     with wp.ScopedDevice(device):
-        raw_cells = wp.array(
-            np.ascontiguousarray(mesh.elements, dtype=np.int32), dtype=wp.int32
+        _, grad, weight, _ = _solid_geometry(
+            mesh.nodes, np.asarray(mesh.elements), mesh.elm_type
         )
-        xyz = wp.array(
-            np.ascontiguousarray(mesh.nodes, dtype=np.float64), dtype=Vector3D
-        )
-        grad = wp.empty((element_count, quadrature_count, width), dtype=Vector3D)
-        weight = wp.empty((element_count, quadrature_count), dtype=Float64)
-        failure_flag = wp.zeros(1, dtype=wp.int32)
-        wp.launch(
-            _solid_geom,
-            (element_count, quadrature_count),
-            inputs=[
-                raw_cells,
-                xyz,
-                wp.array(ref_d, dtype=Float64),
-                wp.array(ref_w, dtype=Float64),
-                grad,
-                weight,
-                failure_flag,
-            ],
-        )
-        if int(failure_flag.numpy()[0]):
-            msg = "invalid 3D element orientation"
-            raise ValueError(msg)
-
+        quadrature_count = weight.shape[1]
         cells = wp.array(c_per, dtype=wp.int32)
         mat_d = wp.array(moduli, dtype=Float64)
         rows = wp.empty(element_count * width * width, dtype=wp.int32)
@@ -779,38 +753,13 @@ def periodic_rve_solve(
     n_steps = len(strain_history)
     step_dt = (1.0 / n_steps) if dt is None else float(dt)
 
-    ref_d, ref_w = _reference_rule(mesh.elm_type)
     element_count, width = c_per.shape
-    quadrature_count = len(ref_w)
-    n_gp = element_count * quadrature_count
-
     with wp.ScopedDevice(device):
-        raw_cells = wp.array(
-            np.ascontiguousarray(mesh.elements, dtype=np.int32), dtype=wp.int32
+        _, grad, weight, failure_flag = _solid_geometry(
+            mesh.nodes, np.asarray(mesh.elements), mesh.elm_type
         )
-        xyz = wp.array(
-            np.ascontiguousarray(mesh.nodes, dtype=np.float64), dtype=Vector3D
-        )
-        grad = wp.empty((element_count, quadrature_count, width), dtype=Vector3D)
-        weight = wp.empty((element_count, quadrature_count), dtype=Float64)
-        failure_flag = wp.zeros(1, dtype=wp.int32)
-        wp.launch(
-            _solid_geom,
-            (element_count, quadrature_count),
-            inputs=[
-                raw_cells,
-                xyz,
-                wp.array(ref_d, dtype=Float64),
-                wp.array(ref_w, dtype=Float64),
-                grad,
-                weight,
-                failure_flag,
-            ],
-        )
-        if int(failure_flag.numpy()[0]):
-            msg = "invalid 3D element orientation"
-            raise ValueError(msg)
-
+        quadrature_count = weight.shape[1]
+        n_gp = element_count * quadrature_count
         cells = wp.array(c_per, dtype=wp.int32)
         device_phases = wp.array(phase_ids, dtype=wp.int32)
         free_np = np.ones((n_per, 3), dtype=np.float64)
