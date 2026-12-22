@@ -11,7 +11,7 @@ import warp as wp
 from fedoo.core.mechanical3d import Mechanical3D
 from fedoo.util.voigt_tensors import StressTensorList
 
-import fedoo_warp
+import fedoo_warp as fw
 from fedoo_warp._typing import override
 
 pytestmark = pytest.mark.skipif(
@@ -31,7 +31,7 @@ def test_reduced_quadrature_is_not_silently_replaced(
     assembly = fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1)
     problem = fd.problem.NonLinear(assembly)
     with pytest.raises(ValueError, match="8 Gauss points per hex8"):
-        fedoo_warp.attach(problem, mode=mode)
+        fw.attach(problem, mode=mode)
 
 
 class _PythonNonlinearElastic2D(Mechanical3D):
@@ -107,7 +107,7 @@ def test_structured_plate_epicp_matches_fedoo(
         p.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 0.008)
         p.set_nr_criterion("Force")
         if use_warp:
-            fedoo_warp.attach(p, mode=mode, verify=verify)
+            fw.attach(p, mode=mode, verify=verify)
         else:
             p.set_solver("direct_scipy")
         out = []
@@ -144,7 +144,7 @@ def test_adaptive_dt_max_increment_rollback() -> None:
         p.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 0.004)
         p.set_nr_criterion("Force")
         if use_warp:
-            fedoo_warp.attach(p)
+            fw.attach(p)
         else:
             p.set_solver("direct_scipy")
         steps = []
@@ -188,8 +188,8 @@ def test_unstructured_hole_plate_epicp(side: int) -> None:
         p.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 0.002)
         p.set_nr_criterion("Force")
         if use_warp:
-            be = fedoo_warp.attach(p)
-            assert isinstance(be, fedoo_warp.WarpPlaneExecutionBackend)
+            be = fw.attach(p)
+            assert isinstance(be, fw.WarpPlaneExecutionBackend)
             assert (be.engine.grid is not None) == (side == 17)
         else:
             p.set_solver("direct_scipy")
@@ -221,7 +221,7 @@ def test_custom_python_law_2d_hybrid(*, structured: bool) -> None:
         p.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 0.05)
         p.set_nr_criterion("Force")
         if use_warp:
-            fedoo_warp.attach(p)
+            fw.attach(p)
         else:
             p.set_solver("direct_scipy")
         p.nlsolve(dt=0.25, tmax=1.0, update_dt=False, tol_nr=1e-8, print_info=0)
@@ -329,7 +329,7 @@ def test_3d_solids_all_laws_and_elements(
         p.bc.add("Dirichlet", mesh.node_sets["top"], "Disp", disp)
         p.set_nr_criterion("Force")
         if use_warp:
-            fedoo_warp.attach(p)
+            fw.attach(p)
         else:
             p.set_solver("direct_scipy")
         p.nlsolve(dt=0.25, tmax=1.0, update_dt=False, tol_nr=1e-8, print_info=0)
@@ -364,7 +364,7 @@ def test_3d_custom_python_law_hybrid() -> None:
         p.bc.add("Dirichlet", mesh.node_sets["top"], "DispX", 0.05)
         p.set_nr_criterion("Force")
         if use_warp:
-            fedoo_warp.attach(p)
+            fw.attach(p)
         else:
             p.set_solver("direct_scipy")
         p.nlsolve(dt=0.25, tmax=1.0, update_dt=False, tol_nr=1e-8, print_info=0)
@@ -387,13 +387,13 @@ def test_lazy_statev_row1_and_user_proxy_auto_detach() -> None:
     p.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
     p.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 0.002)
     p.set_nr_criterion("Force")
-    fedoo_warp.attach(p)
+    fw.attach(p)
     held = []
     p_snaps = []
 
     def cb(_pb: object) -> None:
         sv = a.sv["Statev"]
-        assert isinstance(sv, fedoo_warp.DeviceStatev)
+        assert isinstance(sv, fw.DeviceStatev)
         p_val = sv[1].copy()
         assert sv._full is None
         p_snaps.append(p_val)
@@ -428,7 +428,7 @@ def test_cyclic_unloading_reloading_2d() -> None:
         )
         p.set_nr_criterion("Force")
         if use_warp:
-            fedoo_warp.attach(p)
+            fw.attach(p)
         else:
             p.set_solver("direct_scipy")
         snaps = []
@@ -485,8 +485,8 @@ def test_3d_tet10_neohc_matches_fedoo() -> None:
         p.bc.add("Dirichlet", mesh.node_sets["top"], "Disp", [0.1, 0.04, 0.0])
         p.set_nr_criterion("Force")
         if use_warp:
-            be = fedoo_warp.attach(p)
-            assert isinstance(be, fedoo_warp.WarpSolidExecutionBackend)
+            be = fw.attach(p)
+            assert isinstance(be, fw.WarpSolidExecutionBackend)
         else:
             p.set_solver("direct_scipy")
         p.nlsolve(dt=0.5, tmax=1.0, update_dt=False, tol_nr=1e-8, print_info=0)
@@ -519,8 +519,8 @@ def test_mpc_problem_falls_back_cleanly_to_hybrid() -> None:
         p.bc.mpc([slaves, masters], ["DispX", "DispX"], [ones, -ones])
         p.set_nr_criterion("Force")
         if use_warp:
-            be = fedoo_warp.attach(p)
-            assert isinstance(be, fedoo_warp.WarpHybridPlaneBackend)
+            be = fw.attach(p)
+            assert isinstance(be, fw.WarpHybridPlaneBackend)
         else:
             p.set_solver("direct_scipy")
         p.nlsolve(dt=0.5, tmax=1.0, update_dt=False, tol_nr=1e-8, print_info=0)
@@ -548,8 +548,8 @@ def test_periodic_linear_laminate_matches_analytical() -> None:
     jump = np.linalg.solve((c0 + c1)[np.ix_(idx, idx)], (c1 - c0)[idx])
     c_exact = 0.5 * (c0 + c1 + (c0 - c1)[:, idx] @ jump)
 
-    c_diag = fedoo_warp.periodic_effective_stiffness(mesh, mat, multigrid=False)
-    c_mg = fedoo_warp.periodic_effective_stiffness(mesh, mat, multigrid=True)
+    c_diag = fw.periodic_effective_stiffness(mesh, mat, multigrid=False)
+    c_mg = fw.periodic_effective_stiffness(mesh, mat, multigrid=True)
     np.testing.assert_allclose(c_diag, c_exact, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(c_mg, c_exact, rtol=1e-10, atol=1e-10)
 
@@ -599,10 +599,10 @@ def test_periodic_nonlinear_rve_multigrid_matches_diag(law_name: str) -> None:
         p1[[0, 4, 6, 7, 8, 10, 11]] *= 2.0
         hist = np.array([[[0, 0, 0.01 * s], [0, 0, 0], [0, 0, 0]] for s in (1, 2)])
 
-    r_diag = fedoo_warp.periodic_rve_solve(
+    r_diag = fw.periodic_rve_solve(
         mesh, law_name, np.stack([p0, p1]), phases, hist, multigrid=False
     )
-    r_mg = fedoo_warp.periodic_rve_solve(
+    r_mg = fw.periodic_rve_solve(
         mesh, law_name, np.stack([p0, p1]), phases, hist, multigrid=True
     )
     np.testing.assert_allclose(
@@ -624,7 +624,7 @@ def test_periodic_root_j2_matches_prescribed_plastic_strain(p: float) -> None:
     yield_strength = props[3] + props[4] * hardening
     history = np.zeros((1, 3, 3))
     history[0, 0, 1] = (yield_strength + 3 * shear * p) / (np.sqrt(3) * shear)
-    out = fedoo_warp.periodic_rve_solve(
+    out = fw.periodic_rve_solve(
         mesh, "EPICP", props, np.zeros(mesh.n_elements, dtype=np.int32), history
     )
     expected = np.zeros(6)

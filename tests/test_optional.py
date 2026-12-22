@@ -25,17 +25,16 @@ def test_base_solver_without_material_package() -> None:
             """
 import sys
 sys.modules["simcoon_warp"] = None
-import fedoo_warp
-from fedoo_warp import PreparedCG, solve
+import fedoo_warp as fw
 
-assert callable(solve)
+assert callable(fw.solve)
 assert "fedoo_warp.backend" not in sys.modules
 assert "fedoo_warp.resident" not in sys.modules
-assert set(fedoo_warp.__all__) == {
+assert set(fw.__all__) == {
     "solve", "PreparedCG", "resident_solver", "verified_solver", "PlaneStrainLaw"
 }
-for name in fedoo_warp.__all__:
-    assert callable(getattr(fedoo_warp, name))
+for name in fw.__all__:
+    assert callable(getattr(fw, name))
 for module in ("experimental", "periodic", "plane_kernels", "solid_kernels"):
     assert f"fedoo_warp.{module}" not in sys.modules
 
@@ -66,7 +65,7 @@ import fedoo as fd
 import pytest
 
 sys.modules["simcoon_warp"] = None
-from fedoo_warp import resident_solver, verified_solver
+import fedoo_warp as fw
 
 for dim in ("2Dplane", "3D"):
     fd.ModelingSpace(dim)
@@ -82,7 +81,7 @@ for dim in ("2Dplane", "3D"):
     )
     problem = fd.problem.NonLinear(assembly)
     problem.set_nr_criterion("Force")
-    for provider in (verified_solver, resident_solver):
+    for provider in (fw.verified_solver, fw.resident_solver):
         with pytest.raises(ImportError, match=r"fedoo-warp\[plasticity\]"):
             provider(problem, fallback="cpu")
         assert problem.assembly is assembly

@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 import warp as wp
 
+import fedoo_warp as fw
 from benchmarks.upstream import upstream
-from fedoo_warp import resident_solver, verified_solver
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     or not wp.is_cuda_available(),
     reason="requires the Fedoo increment proposal and CUDA",
 )
-@pytest.mark.parametrize("provider", [verified_solver, resident_solver])
+@pytest.mark.parametrize("provider", [fw.verified_solver, fw.resident_solver])
 def test_verified_plate(provider: Callable[..., object]) -> None:
     def solve(*, use_warp: bool) -> list[tuple[np.ndarray, ...]]:
         p, a = upstream(9)

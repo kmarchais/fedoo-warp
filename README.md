@@ -7,13 +7,13 @@ Build the mesh, material, loads and boundary conditions in Fedoo. Choose a Warp 
 Install from this checkout with `uv pip install .`. For a real symmetric positive definite system, select the solver before calling `solve`.
 
 ```python
-import fedoo_warp
+import fedoo_warp as fw
 
-problem.set_solver(fedoo_warp.solve, device="cuda:0")
+problem.set_solver(fw.solve, device="cuda:0")
 problem.solve()
 ```
 
-Fedoo assembles the matrix on the CPU. Warp solves the reduced system with conjugate gradients. For repeated right-hand sides with an unchanged matrix, reuse `fedoo_warp.PreparedCG(matrix)`.
+Fedoo assembles the matrix on the CPU. Warp solves the reduced system with conjugate gradients. For repeated right-hand sides with an unchanged matrix, reuse `fw.PreparedCG(matrix)`.
 
 ## Nonlinear static problems
 
@@ -23,24 +23,43 @@ The nonlinear plugin needs [Fedoo’s increment hook](https://github.com/3MAH/fe
 uv pip install "../simcoon-warp" ".[plasticity]" "fedoo @ git+https://github.com/3MAH/fedoo.git@de810c1fea14af4023ee8cbf676f28caeaf23d00"
 ```
 
+Keep your Fedoo material and assembly. For example, define J2 plasticity with the usual Simcoon properties.
+
+```python
+import fedoo as fd
+import numpy as np
+
+fd.ModelingSpace("2Dplane")
+mesh = fd.mesh.rectangle_mesh(33, 33, elm_type="tri3")
+props = np.array([210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0])
+material = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2)
+weak_form = fd.weakform.StressEquilibrium(material)
+assembly = fd.Assembly.create(weak_form, mesh, n_elm_gp=1)
+problem = fd.problem.NonLinear(assembly)
+problem.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+problem.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 0.0015)
+```
+
 On a fresh problem with loads and boundary conditions already defined, select a force criterion and pass the solver to Fedoo.
 
 ```python
-import fedoo_warp
+import fedoo_warp as fw
 
 problem.set_nr_criterion("Force")
 problem.nlsolve(
     dt=0.25,
     tmax=1.0,
     tol_nr=1e-8,
-    increment_solver=fedoo_warp.resident_solver(problem),
+    increment_solver=fw.resident_solver(problem),
 )
 ```
 
-- **`resident_solver`** keeps material history on the device. Fedoo checks the displacement constraints and force residual using Warp's internal forces. Read fields through the original assembly or `problem.get_results` and copy arrays to keep snapshots. Host stiffness and displacement gradients are unavailable. Calling `problem.reset()` restores the CPU assembly and clears the solution.
-- **`verified_solver`** asks Fedoo to recompute the material response on the CPU for an independent check. Use it in place of `resident_solver` on a fresh problem.
+The solver calls the Simcoon Warp kernels directly. You only need `import simcoon_warp as sw` when you want to run a [separate material batch](https://github.com/kmarchais/simcoon-warp#switch-one-batch-to-warp).
 
-Both require a single stress equilibrium assembly and zero initial state. For Tri3 plane strain, set `n_elm_gp=1` when you create the assembly. For Hex8, Hex20, Tet4 and Tet10 solids, use the default quadrature. For a stateless custom plane strain material, use `PlaneStrainLaw`. General Python material callbacks, multipoint constraints, plane stress and dynamics need a different solver.
+- **`fw.resident_solver`** keeps material history on the device. Fedoo checks the displacement constraints and force residual using Warp's internal forces. Read fields through the original assembly or `problem.get_results` and copy arrays to keep snapshots. Host stiffness and displacement gradients are unavailable. Calling `problem.reset()` restores the CPU assembly and clears the solution.
+- **`fw.verified_solver`** asks Fedoo to recompute the material response on the CPU for an independent check. Use it in place of `fw.resident_solver` on a fresh problem.
+
+Both require a single stress equilibrium assembly and zero initial state. For Tri3 plane strain, set `n_elm_gp=1` when you create the assembly. For Hex8, Hex20, Tet4 and Tet10 solids, use the default quadrature. For a stateless custom plane strain material, use `fw.PlaneStrainLaw`. General Python material callbacks, multipoint constraints, plane stress and dynamics need a different solver.
 
 By default, unsupported problems raise an error. Pass `fallback="cpu"` to either solver to warn and let Fedoo handle an unsupported configuration. Missing dependencies and numerical failures still raise errors.
 

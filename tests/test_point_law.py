@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import warp as wp
 
-from fedoo_warp import PlaneStrainLaw
+import fedoo_warp as fw
 
 
 # Warp infers multiple return values. An annotated tuple is not a device type.
@@ -36,7 +36,7 @@ def _diagonal_law(
 @pytest.mark.parametrize("layout", ["structured", "unstructured"])
 def test_custom_tangent_storage(device: str, layout: str) -> None:
     structured = layout == "structured"
-    law = PlaneStrainLaw(_diagonal_law, [8.0])
+    law = fw.PlaneStrainLaw(_diagonal_law, [8.0])
     with wp.ScopedDevice(device):
         engine = SimpleNamespace(
             device=device,

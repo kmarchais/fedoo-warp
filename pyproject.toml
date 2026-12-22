@@ -36,6 +36,9 @@ ignore = [
     "missing-copyright-notice",
 ]
 
+[tool.ruff.lint.flake8-import-conventions]
+extend-aliases = { fedoo_warp = "fw", simcoon_warp = "sw" }
+
 [tool.ruff.lint.flake8-type-checking]
 # Warp resolves kernel argument types at registration, even with deferred annotations.
 runtime-evaluated-decorators = ["warp.kernel", "warp.func", "fedoo_warp._typing.kernel", "benchmarks.experiments._typing.kernel"]
