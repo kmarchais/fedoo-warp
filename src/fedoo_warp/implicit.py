@@ -319,8 +319,9 @@ class Implicit(_PlaneStrain):
                 if captured is None:
                     with wp.ScopedCapture(device=self.device) as capture:
                         metrics = self._cg(rhs, delta, threshold, 0)
-                    captured = capture.graph
-                wp.capture_launch(captured)
+                    captured = capture.graph, metrics
+                graph, metrics = captured
+                wp.capture_launch(graph)
                 iteration_buffer, residual_squared, tolerance_squared = cast(
                     tuple[wp.array, wp.array, wp.array], metrics
                 )
