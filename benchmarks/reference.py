@@ -1,9 +1,15 @@
+"""Reference histories from the Simcoon UMAT."""
+
+from __future__ import annotations
+
 import numpy as np
 import simcoon as sim
 
 
 class Reference:
-    def __init__(self, n):
+    """Track stress and history at a fixed set of Simcoon material points."""
+
+    def __init__(self, n: int) -> None:
         self.e = np.zeros((6, n), order="F")
         self.s = self.e.copy("F")
         self.state = np.zeros((8, n), order="F")
@@ -12,7 +18,8 @@ class Reference:
         self.props = np.array([[210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0]]).T
         self.time = 0
 
-    def update(self, e):
+    def update(self, e: np.ndarray) -> np.ndarray:
+        """Advance the committed strain and return the updated stress."""
         self.s, self.state, self.work, self.tangent = sim.umat(  # ty: ignore[missing-attribute]
             "EPICP",
             self.e,

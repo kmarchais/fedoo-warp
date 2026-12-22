@@ -1,11 +1,14 @@
+from __future__ import annotations
+
 import fedoo as fd
 import numpy as np
 
 from benchmarks.dynamics import case
 from benchmarks.reference import Reference
+from fedoo_warp.mesh import rectangle_tri3
 
 
-def test_fedoo_stiffness(device):
+def test_fedoo_stiffness(device: str) -> None:
     fd.ModelingSpace("2Dplane")
     mesh, s = case(9, device, 1.0)
     a = fd.Assembly.create(
@@ -22,7 +25,7 @@ def test_fedoo_stiffness(device):
     assert not s.u.numpy()[:, mesh.node_sets["left"]].any()
 
 
-def test_plastic_dynamics(device):
+def test_plastic_dynamics(device: str) -> None:
     mesh, s = case(8, device)
     t = mesh.elements
     ref = Reference(len(t))
@@ -56,8 +59,7 @@ def test_plastic_dynamics(device):
     assert ref.state[1].max() > 0
 
 
-def test_mesh():
-    from fedoo_warp.mesh import rectangle_tri3
+def test_mesh() -> None:
 
     for nx, ny in [(2, 2), (4, 7), (33, 29)]:
         expected = fd.mesh.rectangle_mesh(nx, ny, -3.0, 2.0, 1.0, 6.0, elm_type="tri3")

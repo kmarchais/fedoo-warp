@@ -1,21 +1,27 @@
 """Unit-thickness, plane-strain tri3 dynamics with lumped mass."""
 
+from __future__ import annotations
+
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
 from simcoon_warp.plasticity import EPICP, return_point
 
+from ._typing import kernel
+
 if TYPE_CHECKING:
     from typing import Protocol
+
+    from fedoo import Mesh
 
     class Field(Protocol):
         """Warp kernel arrays have a callable scalar dtype."""
 
         dtype: type
 
-        def __getitem__(self, key) -> Any: ...
-        def __setitem__(self, key, value) -> None: ...
+        def __getitem__(self, key: object) -> Any: ...
+        def __setitem__(self, key: object, value: object) -> None: ...
 
     Index = Vector = Field
 else:
@@ -24,104 +30,133 @@ else:
     Vector = wp.array[Any]
 
 
-@wp.kernel
+@kernel
 def _geometry(
-    tri: Index,
-    x: Field,
-    grad: Field,
+    triangles: Index,
+    coordinates: Field,
+    gradients: Field,
     area: Vector,
     mass: Vector,
     limit: Vector,
     density: Any,
-):
-    i = wp.tid()
-    a = tri[i, 0]
-    b = tri[i, 1]
-    c = tri[i, 2]
-    det = (x[b, 0] - x[a, 0]) * (x[c, 1] - x[a, 1]) - (x[b, 1] - x[a, 1]) * (
-        x[c, 0] - x[a, 0]
+) -> None:
+    element = wp.tid()
+    node_0 = triangles[element, 0]
+    node_1 = triangles[element, 1]
+    node_2 = triangles[element, 2]
+    determinant = (coordinates[node_1, 0] - coordinates[node_0, 0]) * (
+        coordinates[node_2, 1] - coordinates[node_0, 1]
+    ) - (coordinates[node_1, 1] - coordinates[node_0, 1]) * (
+        coordinates[node_2, 0] - coordinates[node_0, 0]
     )
     longest = area.dtype(0.0)
-    area[i] = wp.abs(det) * area.dtype(0.5)
-    if det == area.dtype(0.0) or not wp.isfinite(det):
+    area[element] = wp.abs(determinant) * area.dtype(0.5)
+    if determinant == area.dtype(0.0) or not wp.isfinite(determinant):
         wp.atomic_min(limit, 0, limit.dtype(0.0))  # ty: ignore[invalid-argument-type]
         return
-    for j in range(3):
-        m = tri[i, (j + 1) % 3]
-        n = tri[i, (j + 2) % 3]
-        dx = x[m, 0] - x[n, 0]
-        dy = x[m, 1] - x[n, 1]
-        grad[j, i] = dy / det
-        grad[j + 3, i] = -dx / det
+    for local_node in range(3):
+        edge_start = triangles[element, (local_node + 1) % 3]
+        edge_end = triangles[element, (local_node + 2) % 3]
+        dx = coordinates[edge_start, 0] - coordinates[edge_end, 0]
+        dy = coordinates[edge_start, 1] - coordinates[edge_end, 1]
+        gradients[local_node, element] = dy / determinant
+        gradients[local_node + 3, element] = -dx / determinant
         longest = wp.max(longest, dx * dx + dy * dy)
-        wp.atomic_add(mass, tri[i, j], area[i] * density / area.dtype(3.0))  # ty: ignore[invalid-argument-type]
-    wp.atomic_min(limit, 0, wp.abs(det) / wp.sqrt(longest))  # ty: ignore[invalid-argument-type]
+        wp.atomic_add(
+            mass,  # ty: ignore[invalid-argument-type]  # A Warp field supports atomic updates inside a kernel.
+            triangles[element, local_node],
+            area[element] * density / area.dtype(3.0),
+        )
+    wp.atomic_min(limit, 0, wp.abs(determinant) / wp.sqrt(longest))  # ty: ignore[invalid-argument-type]
 
 
-@wp.kernel
-def _supports(mass: Vector, inv: Field, limit: Vector):
-    i = wp.tid()
-    if mass[i] <= mass.dtype(0.0) or not wp.isfinite(mass[i]):
+@kernel
+def _supports(mass: Vector, inverse_mass: Field, limit: Vector) -> None:
+    node = wp.tid()
+    if mass[node] <= mass.dtype(0.0) or not wp.isfinite(mass[node]):
         wp.atomic_min(limit, 0, limit.dtype(0.0))  # ty: ignore[invalid-argument-type]
         return
-    for j in range(2):
-        inv[j, i] /= mass[i]
+    for component in range(2):
+        inverse_mass[component, node] /= mass[node]
 
 
-@wp.kernel
+@kernel
 def _element(
-    tri: Index,
-    grad: Field,
-    u: Field,
-    e: Field,
+    triangles: Index,
+    gradients: Field,
+    displacement: Field,
+    strain: Field,
     area: Vector,
     state: Field,
-    s: Field,
-    f: Field,
-    bulk: Any,
-    g: Any,
-    sy: Any,
-    h: Any,
-):
-    i = wp.tid()
-    xx = area.dtype(0.0)
-    yy = area.dtype(0.0)
-    xy = area.dtype(0.0)
-    for j in range(3):
-        k = tri[i, j]
-        dx = grad[j, i]
-        dy = grad[j + 3, i]
-        xx += dx * u[0, k]
-        yy += dy * u[1, k]
-        xy += dy * u[0, k] + dx * u[1, k]
-    e[0, i] = xx
-    e[1, i] = yy
-    e[3, i] = xy
+    stress: Field,
+    internal_force: Field,
+    bulk_modulus: Any,
+    shear_modulus: Any,
+    yield_stress: Any,
+    hardening_modulus: Any,
+) -> None:
+    element = wp.tid()
+    strain_xx = area.dtype(0.0)
+    strain_yy = area.dtype(0.0)
+    shear_strain = area.dtype(0.0)
+    for local_node in range(3):
+        node = triangles[element, local_node]
+        dx = gradients[local_node, element]
+        dy = gradients[local_node + 3, element]
+        strain_xx += dx * displacement[0, node]
+        strain_yy += dy * displacement[1, node]
+        shear_strain += dy * displacement[0, node] + dx * displacement[1, node]
+    strain[0, element] = strain_xx
+    strain[1, element] = strain_yy
+    strain[3, element] = shear_strain
 
-    return_point(i, e, state, s, bulk, g, sy, h)  # ty: ignore[invalid-argument-type]
-    for j in range(3):
-        k = tri[i, j]
-        dx = area[i] * grad[j, i]
-        dy = area[i] * grad[j + 3, i]
-        wp.atomic_add(f, 0, k, dx * s[0, i] + dy * s[3, i])  # ty: ignore[invalid-argument-type]
-        wp.atomic_add(f, 1, k, dx * s[3, i] + dy * s[1, i])  # ty: ignore[invalid-argument-type]
+    return_point(
+        element,  # ty: ignore[invalid-argument-type]  # The launch grid is one-dimensional.
+        strain,
+        state,
+        stress,
+        bulk_modulus,
+        shear_modulus,
+        yield_stress,
+        hardening_modulus,
+    )
+    for local_node in range(3):
+        node = triangles[element, local_node]
+        dx = area[element] * gradients[local_node, element]
+        dy = area[element] * gradients[local_node + 3, element]
+        wp.atomic_add(
+            internal_force,  # ty: ignore[invalid-argument-type]  # A Warp field supports atomic updates inside a kernel.
+            0,
+            node,
+            dx * stress[0, element] + dy * stress[3, element],
+        )
+        wp.atomic_add(
+            internal_force,  # ty: ignore[invalid-argument-type]  # A Warp field supports atomic updates inside a kernel.
+            1,
+            node,
+            dx * stress[3, element] + dy * stress[1, element],
+        )
 
 
-@wp.kernel
+@kernel
 def _advance(
-    u: Field,
-    v: Field,
+    displacement: Field,
+    velocity: Field,
     external: Field,
     internal: Field,
     inv_mass: Field,
     dt: Any,
     drift: Any,
-):
-    i = wp.tid()
-    for j in range(2):
-        v[j, i] += dt * inv_mass[j, i] * (external[j, i] - internal[j, i])
-        u[j, i] += drift * v[j, i]
-        internal[j, i] = internal.dtype(0.0)
+) -> None:
+    node = wp.tid()
+    for component in range(2):
+        velocity[component, node] += (
+            dt
+            * inv_mass[component, node]
+            * (external[component, node] - internal[component, node])
+        )
+        displacement[component, node] += drift * velocity[component, node]
+        internal[component, node] = internal.dtype(0.0)
 
 
 class _PlaneStrain:
@@ -129,7 +164,7 @@ class _PlaneStrain:
 
     def _initialize(
         self,
-        mesh,
+        mesh: Mesh,
         force: np.ndarray,
         fixed: np.ndarray,
         *,
@@ -139,43 +174,44 @@ class _PlaneStrain:
         hardening: float,
         density: float,
         device: str = "cuda:0",
-        dtype=wp.float64,
-    ):
-        x = np.asarray(mesh.nodes, dtype=np.float64)
-        t = np.asarray(mesh.elements, dtype=np.int32)
+        dtype: type = wp.float64,
+    ) -> None:
+        coordinates = np.asarray(mesh.nodes, dtype=np.float64)
+        triangles: np.ndarray = np.asarray(mesh.elements, dtype=np.int32)
         if (
             mesh.elm_type != "tri3"
-            or x.shape[1] != 2
-            or not len(t)
-            or t.min() < 0
-            or t.max() >= len(x)
+            or coordinates.shape[1] != 2
+            or not len(triangles)
+            or triangles.min() < 0
+            or triangles.max() >= len(coordinates)
         ):
-            raise ValueError("expected 2D tri3 mesh")
-        n = len(x)
+            msg = "expected 2D tri3 mesh"
+            raise ValueError(msg)
+        node_count = len(coordinates)
         if (
-            force.shape != (2, n)
-            or fixed.shape != (2, n)
+            force.shape != (2, node_count)
+            or fixed.shape != (2, node_count)
             or fixed.dtype != bool
             or not np.isfinite(force).all()
             or np.iscomplexobj(force)
         ):
-            raise ValueError(
-                "expected real loads and boolean supports of shape (2, nodes)"
-            )
+            msg = "expected real loads and boolean supports of shape (2, nodes)"
+            raise ValueError(msg)
         if not np.isfinite(density) or density <= 0:
-            raise ValueError("density must be positive")
-        self.tri = wp.array(t, dtype=wp.int32, device=device)
-        self.grad = wp.empty((6, len(t)), dtype=dtype, device=device)
-        self.area = wp.empty(len(t), dtype=dtype, device=device)
+            msg = "density must be positive"
+            raise ValueError(msg)
+        self.tri = wp.array(triangles, dtype=wp.int32, device=device)
+        self.grad = wp.empty((6, len(triangles)), dtype=dtype, device=device)
+        self.area = wp.empty(len(triangles), dtype=dtype, device=device)
         self.inv_mass = wp.array(
             (~fixed).astype(np.float64), dtype=dtype, device=device
         )
-        mass = wp.zeros(n, dtype=dtype, device=device)
+        mass = wp.zeros(node_count, dtype=dtype, device=device)
         limit = wp.full(1, value=float("inf"), dtype=dtype, device=device)
-        nodes = wp.array(x, dtype=dtype, device=device)
+        nodes = wp.array(coordinates, dtype=dtype, device=device)
         wp.launch(
             _geometry,
-            len(t),
+            len(triangles),
             inputs=[
                 self.tri,
                 nodes,
@@ -187,21 +223,33 @@ class _PlaneStrain:
             ],
             device=device,
         )
-        wp.launch(_supports, n, inputs=[mass, self.inv_mass, limit], device=device)
+        wp.launch(
+            _supports, node_count, inputs=[mass, self.inv_mass, limit], device=device
+        )
         altitude = float(limit.numpy()[0])
         if not np.isfinite(altitude) or altitude <= 0:
-            raise ValueError("degenerate element or isolated node")
+            msg = "degenerate element or isolated node"
+            raise ValueError(msg)
         self.material = EPICP(
-            len(t), young, poisson, yield_stress, hardening, device=device, dtype=dtype
+            len(triangles),
+            young,
+            poisson,
+            yield_stress,
+            hardening,
+            device=device,
+            dtype=dtype,
         )
         self.altitude = altitude
         self.device = device
-        self.n = n
-        self.ne = len(t)
+        self.n = node_count
+        self.ne = len(triangles)
         self.external = wp.array(force, dtype=dtype, device=device)
-        self.u = wp.zeros((2, n), dtype=dtype, device=device)
+        self.u = wp.zeros((2, node_count), dtype=dtype, device=device)
         self.internal = wp.zeros_like(self.u)
-        self.strain = wp.zeros((6, len(t)), dtype=dtype, device=device)
+        self.strain = wp.zeros((6, len(triangles)), dtype=dtype, device=device)
+
+
+_GRAPH_STEPS = 8
 
 
 class Explicit(_PlaneStrain):
@@ -209,7 +257,7 @@ class Explicit(_PlaneStrain):
 
     def __init__(
         self,
-        mesh,
+        mesh: Mesh,
         force: np.ndarray,
         fixed: np.ndarray,
         *,
@@ -220,9 +268,10 @@ class Explicit(_PlaneStrain):
         density: float,
         dt: float,
         device: str = "cuda:0",
-    ):
+    ) -> None:
         if not np.isfinite(dt) or dt <= 0:
-            raise ValueError("time step must be positive")
+            msg = "time step must be positive"
+            raise ValueError(msg)
         self._initialize(
             mesh,
             force,
@@ -240,14 +289,15 @@ class Explicit(_PlaneStrain):
         )
         self.dt_limit = float(self.altitude / (2 * speed))
         if dt > self.dt_limit:
-            raise ValueError(f"time step exceeds conservative limit {self.dt_limit}")
+            msg = f"time step exceeds conservative limit {self.dt_limit}"
+            raise ValueError(msg)
         self.dt = wp.float64(dt)
         self.graph = None
         # The first kick spans half a step because initial velocity is zero.
         self.first_dt = wp.float64(dt / 2)
         self.steps = 0
 
-    def _kick(self, dt):
+    def _kick(self, dt: wp.float64) -> None:
         wp.launch(
             _advance,
             self.n,
@@ -263,7 +313,7 @@ class Explicit(_PlaneStrain):
             device=self.device,
         )
 
-    def _forces(self):
+    def _forces(self) -> None:
         wp.launch(
             _element,
             self.ne,
@@ -281,28 +331,30 @@ class Explicit(_PlaneStrain):
             device=self.device,
         )
 
-    def step(self):
+    def step(self) -> None:
+        """Advance one time step using the half-step kick at startup."""
         self._kick(self.first_dt if self.steps == 0 else self.dt)
         self._forces()
         self.steps += 1
 
-    def run(self, count: int):
+    def run(self, count: int) -> None:
         """Advance count steps, replaying eight-step CUDA graphs for long runs."""
         if count < 0:
-            raise ValueError("negative step count")
+            msg = "negative step count"
+            raise ValueError(msg)
         if count and not self.steps:
             self.step()
             count -= 1
-        if count >= 8 and wp.get_device(self.device).is_cuda:
+        if count >= _GRAPH_STEPS and wp.get_device(self.device).is_cuda:
             if self.graph is None:
                 with wp.ScopedCapture(device=self.device) as capture:
-                    for _ in range(8):
+                    for _ in range(_GRAPH_STEPS):
                         self._kick(self.dt)
                         self._forces()
                 self.graph = capture.graph
-            for _ in range(count // 8):
+            for _ in range(count // _GRAPH_STEPS):
                 wp.capture_launch(self.graph)
-                self.steps += 8
-            count %= 8
+                self.steps += _GRAPH_STEPS
+            count %= _GRAPH_STEPS
         for _ in range(count):
             self.step()

@@ -10,3 +10,104 @@ build-backend = "uv_build"
 
 [project.optional-dependencies]
 plasticity = ["simcoon-warp>=0.1.0"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff", "ty"]
+cpu = [
+    "pypardiso==0.4.7; platform_machine == 'AMD64' or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+]
+
+[tool.ruff]
+preview = true
+
+[tool.ruff.lint]
+select = ["ALL"]
+# Ruff's formatter owns trailing commas and blank lines. Use summary-first docstrings.
+# A class documents its constructor. Short API summaries describe the result and
+# failures inline. Neither repository has a per-file copyright notice policy.
+ignore = [
+    "missing-trailing-comma",
+    "incorrect-blank-line-before-class-docstring",
+    "multiline-docstring-summary-on-first-line",
+    "undocumented-magic-method",
+    "undocumented-public-init",
+    "missing-docstring-returns-section",
+    "undocumented-raised-exception",
+    "missing-copyright-notice",
+]
+
+[tool.ruff.lint.flake8-type-checking]
+# Warp resolves kernel argument types at registration, even with deferred annotations.
+runtime-evaluated-decorators = ["warp.kernel", "warp.func", "fedoo_warp._typing.kernel"]
+
+[tool.ruff.lint.per-file-ignores]
+# Pytest discovers these as scripts. Test names describe the case, and assertions
+# include exact sentinels, dimensions and private state under test.
+"tests/*.py" = [
+    "import-private-name",
+    "implicit-namespace-package",
+    "assert",
+    "undocumented-public-module",
+    "undocumented-public-function",
+    "private-member-access",
+    "magic-value-comparison",
+    "float-equality-comparison",
+]
+# Standalone reference fixtures mirror the solver inputs. Keep optional solver
+# imports local so a CPU-only installation can collect the other examples.
+"benchmarks/*.py" = ["import-outside-top-level", "undocumented-public-package"]
+# Warp compiles flat, positional kernels. Splitting their register-local stages
+# can add launches. Keep explicit indexed writes since += can emit atomic adds.
+"src/fedoo_warp/{plane_kernels,solid_kernels,periodic}.py" = [
+    "too-many-parameters",
+    "too-many-positional-parameters",
+    "too-many-locals",
+    "too-many-statements",
+    "too-many-branches",
+    "too-many-return-statements",
+    "too-many-boolean-expressions",
+    "complex-structure",
+    "non-augmented-assignment",
+    "boolean-annotated-positional-parameter",
+]
+"src/fedoo_warp/{plane_accel,implicit,explicit,point_law,solid_grid,multilevel}.py" = [
+    "too-many-parameters",
+    "too-many-positional-parameters",
+    "too-many-locals",
+]
+# Warp specializes scalar types at launch. Host callbacks also use optional
+# attributes specific to each of the two experimental Fedoo branches.
+"src/fedoo_warp/{explicit,implicit,periodic,point_law,backend,resident,solid_kernels,plane_accel}.py" = ["any-type"]
+# Preserve the NumPy and Fedoo callback arguments, including unused context.
+"src/fedoo_warp/{backend,resident,point_law}.py" = ["unused-method-parameter"]
+"tests/test_warp_backend.py" = ["unused-method-parameter"]
+# Element dimension, tensor rank and material property counts follow Fedoo and
+# Simcoon. Exact zeros select boundary conditions and constitutive branches.
+"src/fedoo_warp/{backend,explicit,mesh,multilevel,periodic,plane_accel,plane_kernels,solid_grid}.py" = ["magic-value-comparison"]
+"src/fedoo_warp/{backend,periodic,plane_kernels,solid_kernels}.py" = ["float-equality-comparison"]
+# Keep the rectangle builder compatible with Fedoo's positional bounds.
+"src/fedoo_warp/mesh.py" = ["too-many-parameters", "too-many-positional-parameters"]
+# The optional backend uses Fedoo internals and imports both experimental APIs
+# lazily. Material dispatch rejects unsupported laws and layouts early.
+"src/fedoo_warp/backend.py" = [
+    "private-member-access",
+    "import-outside-top-level",
+    "unused-self",
+    "too-many-return-statements",
+    "complex-structure",
+    "too-many-branches",
+    "too-many-locals",
+    "too-many-boolean-expressions",
+    "too-many-parameters",
+]
+# The Krylov loop owns its graph buffers. The stencil tests six domain bounds.
+"src/fedoo_warp/implicit.py" = ["too-many-statements"]
+"src/fedoo_warp/solid_grid.py" = ["too-many-boolean-expressions"]
+# The verification cases compare full host and device histories.
+"tests/{test_explicit,test_implicit}.py" = ["too-many-locals"]
+# The reference solver forwards device settings and reuses PARDISO analysis.
+"benchmarks/implicit.py" = ["any-type"]
+"benchmarks/pardiso.py" = ["private-member-access"]
+
+[tool.ty.rules]
+all = "error"

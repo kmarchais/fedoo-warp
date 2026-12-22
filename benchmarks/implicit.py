@@ -1,9 +1,19 @@
+"""Set up a plane-strain plate for implicit integration."""
+
+from __future__ import annotations
+
+from typing import Any
+
 import numpy as np
+
 from fedoo_warp.implicit import Implicit
 from fedoo_warp.mesh import rectangle_tri3
 
 
-def plate(n, device="cuda:0", preconditioner=None, **options):
+def plate(
+    n: int, device: str = "cuda:0", preconditioner: str | None = None, **options: Any
+) -> tuple[Any, Implicit]:
+    """Build the clamped plate with the requested mesh resolution."""
     mesh = rectangle_tri3(n, n)
     force = np.zeros((2, n * n))
     fixed = np.zeros_like(force, dtype=bool)
