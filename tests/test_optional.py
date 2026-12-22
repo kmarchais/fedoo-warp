@@ -31,7 +31,8 @@ assert callable(fw.solve)
 assert "fedoo_warp.backend" not in sys.modules
 assert "fedoo_warp.resident" not in sys.modules
 assert set(fw.__all__) == {
-    "solve", "PreparedCG", "resident_solver", "verified_solver", "PlaneStrainLaw"
+    "solve", "PreparedCG", "resident_solver", "verified_solver",
+    "PlaneStrainLaw", "PlaneJ2"
 }
 for name in fw.__all__:
     assert callable(getattr(fw, name))

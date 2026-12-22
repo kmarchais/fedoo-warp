@@ -2002,7 +2002,8 @@ class StructuredWarpPlane:
                     if (iteration == 0 and self.is_eliso == 0 and not used_predictor)
                     else 0
                 )
-                if self.point_eval is not None:
+                # The elastic predictor uses the committed stress and stiffness.
+                if self.point_eval is not None and pred_mode == 0:
                     self.point_eval(self._strain6_device(self.trial_u))
                 else:
                     wp.launch(
@@ -3640,7 +3641,7 @@ class UnstructuredWarpPlane:
                     pred_mode = 2 if self.has_committed_tangent else 1
                 else:
                     pred_mode = 0
-                if self.point_eval is not None:
+                if self.point_eval is not None and pred_mode == 0:
                     self.point_eval(self._strain6_device(self.trial_u))
                 else:
                     wp.launch(

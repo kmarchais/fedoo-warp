@@ -1,0 +1,117 @@
+"""An external Simcoon evaluator must never be replaced by name alone."""
+
+import inspect
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
+
+import fedoo as fd
+import numpy as np
+import pytest
+import simcoon as sim
+import warp as wp
+
+import fedoo_warp as fw
+from benchmarks.upstream import upstream
+from examples.plane_j2 import experiment
+from fedoo_warp.backend import (
+    WarpPlaneExecutionBackend,
+    _extract_plane_material,
+    _extract_solid_material,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+HAS_BOTH = "umat" in inspect.signature(
+    fd.constitutivelaw.Simcoon
+).parameters and hasattr(fd.problem.NonLinear, "check_increment_solver")
+
+
+def test_unknown_callback_is_not_a_builtin_law() -> None:
+    law = SimpleNamespace(umat_name="EPICP", umat=object(), tangent_mode=2)
+    assert _extract_plane_material(law) is None
+    assert _extract_solid_material(law, nlgeom=False) is None
+
+
+@pytest.mark.skipif(not HAS_BOTH, reason="requires both Fedoo hooks")
+def test_unknown_callback_stays_with_fedoo() -> None:
+    problem, assembly = upstream(5)
+    material = assembly.weakform.constitutivelaw
+    material.umat = np.sum
+    with pytest.raises(ValueError, match="unsupported"):
+        fw.resident_solver(problem)
+    with pytest.warns(RuntimeWarning, match="CPU solver"):
+        assert fw.resident_solver(problem, fallback="cpu") is None
+    assert problem.assembly is assembly
+    assert material.umat is np.sum
+
+
+def _solve(
+    strength: float, *, custom: bool, resident: bool, irregular: bool
+) -> list[tuple[np.ndarray, ...]]:
+    fd.Assembly.delete_memory()
+    fd.ModelingSpace("2Dplane")
+    mesh = fd.mesh.rectangle_mesh(9, 9, elm_type="tri3")
+    if irregular:
+        mesh.nodes[40, 0] += 0.02
+    # The test runs only on Fedoo builds with both optional keyword arguments.
+    make_law = cast(
+        "Callable[..., fd.constitutivelaw.Simcoon]", fd.constitutivelaw.Simcoon
+    )
+    law = make_law(
+        "EPICP",
+        [210000.0, 0.3, 0.0, strength, 1000.0, 1.0],
+        tangent_mode=2,
+        umat=experiment(vars(sim)["umat"]) if custom else None,
+    )
+    assembly = fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1)
+    problem = fd.problem.NonLinear(assembly)
+    problem.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    problem.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 0.0015)
+    problem.set_nr_criterion("Force")
+    solver = fw.resident_solver(problem) if resident else None
+    if resident:
+        assert solver is not None
+        assert isinstance(solver.trial.backend, WarpPlaneExecutionBackend)
+        assert solver.trial.backend.structured == (not irregular)
+    frames = []
+
+    def save(pb: fd.problem.NonLinear) -> None:
+        frames.append((
+            pb.get_disp().copy(),
+            np.array(assembly.sv["Stress"]),
+            np.array(assembly.sv["Statev"]),
+            np.array(assembly.sv["Wm"]),
+        ))
+
+    solve = cast("Callable[..., None]", problem.nlsolve)
+    solve(
+        dt=0.25,
+        tmax=1.0,
+        tol_nr=1e-8,
+        max_subiter=30,
+        update_dt=False,
+        increment_solver=solver,
+        callback=save,
+        print_info=0,
+    )
+    return frames
+
+
+@pytest.mark.skipif(
+    not HAS_BOTH or not wp.is_cuda_available(), reason="requires both hooks and CUDA"
+)
+@pytest.mark.parametrize("irregular", [False, True])
+def test_experimental_yield_is_used_on_every_step(*, irregular: bool) -> None:
+    reference = _solve(250.0, custom=False, resident=False, irregular=irregular)
+    control = _solve(200.0, custom=False, resident=False, irregular=irregular)
+    assert len(reference) == 4
+    assert reference[-1][2][1].max() > 0
+    assert not np.allclose(reference[-1][2][1], control[-1][2][1])
+    for resident in (False, True):
+        frames = _solve(200.0, custom=True, resident=resident, irregular=irregular)
+        for actual, expected in zip(frames, reference, strict=True):
+            for value, ref in zip(actual, expected, strict=True):
+                np.testing.assert_allclose(
+                    value, ref, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(ref)))
+                )

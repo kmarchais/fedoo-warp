@@ -85,6 +85,29 @@ By default, Fedoo checks the residual using internal forces computed on the devi
 
 Fedoo looks up `wp_cg` in the `fedoo.linear_solvers` entry point group and `wp_newton` in `fedoo.increment_solvers`. It loads only the requested solver. The existing callable interfaces work with or without discovery.
 
+## Pair a Simcoon batch with a resident point law
+
+[Fedoo #128](https://github.com/3MAH/fedoo/pull/128) lets each Simcoon material choose a batch function. Add [#123](https://github.com/3MAH/fedoo/pull/123) for resident increments. With [Fedoo #127](https://github.com/3MAH/fedoo/pull/127) and [Simcoon #186](https://github.com/3MAH/simcoon/pull/186), the two plugins can be selected by name.
+
+```python
+import fedoo as fd
+import simcoon as sim
+
+batch = sim.get_umat("wp_umat")
+law = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2, umat=batch)
+# Build a fresh plane-strain Tri3 problem using this law.
+problem.set_nr_criterion("Force")
+problem.nlsolve(dt=0.25, tmax=1.0, increment_solver="wp_newton")
+```
+
+For linear isotropic hardening, the solver recognizes the exact `simcoon_warp.umat` function and uses the corresponding built-in device update. Fedoo still initializes the material through the batch callback. To experiment with the return map, pass `umat=fw.PlaneJ2(batch, point)` instead. The caller supplies matching implementations.
+
+- `batch` uses the Simcoon UMAT signature. Run the usual Fedoo solver with this batch to check a new law.
+- `point` is a Warp `@wp.func` with the signature and outputs of `simcoon_warp.plasticity.epicp_plane_point`. It reads committed state and returns trial values. The solver commits them only on acceptance.
+- The paired interface requires the EPICP state layout, small strain, isotropic elastic prediction, symmetric tangent and hardening energy \(H p^2 / 2\). It supports one integration point per Tri3. A Python-only batch can run with ordinary Fedoo. An unrecognized callback makes the resident solver raise or use the requested CPU fallback.
+
+See the [paired yield stress example](examples/plane_j2.py) for a complete problem.
+
 ## Other interfaces
 
 Periodic homogenization helpers live in `fedoo_warp.periodic`. The hybrid solvers and `attach` in `fedoo_warp.experimental` require the separate Fedoo execution fork. Existing explicit imports from `fedoo_warp` still work.

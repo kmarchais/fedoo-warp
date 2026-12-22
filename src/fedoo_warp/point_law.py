@@ -1,7 +1,8 @@
-"""A single stateless plane strain law for NumPy and resident Warp solves."""
+"""Plane strain laws for Fedoo batches and resident Warp solves."""
 
 # Warp needs the local tangent type when the nested kernel is defined.
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
@@ -183,3 +184,143 @@ class PlaneStrainLaw(Mechanical3D):
                 )
 
             return evaluate
+
+
+@lru_cache(maxsize=32)
+def _j2_kernel(point: Any, *, structured: bool) -> wp.Kernel:
+    if TYPE_CHECKING:
+        tangent_type = flag_type = Any
+    else:
+        tangent_type = Field32 if structured else Field64
+        flag_type = wp.array[wp.uint8]
+    scalar = wp.float32 if structured else wp.float64
+    material_kernel = cast(
+        "Callable[[Callable[..., None]], wp.Kernel]",
+        wp.kernel(module="unique", enable_backward=False),
+    )
+
+    @material_kernel
+    def material(
+        shear: wp.float64,
+        bulk: wp.float64,
+        strength: wp.float64,
+        hardening: wp.float64,
+        strain: Field64,
+        previous: Field64,
+        trial: Field64,
+        stress: Field64,
+        tangent: tangent_type,
+        elastic: flag_type,
+        failure: StatusArray,
+    ) -> None:
+        i = int(wp.tid())  # ty: ignore[invalid-argument-type]
+        (
+            equivalent,
+            plastic_xx,
+            plastic_yy,
+            plastic_zz,
+            plastic_xy,
+            stress_xx,
+            stress_yy,
+            stress_zz,
+            stress_xy,
+            c11,
+            c12,
+            c16,
+            c22,
+            c26,
+            c66,
+        ) = point(
+            shear,
+            bulk,
+            strength,
+            hardening,
+            strain[0, i],
+            strain[1, i],
+            strain[3, i],
+            previous[0, i],
+            previous[1, i],
+            previous[2, i],
+            previous[3, i],
+            previous[4, i],
+            0,
+        )
+        trial[0, i] = equivalent
+        trial[1, i] = plastic_xx
+        trial[2, i] = plastic_yy
+        trial[3, i] = plastic_zz
+        trial[4, i] = plastic_xy
+        stress[0, i] = stress_xx
+        stress[1, i] = stress_yy
+        stress[2, i] = stress_zz
+        stress[3, i] = stress_xy
+        # The predictor may have marked this point elastic. Always use the
+        # supplied tangent, including on an unloading step.
+        if wp.static(structured):
+            elastic[i] = wp.uint8(0)
+        tangent[0, i] = scalar(c11)
+        tangent[1, i] = scalar(c12)
+        tangent[2, i] = scalar(c16)
+        tangent[3, i] = scalar(c22)
+        tangent[4, i] = scalar(c26)
+        tangent[5, i] = scalar(c66)
+        for component in range(4):
+            if not wp.isfinite(stress[component, i]):
+                wp.atomic_max(failure, 0, 1)
+        for k in range(5):
+            if not wp.isfinite(trial[k, i]):
+                wp.atomic_max(failure, 0, 1)
+        for j in range(6):
+            if not wp.isfinite(tangent[j, i]):
+                wp.atomic_max(failure, 0, 1)
+
+    return material
+
+
+@dataclass(frozen=True)
+class PlaneJ2:
+    """Pair a Simcoon batch callable with its plane-strain Warp point function.
+
+    Pass this object as the EPICP material's `umat` with `tangent_mode=2`.
+    Fedoo calls `batch` for initialization and CPU updates. The resident solver
+    uses `point` on each Newton trial without moving the history to the host.
+    The two functions must implement the same law. The point function follows
+    `simcoon_warp.plasticity.epicp_plane_point` (engineering shear, five history
+    variables, four stresses and six independent tangent entries). Keep the
+    isotropic elastic predictor and the stored hardening energy H p² / 2.
+    """
+
+    batch: Callable[..., Any]
+    point: Any
+
+    def __post_init__(self) -> None:
+        if not callable(self.batch) or not isinstance(self.point, wp.Function):
+            msg = "PlaneJ2 requires a batch callable and a Warp @wp.func point"
+            raise TypeError(msg)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Evaluate the same law on a Simcoon-format batch."""
+        return self.batch(*args, **kwargs)
+
+    def bind(self, engine: Any, *, structured: bool) -> Callable[[Field64], None]:
+        """Bind the compiled point update to this solver's trial buffers."""
+        kernel = _j2_kernel(self.point, structured=structured)
+        inputs = [
+            wp.float64(engine.shear_modulus),
+            wp.float64(engine.bulk_modulus),
+            wp.float64(engine.yield_stress),
+            wp.float64(engine.hardening_modulus),
+        ]
+        outputs = [
+            engine.old_state,
+            engine.trial_state,
+            engine.trial_stress,
+            engine.c32 if structured else engine.c64,
+            engine.el_flag if structured else None,
+            engine.bad,
+        ]
+
+        def evaluate(strain: Field64) -> None:
+            wp.launch(kernel, engine.element_count, inputs=[*inputs, strain, *outputs])
+
+        return evaluate

@@ -31,7 +31,7 @@ except ImportError:
         constraints_verified: bool = False
 
 
-from .point_law import PlaneStrainLaw
+from .point_law import PlaneJ2, PlaneStrainLaw
 
 
 def _check_solid_quadrature(assembly: Any) -> None:
@@ -170,6 +170,16 @@ def _extract_plane_material(
         return None
 
     name = getattr(law, "umat_name", None)
+    provider = getattr(law, "umat", None)
+    if provider is not None:
+        # A Simcoon name alone says nothing about a user-supplied evaluator.
+        if name != "EPICP" or law.tangent_mode != 2:
+            return None
+        if not isinstance(provider, PlaneJ2):
+            import simcoon_warp as sw
+
+            if provider is not getattr(sw, "umat", None):
+                return None
     if name == "ELISO":
         props = np.asarray(law.props, dtype=np.float64)
         if props.ndim == 2 and props.shape[1] == 1:
@@ -208,6 +218,9 @@ def _extract_solid_material(law: Any, nlgeom: Any) -> tuple[str, np.ndarray] | N
     """Return (law_name, props_1d) for supported 3D Warp resident laws, else None."""
     import fedoo as fd
 
+    if getattr(law, "umat", None) is not None:
+        # The solid kernels do not yet bind a caller's material function.
+        return None
     if isinstance(law, fd.constitutivelaw.ElasticIsotrop):
         if nlgeom:
             return None
@@ -285,6 +298,12 @@ def _is_standard_stress_eq(assembly: Any) -> bool:
         and not assembly.mat_lumping
         and assembly.weakform.incompressibility is None
     )
+
+
+def _bind_plane_law(engine: Any, law: Any, *, structured: bool) -> None:
+    provider = law if isinstance(law, PlaneStrainLaw) else getattr(law, "umat", None)
+    if isinstance(provider, (PlaneStrainLaw, PlaneJ2)):
+        engine.point_eval = provider.bind(engine, structured=structured)
 
 
 class WarpPlaneExecutionBackend:
@@ -372,8 +391,7 @@ class WarpPlaneExecutionBackend:
                 device=device,
             )
 
-        if isinstance(law, PlaneStrainLaw):
-            self.engine.point_eval = law.bind(self.engine, structured=self.structured)
+        _bind_plane_law(self.engine, law, structured=self.structured)
 
         self._last_dof_slave: np.ndarray | None = None
         self._fixed_mask = np.zeros(self.n_dof, dtype=bool)
