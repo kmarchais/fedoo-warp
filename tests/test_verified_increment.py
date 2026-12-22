@@ -22,16 +22,14 @@ def test_verified_plate(provider):
         frames = []
 
         def save(pb):
-            frames.append(
-                (
-                    pb.get_disp().copy(),
-                    np.array(a.sv["Stress"]),
-                    a.sv["Statev"][1].copy(),
-                    np.array(a.sv["Strain"]),
-                    np.array(a.sv["Wm"]),
-                    pb.get_ext_forces().copy(),
-                )
-            )
+            frames.append((
+                pb.get_disp().copy(),
+                np.array(a.sv["Stress"]),
+                a.sv["Statev"][1].copy(),
+                np.array(a.sv["Strain"]),
+                np.array(a.sv["Wm"]),
+                pb.get_ext_forces().copy(),
+            ))
 
         p.nlsolve(
             dt=0.2,

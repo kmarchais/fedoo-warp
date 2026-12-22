@@ -98,9 +98,11 @@ def grid_side(nodes):
     node_ids = np.arange(len(nodes))
     if not np.allclose(
         coordinates,
-        np.column_stack(
-            [node_ids % side, node_ids // side % side, node_ids // (side * side)]
-        ),
+        np.column_stack([
+            node_ids % side,
+            node_ids // side % side,
+            node_ids // (side * side),
+        ]),
         rtol=0,
         atol=1.0e-8,
     ):

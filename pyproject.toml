@@ -17,5 +17,11 @@ cpu = [
     "pypardiso==0.4.7; platform_machine == 'AMD64' or (platform_machine == 'x86_64' and sys_platform == 'linux')",
 ]
 
+[tool.ruff]
+preview = true
+
 [tool.ruff.lint]
-extend-select = ["I"]
+select = ["ALL"]
+
+[tool.ty.rules]
+all = "error"

@@ -236,13 +236,11 @@ class PlaneGrid:
         )
         self.levels = []
         while side > 1:
-            self.levels.append(
-                (
-                    side,
-                    wp.zeros(side * side, dtype=wp.vec2d),
-                    wp.zeros(side * side, dtype=wp.vec2d),
-                )
-            )
+            self.levels.append((
+                side,
+                wp.zeros(side * side, dtype=wp.vec2d),
+                wp.zeros(side * side, dtype=wp.vec2d),
+            ))
             side = (side + 1) // 2
 
     def set_mask(self, fixed):

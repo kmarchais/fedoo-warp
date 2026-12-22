@@ -66,13 +66,11 @@ def run(n, backend, progress=lambda i: None):
             p, a = upstream(n, cpu or "direct_scipy")
 
             def save(pb):
-                snapshots.append(
-                    (
-                        pb.get_disp().copy(),
-                        np.asarray(a.sv["Stress"]).copy(),
-                        a.sv["Statev"][1].copy(),
-                    )
-                )
+                snapshots.append((
+                    pb.get_disp().copy(),
+                    np.asarray(a.sv["Stress"]).copy(),
+                    a.sv["Statev"][1].copy(),
+                ))
                 progress(len(snapshots))
 
             setup = perf_counter()
@@ -100,9 +98,11 @@ def run(n, backend, progress=lambda i: None):
             )
             residuals.append(history[-1])
             counts.append(sum(s.cg_iterations))
-            snapshots.append(
-                (s.u.numpy(), s.material.stress.numpy(), s.material.state.numpy()[1])
-            )
+            snapshots.append((
+                s.u.numpy(),
+                s.material.stress.numpy(),
+                s.material.state.numpy()[1],
+            ))
             progress(len(snapshots))
     end = perf_counter()
     if len(snapshots) != len(FACTORS):

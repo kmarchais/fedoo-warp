@@ -99,15 +99,13 @@ def test_structured_plate_epicp_matches_fedoo(mode, verify):
         out = []
 
         def cb(pb):
-            out.extend(
-                [
-                    pb.get_disp().copy(),
-                    np.asarray(a.sv["Stress"]).copy(),
-                    a.sv["Statev"][1].copy(),
-                    np.asarray(a.sv["Wm"]).copy(),
-                    pb.get_ext_forces().copy(),
-                ]
-            )
+            out.extend([
+                pb.get_disp().copy(),
+                np.asarray(a.sv["Stress"]).copy(),
+                a.sv["Statev"][1].copy(),
+                np.asarray(a.sv["Wm"]).copy(),
+                pb.get_ext_forces().copy(),
+            ])
 
         p.nlsolve(
             dt=0.25, tmax=1.0, update_dt=False, tol_nr=1e-8, print_info=0, callback=cb
@@ -237,9 +235,18 @@ def test_custom_python_law_2d_hybrid(structured):
         ),
         (
             "EPCHA",
-            np.array(
-                [70000.0, 0.3, 0.0, 200.0, 100.0, 10.0, 5000.0, 50.0, 2000.0, 20.0]
-            ),
+            np.array([
+                70000.0,
+                0.3,
+                0.0,
+                200.0,
+                100.0,
+                10.0,
+                5000.0,
+                50.0,
+                2000.0,
+                20.0,
+            ]),
             "hex8",
             False,
             [0.02, 0.01, 0.0],
@@ -255,22 +262,20 @@ def test_custom_python_law_2d_hybrid(structured):
         ),
         (
             "PRONK_closed",
-            np.array(
-                [
-                    3000.0,
-                    0.3,
-                    0.0,
-                    2.0,
-                    1000.0,
-                    0.25,
-                    200.0,
-                    100.0,
-                    500.0,
-                    0.2,
-                    400.0,
-                    250.0,
-                ]
-            ),
+            np.array([
+                3000.0,
+                0.3,
+                0.0,
+                2.0,
+                1000.0,
+                0.25,
+                200.0,
+                100.0,
+                500.0,
+                0.2,
+                400.0,
+                250.0,
+            ]),
             "tet4",
             False,
             [0.01, 0.0, 0.005],
@@ -401,13 +406,11 @@ def test_cyclic_unloading_reloading_2d():
             update_dt=False,
             tol_nr=1e-8,
             print_info=0,
-            callback=lambda pb: snaps.extend(
-                [
-                    pb.get_disp().copy(),
-                    np.asarray(a.sv["Stress"]).copy(),
-                    a.sv["Statev"][1].copy(),
-                ]
-            ),
+            callback=lambda pb: snaps.extend([
+                pb.get_disp().copy(),
+                np.asarray(a.sv["Stress"]).copy(),
+                a.sv["Statev"][1].copy(),
+            ]),
         )
         return snaps
 
@@ -524,29 +527,36 @@ def test_periodic_nonlinear_rve_multigrid_matches_diag(law_name):
         p1 = p0 * 1.8
         hist = np.array([[[0, 0, 0.05 * s], [0, 0, 0], [0, 0, 0]] for s in (1, 2)])
     elif law_name == "EPCHA":
-        p0 = np.array(
-            [70000.0, 0.3, 0.0, 200.0, 100.0, 10.0, 5000.0, 50.0, 2000.0, 20.0]
-        )
+        p0 = np.array([
+            70000.0,
+            0.3,
+            0.0,
+            200.0,
+            100.0,
+            10.0,
+            5000.0,
+            50.0,
+            2000.0,
+            20.0,
+        ])
         p1 = p0.copy()
         p1[[0, 3, 4, 6, 8]] *= 1.6
         hist = np.array([[[0, 0, 0.008 * s], [0, 0, 0], [0, 0, 0]] for s in (1, 2)])
     else:
-        p0 = np.array(
-            [
-                3000.0,
-                0.3,
-                0.0,
-                2.0,
-                1000.0,
-                0.25,
-                200.0,
-                100.0,
-                500.0,
-                0.2,
-                400.0,
-                250.0,
-            ]
-        )
+        p0 = np.array([
+            3000.0,
+            0.3,
+            0.0,
+            2.0,
+            1000.0,
+            0.25,
+            200.0,
+            100.0,
+            500.0,
+            0.2,
+            400.0,
+            250.0,
+        ])
         p1 = p0.copy()
         p1[[0, 4, 6, 7, 8, 10, 11]] *= 2.0
         hist = np.array([[[0, 0, 0.01 * s], [0, 0, 0], [0, 0, 0]] for s in (1, 2)])
