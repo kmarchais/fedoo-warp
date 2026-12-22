@@ -127,8 +127,8 @@ problem.nlsolve(dt=0.25, tmax=1.0, update_dt=False, tol_nr=1e-8, max_subiter=30)
 
 On a fresh problem, `wp_newton` checks the full correction and backtracks if
 needed. It recomputes each trial from committed history. The 3D solver uses
-double precision by default. To accelerate a regular CUDA Hex8 cube, opt into
-FP32 assembly and preconditioned CG. Stress, history and the final equilibrium
+double precision by default. On CUDA, opt into a mixed-precision linear
+solve for Hex8, Hex20, Tet4 or Tet10. Stress, history and the final equilibrium
 check still use FP64. Check your fields against a double-precision run.
 
 ```python
@@ -144,9 +144,15 @@ problem.nlsolve(
 )
 ```
 
-The mixed solver expects a Cartesian grid in Fedoo box order with the same
-odd number of nodes on each edge (at least nine) and an aspect ratio up to
-two. Unsupported meshes raise an error. Leave out the option for other solids.
+On a regular Hex8 grid in Fedoo box order, the solver uses an FP32 stencil
+and a multilevel preconditioner when each edge has the same odd number of
+nodes, at least nine, and the aspect ratio is at most two.
+
+Other supported solid meshes use sparse 3×3 blocks. Warp assembles and sums
+the blocks in FP64, then rounds them to FP32 for conjugate gradients with a
+block Jacobi preconditioner. The solver caches the connectivity and updates
+the coefficients when the tangent or constraints change. Create a fresh
+solver after remeshing. Check convergence on poorly conditioned meshes.
 
 To change the material in Python, write one Warp point function and pass
 `umat=fw.SolidJ2.from_point(point)` or `umat=fw.PlaneJ2.from_point(point)`.

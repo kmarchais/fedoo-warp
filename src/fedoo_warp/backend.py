@@ -906,7 +906,7 @@ def _select_engine(
         return None
 
 
-_MIXED_PRECISION_ERROR = "mixed_precision applies to structured 3D solids only"
+_MIXED_PRECISION_ERROR = "mixed_precision applies to 3D solids only"
 
 
 def verified_solver(

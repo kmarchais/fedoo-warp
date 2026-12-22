@@ -1,4 +1,4 @@
-"""Warp solids with FP64 Newton updates and optional mixed Hex8 linear solves."""
+"""Warp solids with FP64 Newton updates and optional mixed linear solves."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ from warp.sparse import bsr_from_triplets
 
 from ._convergence import MAX_BACKTRACKS, force_error, search_direction
 from ._typing import kernel
-from .solid_cg import StructuredSolidCG, structured_hex8_colors
+from .solid_cg import SparseSolidCG, StructuredSolidCG, structured_hex8_colors
 from .solid_grid import grid_side, solid_bpx
 
 _ROOT_HARDENING_EXPONENT = 0.5
@@ -1446,12 +1446,20 @@ class WarpSolidEngine:
             if mixed_precision and self.grid_side > 0 and law_name != "HYBRID"
             else None
         )
-        if mixed_precision and colors is None:
-            msg = "Mixed precision needs a regular CUDA Hex8 cube with odd side >= 9"
+        if mixed_precision and (
+            law_name == "HYBRID" or not wp.get_device(device).is_cuda
+        ):
+            msg = "Mixed precision requires a resident CUDA solid solver"
             raise ValueError(msg)
         self.stencil: StructuredSolidCG | None = (
             StructuredSolidCG(self.grid_side, colors, device=device)
             if colors is not None
+            else None
+        )
+        self.mixed_precision = mixed_precision
+        self.sparse_cg = (
+            SparseSolidCG(self.n_nodes, device)
+            if mixed_precision and colors is None
             else None
         )
         self.n_elem, self.width = elements.shape
@@ -1604,7 +1612,7 @@ class WarpSolidEngine:
             if self.stencil is not None:
                 self.stencil.set_free_mask(free3)
                 self.grid_pre = self.stencil
-            elif self.grid_side:
+            elif self.grid_side and self.sparse_cg is None:
                 self.grid_pre = solid_bpx(self.grid_side, self.free, free3)
             self._cached_iso_key = None
         return key
@@ -1792,17 +1800,7 @@ class WarpSolidEngine:
                 self.stencil.assemble_sym21(self.cells, self.grad, self.weight, tangent)
             else:
                 self.stencil.assemble_gen81(self.cells, self.grad, self.weight, tangent)
-            iters, rel_err = self.stencil.solve(
-                self.rhs,
-                self.free,
-                self.du,
-                rtol=rtol,
-                abs_tol=abs_tol,
-                maxiter=max(1000, 4 * self.n_nodes),
-            )
-            if not math.isfinite(rel_err):
-                msg = f"3D Warp stencil CG failed after {iters} iterations ({rel_err})"
-                raise RuntimeError(msg)
+            self._solve_mixed(self.stencil, rtol, abs_tol)
             return
 
         if is_sym21:
@@ -1835,6 +1833,11 @@ class WarpSolidEngine:
                     self.blocks,
                 ],
             )
+        if self.sparse_cg is not None:
+            self._cached_iso_key = None
+            self.sparse_cg.assemble(self.rows, self.cols, self.blocks)
+            self._solve_mixed(self.sparse_cg, rtol, abs_tol)
+            return
         stiffness = bsr_from_triplets(
             self.n_nodes, self.n_nodes, self.rows, self.cols, self.blocks
         )
@@ -1842,6 +1845,21 @@ class WarpSolidEngine:
         self._linear_solve(
             stiffness, preconditioner_op, self.rhs, tol=rtol, atol=abs_tol
         )
+
+    def _solve_mixed(
+        self, solver: StructuredSolidCG | SparseSolidCG, rtol: float, abs_tol: float
+    ) -> None:
+        iterations, error = solver.solve(
+            self.rhs,
+            self.free,
+            self.du,
+            rtol=rtol,
+            abs_tol=abs_tol,
+            maxiter=max(1000, 4 * self.n_nodes),
+        )
+        if not math.isfinite(error):
+            msg = f"3D Warp mixed CG failed after {iterations} iterations ({error})"
+            raise RuntimeError(msg)
 
     def _solve_isotropic(
         self,
@@ -1859,17 +1877,14 @@ class WarpSolidEngine:
                     self.cells, self.grad, self.weight, bulk, shear
                 )
                 self._cached_iso_key = key
-            iters, rel_err = self.stencil.solve(
-                self.rhs,
-                self.free,
-                self.du,
-                rtol=rtol,
-                abs_tol=abs_tol,
-                maxiter=max(1000, 4 * self.n_nodes),
-            )
-            if not math.isfinite(rel_err):
-                msg = f"3D Warp stencil CG failed after {iters} iterations ({rel_err})"
-                raise RuntimeError(msg)
+            self._solve_mixed(self.stencil, rtol, abs_tol)
+            return
+        if self.sparse_cg is not None:
+            if self._cached_iso_key != key:
+                self._assemble_iso_blocks(bulk, shear)
+                self.sparse_cg.assemble(self.rows, self.cols, self.blocks)
+                self._cached_iso_key = key
+            self._solve_mixed(self.sparse_cg, rtol, abs_tol)
             return
         stiffness, preconditioner_op = self._get_iso_bsr(mask_key, bulk, shear)
         self._linear_solve(
@@ -1898,26 +1913,29 @@ class WarpSolidEngine:
         )
         return valid, error
 
+    def _assemble_iso_blocks(self, bulk: float, shear: float) -> None:
+        wp.launch(
+            _solid_assemble_isotropic,
+            (self.n_elem, self.width, self.width),
+            inputs=[
+                self.cells,
+                self.grad,
+                self.weight,
+                self.free,
+                Float64(bulk),
+                Float64(shear),
+                self.rows,
+                self.cols,
+                self.blocks,
+            ],
+        )
+
     def _get_iso_bsr(
         self, mask_key: bytes, bulk: float, shear: float
     ) -> tuple[Any, Any]:
         key = (mask_key, round(bulk, 12), round(shear, 12))
         if self._cached_iso_key != key:
-            wp.launch(
-                _solid_assemble_isotropic,
-                (self.n_elem, self.width, self.width),
-                inputs=[
-                    self.cells,
-                    self.grad,
-                    self.weight,
-                    self.free,
-                    Float64(bulk),
-                    Float64(shear),
-                    self.rows,
-                    self.cols,
-                    self.blocks,
-                ],
-            )
+            self._assemble_iso_blocks(bulk, shear)
             self._cached_bsr = bsr_from_triplets(
                 self.n_nodes, self.n_nodes, self.rows, self.cols, self.blocks
             )
@@ -1997,7 +2015,7 @@ class WarpSolidEngine:
             return False, 0, float("inf")
         n_iter = 0
         if residual_error > tol_nr:
-            if self.stencil is not None:
+            if self.mixed_precision:
                 for _ in range(3):
                     self._solve_isotropic(
                         mask_key,
@@ -2064,7 +2082,7 @@ class WarpSolidEngine:
             )
             wp.copy(self._u_prev, self.trial_u)
             is_sym21 = self.tang21 is not None
-            predictor_tol = 5e-4 if self.stencil is not None else 1e-11
+            predictor_tol = 5e-4 if self.mixed_precision else 1e-11
             # Fedoo can request the elastic predictor, notably at reversal.
             # The subsequent Newton iterations still use the plastic tangent.
             if elastic_initial_guess and self.law_name in {"EPICP", "EPCHA"}:
@@ -2166,7 +2184,7 @@ class WarpSolidEngine:
             active_tangent = self.tang21 if is_sym21 else self.tang81
             for iteration in range(1, max_subiter):
                 cg_rtol, cg_abs = 1e-11, 0.0
-                if self.stencil is not None:
+                if self.mixed_precision:
                     cg_rtol = min(5e-3, max(1e-5, 0.02 * last_err))
                     cg_abs = 0.01 * tol_nr * self._last_force_scale
                 self._assemble_and_solve_tangent(
