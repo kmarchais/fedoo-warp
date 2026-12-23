@@ -172,61 +172,32 @@ def _extract_plane_material(
     law: Any,
 ) -> tuple[bool, float, float, float, float] | None:
     """Return (is_eliso, E, nu, sigma_y, H) for supported 2D plane laws, else None."""
-    import fedoo as fd
-
     if isinstance(law, PlaneStrainLaw):
         # Point laws own their tangent. The scale only weights grid corrections.
         return True, law.scale, 0.0, 0.0, 0.0
-
-    if isinstance(law, fd.constitutivelaw.ElasticIsotrop):
-        young_modulus = float(law.E)
-        poisson_ratio = float(law.nu)
-        if young_modulus > 0.0 and -1.0 < poisson_ratio < 0.5:
-            return True, young_modulus, poisson_ratio, 0.0, 0.0
+    material = _material_properties(law, nlgeom=False, paired_type=PlaneJ2)
+    if material is None:
         return None
-
-    name = getattr(law, "umat_name", None)
-    if not _compatible_provider(law, PlaneJ2):
-        return None
-    if name == "ELISO":
-        props = np.asarray(law.props, dtype=np.float64)
-        if props.ndim == 2 and props.shape[1] == 1:
-            props = props[:, 0]
-        if props.ndim == 1 and len(props) >= 2 and (len(props) == 2 or props[2] == 0.0):
-            young_modulus, poisson_ratio = float(props[0]), float(props[1])
-            if young_modulus > 0.0 and -1.0 < poisson_ratio < 0.5:
-                return True, young_modulus, poisson_ratio, 0.0, 0.0
-        return None
-
-    if name != "EPICP":
-        return None
-    props = np.asarray(law.props, dtype=np.float64)
-    if props.ndim == 2 and props.shape[1] == 1:
-        props = props[:, 0]
-    if props.ndim != 1 or len(props) != 6 or not np.isfinite(props).all():
-        return None
-    young, poisson, alpha, yield_stress, hardening_modulus, exponent = [
-        float(value) for value in props
-    ]
-    if (
-        alpha != 0.0
-        or exponent != 1.0
-        or not (
-            young > 0.0
-            and -1.0 < poisson < 0.5
-            and yield_stress > 0.0
-            and hardening_modulus >= 0.0
-        )
-    ):
-        return None
-    return False, young, poisson, yield_stress, hardening_modulus
+    name, props = material
+    young, poisson = float(props[0]), float(props[1])
+    if name == "ELISO" and young > 0.0 and -1 < poisson < 0.5:
+        return True, young, poisson, 0.0, 0.0
+    if name == "EPICP" and props[5] == 1.0:
+        return False, young, poisson, float(props[3]), float(props[4])
+    return None
 
 
 def _extract_solid_material(law: Any, nlgeom: Any) -> tuple[str, np.ndarray] | None:
-    """Return (law_name, props_1d) for supported 3D Warp resident laws, else None."""
+    """Match the material and geometric formulation before creating a solver."""
+    return _material_properties(law, nlgeom, SolidJ2)
+
+
+def _material_properties(
+    law: Any, nlgeom: Any, paired_type: type[PlaneJ2 | SolidJ2]
+) -> tuple[str, np.ndarray] | None:
     import fedoo as fd
 
-    if not _compatible_provider(law, SolidJ2):
+    if not _compatible_provider(law, paired_type):
         return None
     if isinstance(law, fd.constitutivelaw.ElasticIsotrop):
         if nlgeom:
@@ -238,6 +209,8 @@ def _extract_solid_material(law: Any, nlgeom: Any) -> tuple[str, np.ndarray] | N
         return None
 
     name = getattr(law, "umat_name", None)
+    if paired_type is PlaneJ2 and name not in {"ELISO", "EPICP"}:
+        return None
     if name not in {"ELISO", "EPICP", "EPCHA", "NEOHC", "ZENER_closed", "PRONK_closed"}:
         return None
     props = np.asarray(law.props, dtype=np.float64)

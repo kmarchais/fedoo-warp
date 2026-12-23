@@ -376,6 +376,25 @@ def test_3d_custom_python_law_hybrid() -> None:
     )
 
 
+def test_hybrid_solid_transpose_uses_the_adjoint_tangent() -> None:
+    fd.ModelingSpace("3D")
+    mesh = fd.mesh.box_mesh(nx=3, ny=3, nz=3, elm_type="hex8")
+    law = fd.constitutivelaw.ElasticIsotrop(1000.0, 0.3)
+    assembly = fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh)
+    problem = fd.problem.NonLinear(assembly)
+    backend = fw.attach(problem, mode="hybrid")
+    assert isinstance(backend, fw.WarpHybridSolidBackend)
+    rng = np.random.default_rng(42)
+    assembly.sv["TangentMatrix"] = rng.normal(size=(6, 6, assembly.n_gauss_points))
+    operator = backend.operator(assembly)
+    assert operator is not None
+    left, right = rng.normal(size=(2, problem.n_dof))
+    forward = left @ (operator @ right)
+    reverse = operator.rmatvec(left) @ right
+    assert forward == pytest.approx(reverse, rel=1e-11, abs=1e-12)
+    assert not np.isclose(forward, (operator @ left) @ right)
+
+
 def test_lazy_statev_row1_and_user_proxy_auto_detach() -> None:
     fd.ModelingSpace("2Dplane")
     mesh = fd.mesh.rectangle_mesh(9, 9, elm_type="tri3")
