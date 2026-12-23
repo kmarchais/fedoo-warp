@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import simcoon as sim
 import warp as wp
+from fedoo.core.increment import UnsupportedModelError
 
 import fedoo_warp as fw
 from benchmarks.upstream import upstream
@@ -38,7 +39,7 @@ def test_unknown_callback_stays_with_fedoo() -> None:
     problem, assembly = upstream(5)
     material = assembly.weakform.constitutivelaw
     material.umat = np.sum
-    with pytest.raises(ValueError, match="unsupported"):
+    with pytest.raises(UnsupportedModelError, match="2D plane constitutive law"):
         fw.resident_solver(problem)
     with pytest.warns(RuntimeWarning, match="CPU solver"):
         assert fw.resident_solver(problem, fallback="cpu") is None
