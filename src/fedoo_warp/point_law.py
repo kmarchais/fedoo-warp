@@ -113,6 +113,26 @@ class PlaneStrainLaw(Mechanical3D):
             raise ValueError(msg)
         self.scale = float(plane[0, 0])
 
+    def configuration_fingerprint(self) -> tuple[object, ...]:
+        """Track the law parameters and any state exposed by its point function."""
+        point = self.point
+        # A plain function using only its arguments has no captured configuration.
+        if (
+            inspect.isfunction(point)
+            and point.__closure__ is None
+            and not point.__code__.co_names
+            and point.__defaults__ is None
+            and point.__kwdefaults__ is None
+        ):
+            return (
+                id(point),
+                id(point.__code__),
+                self.parameters,
+                self.scale,
+                self._initial,
+            )
+        return point, self.parameters, self.scale, self._initial
+
     def _values(
         self,
         strain_xx: float | np.ndarray,
@@ -289,6 +309,10 @@ class _PairedJ2:
         if not callable(self.batch) or not isinstance(self.point, wp.Function):
             msg = f"{type(self).__name__} needs a callable batch and a Warp @wp.func"
             raise TypeError(msg)
+
+    def configuration_fingerprint(self) -> tuple[object, ...]:
+        """Keep custom batch dependencies visible to Fedoo across increments."""
+        return id(self.point), self.batch
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Evaluate the same law on a Simcoon-format batch."""
@@ -778,6 +802,13 @@ def _point_batch(
             tangent_out.reshape(point_count, 6, 6).T,
         )
 
+    vars(batch)["configuration_fingerprint"] = lambda: (
+        id(point),
+        device,
+        plane,
+        pass_props,
+        property_count,
+    )
     return batch
 
 

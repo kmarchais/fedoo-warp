@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import cast
 
 import numpy as np
+import simcoon_warp as sw
 import warp as wp
 from simcoon_warp.plasticity import epicp_plane_point
 
@@ -75,6 +76,9 @@ def raised_yield_batch(evaluate: Callable[..., object]) -> Callable[..., object]
             umat_name, etot, Detot, F0, F1, sigma, DR, adjusted, *args, **kwargs
         )
 
+    vars(batch)["configuration_fingerprint"] = lambda: (
+        id(evaluate) if evaluate is sw.umat else evaluate
+    )
     return batch
 
 
