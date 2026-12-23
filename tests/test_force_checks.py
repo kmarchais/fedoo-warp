@@ -8,7 +8,8 @@ import warp as wp
 
 pytest.importorskip("simcoon_warp")
 
-from fedoo_warp._convergence import force_error
+from fedoo.core.newton import force_error
+
 from fedoo_warp.backend import WarpPlaneExecutionBackend
 from fedoo_warp.plane_kernels import StructuredWarpPlane, UnstructuredWarpPlane
 from fedoo_warp.solid_kernels import WarpSolidEngine

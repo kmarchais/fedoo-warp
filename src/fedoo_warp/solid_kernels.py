@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import warp as wp
+from fedoo.core.newton import force_error, solve_equilibrium
 from fedoo.lib_elements.operators import reference_rule
 from simcoon_warp.chaboche import VoigtVector, epcha_point, load_voigt
 from simcoon_warp.hyperelastic import (
@@ -24,7 +25,6 @@ from simcoon_warp.viscoelastic import (
 from warp.optim.linear import cg, preconditioner
 from warp.sparse import bsr_from_triplets
 
-from ._convergence import MAX_BACKTRACKS, force_error, search_direction
 from ._typing import kernel
 from .solid_cg import SparseSolidCG, StructuredSolidCG, structured_hex8_colors
 from .solid_grid import grid_side, solid_bpx
@@ -1713,27 +1713,16 @@ class WarpSolidEngine:
             stiffness, preconditioner_op, self.rhs, tol=rtol, atol=abs_tol
         )
 
-    def _eval_and_residual(self) -> tuple[bool, float]:
-        if not self._eval_nonlinear(self.trial_u):
-            return False, float("inf")
-        return self._compute_residual()
-
-    def _line_search_step(
-        self, last_err: float, tol_nr: float, w0: float
-    ) -> tuple[bool, float]:
-        def evaluate(step: float) -> tuple[bool, float, float]:
-            wp.launch(
-                _solid_set_trial_u,
-                self.n_nodes,
-                inputs=[self._u_prev, self.du, self.free, Float64(step), self.trial_u],
-            )
-            valid, error = self._eval_and_residual()
-            return valid, error, self._last_force_scale
-
-        valid, error, _ = search_direction(
-            evaluate, lambda: self._dot_free(self.rhs, self.du), last_err, tol_nr, w0
+    def _evaluate(self, step: float) -> tuple[bool, float, float]:
+        wp.launch(
+            _solid_set_trial_u,
+            self.n_nodes,
+            inputs=[self._u_prev, self.du, self.free, Float64(step), self.trial_u],
         )
-        return valid, error
+        if not self._eval_nonlinear(self.trial_u):
+            return False, math.inf, math.inf
+        valid, error = self._compute_residual()
+        return valid, error, self._last_force_scale
 
     def _assemble_iso_blocks(self, bulk: float, shear: float) -> None:
         wp.launch(
@@ -1897,6 +1886,7 @@ class WarpSolidEngine:
                 return self._advance_linear(mask_key, dt, tol_nr)
 
             # Nonlinear 3D Newton (NEOHC, EPCHA, EPICP) with tangent BC predictor
+            self.has_trial = False
             wp.launch(
                 _solid_apply_bc_delta,
                 self.n_nodes,
@@ -1941,34 +1931,19 @@ class WarpSolidEngine:
                     wp.copy(self.trial_fint, self.fint)
                 self.bad.zero_()
                 self._compute_residual()
-                if is_sym21:
-                    wp.launch(
-                        _solid_bc_rhs_sym21,
-                        (self.n_elem, self.nq),
-                        inputs=[
-                            self.cells,
-                            self.grad,
-                            self.weight,
-                            self.free,
-                            predictor_tangent,
-                            self.du_bc,
-                            self.rhs,
-                        ],
-                    )
-                else:
-                    wp.launch(
-                        _solid_bc_rhs,
-                        (self.n_elem, self.nq),
-                        inputs=[
-                            self.cells,
-                            self.grad,
-                            self.weight,
-                            self.free,
-                            predictor_tangent,
-                            self.du_bc,
-                            self.rhs,
-                        ],
-                    )
+                wp.launch(
+                    _solid_bc_rhs_sym21 if is_sym21 else _solid_bc_rhs,
+                    (self.n_elem, self.nq),
+                    inputs=[
+                        self.cells,
+                        self.grad,
+                        self.weight,
+                        self.free,
+                        predictor_tangent,
+                        self.du_bc,
+                        self.rhs,
+                    ],
+                )
                 self._assemble_and_solve_tangent(
                     predictor_tangent,
                     is_sym21=is_sym21,
@@ -1976,56 +1951,30 @@ class WarpSolidEngine:
                     abs_tol=0.0,
                 )
 
-            # Safeguard predictor step against invalid kinematics (e.g. det F <= 0).
-            pred_alpha = 1.0
-            ok = False
-            last_err = float("inf")
-            for _ in range(MAX_BACKTRACKS + 1):
-                wp.launch(
-                    _solid_set_trial_u,
-                    self.n_nodes,
-                    inputs=[
-                        self._u_prev,
-                        self.du,
-                        self.free,
-                        Float64(pred_alpha),
-                        self.trial_u,
-                    ],
-                )
-                ok, last_err = self._eval_and_residual()
-                if ok:
-                    break
-                pred_alpha *= 0.5
-            if not ok:
-                self.has_trial = False
-                return False, 1, float("inf")
-            if last_err <= tol_nr:
-                self.has_trial = True
-                return True, 1, last_err
+            tangent = self.tang21 if is_sym21 else self.tang81
 
-            active_tangent = self.tang21 if is_sym21 else self.tang81
-            for iteration in range(1, max_subiter):
+            def correct(_index: int, error: float, scale: float) -> None:
                 cg_rtol, cg_abs = 1e-11, 0.0
                 if self.mixed_precision:
-                    cg_rtol = min(5e-3, max(1e-5, 0.02 * last_err))
-                    cg_abs = 0.01 * tol_nr * self._last_force_scale
+                    cg_rtol = min(5e-3, max(1e-5, 0.02 * error))
+                    cg_abs = 0.01 * tol_nr * scale
                 self._assemble_and_solve_tangent(
-                    active_tangent,
+                    tangent,
                     is_sym21=is_sym21,
                     rtol=cg_rtol,
                     abs_tol=cg_abs,
                 )
-                w0 = self._dot_free(self.rhs, self.du)
                 wp.copy(self._u_prev, self.trial_u)
-                ok, last_err = self._line_search_step(last_err, tol_nr, w0)
-                if not ok:
-                    self.has_trial = False
-                    return False, iteration + 1, float("inf")
-                if last_err <= tol_nr:
-                    self.has_trial = True
-                    return True, iteration + 1, last_err
-            self.has_trial = False
-            return False, max_subiter, last_err
+
+            self.has_trial, count, error = solve_equilibrium(
+                None,
+                correct,
+                self._evaluate,
+                limit=max_subiter,
+                tolerance=tol_nr,
+                work=lambda: self._dot_free(self.rhs, self.du),
+            )
+            return self.has_trial, count, error
 
     def commit(self) -> None:
         """Accept the current trial as the starting state for the next increment."""
