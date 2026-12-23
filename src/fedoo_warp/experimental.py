@@ -5,21 +5,18 @@ from __future__ import annotations
 from typing import Any, Literal
 
 import numpy as np
+from fedoo.core.increment import has_mpc, require_quadrature, stress_equilibrium
 from scipy.sparse.linalg import LinearOperator
 
 from ._typing import override
 from .backend import (
+    _SOLID_ELEMENTS,
     WarpPlaneExecutionBackend,
     WarpSolidExecutionBackend,
-    _check_solid_quadrature,
-    _detect_regular_tri3_grid,
-    _effective_nlgeom,
     _extract_plane_material,
     _extract_solid_material,
-    _is_standard_stress_eq,
-    _problem_has_mpc,
+    _plane_engine,
 )
-from .plane_kernels import StructuredWarpPlane, UnstructuredWarpPlane
 from .solid_kernels import WarpSolidEngine
 
 
@@ -43,27 +40,9 @@ class WarpHybridPlaneBackend:
         self.n_dof = 2 * self.n_nodes
         self.n_elem = self.mesh.n_elements
 
-        fixed = np.zeros(self.n_dof, dtype=bool)
-        grid = _detect_regular_tri3_grid(self.mesh)
-        if grid is not None:
-            side, lx, ly = grid
-            self.structured = True
-            self.engine: Any = StructuredWarpPlane(
-                side, lx, ly, 1.0, 0.3, 1.0, 0.0, fixed, is_eliso=True, device=device
-            )
-        else:
-            self.structured = False
-            self.engine = UnstructuredWarpPlane(
-                self.mesh.nodes,
-                self.mesh.elements,
-                1.0,
-                0.3,
-                1.0,
-                0.0,
-                fixed,
-                is_eliso=True,
-                device=device,
-            )
+        self.structured, self.engine = _plane_engine(
+            self.mesh, (True, 1.0, 0.3, 1.0, 0.0), device
+        )
         self._last_slave: np.ndarray | None = None
         self._fixed_mask = np.zeros(self.n_dof, dtype=bool)
         self.assembly.set_backend(self)
@@ -115,7 +94,7 @@ class WarpHybridPlaneBackend:
         """Build a matrix-free tangent for the current Fedoo assembly."""
         if assembly._nlgeom or assembly.mesh_change or assembly.mat_lumping:
             return None
-        if self.problem._MFext is not None or _problem_has_mpc(self.problem):
+        if self.problem._MFext is not None or has_mpc(self.problem):
             # Let Fedoo handle arbitrary MPCs through standard sparse elimination
             return None
         packed_tangent = self._extract_c6(assembly.sv["TangentMatrix"])
@@ -203,7 +182,7 @@ class WarpHybridSolidBackend:
         self.mesh = self.assembly.mesh
         self.device = device
         self.rtol = float(rtol)
-        _check_solid_quadrature(self.assembly)
+        require_quadrature(self.assembly)
         self.n_nodes = self.mesh.n_nodes
         self.n_dof = 3 * self.n_nodes
         self.engine = WarpSolidEngine(
@@ -240,7 +219,7 @@ class WarpHybridSolidBackend:
         """Build a matrix-free tangent for the current Fedoo assembly."""
         if assembly._nlgeom or assembly.mesh_change or assembly.mat_lumping:
             return None
-        if self.problem._MFext is not None or _problem_has_mpc(self.problem):
+        if self.problem._MFext is not None or has_mpc(self.problem):
             return None
         material_tangent = assembly.sv["TangentMatrix"]
         n_dof = self.n_dof
@@ -354,10 +333,8 @@ def attach(
     assembly = problem.assembly
     mesh = assembly.mesh
     ndim = assembly.space.ndim
-    nlgeom = _effective_nlgeom(problem, assembly)
-    has_mpc = _problem_has_mpc(problem)
-    std_eq = _is_standard_stress_eq(assembly)
-    law = assembly.weakform.constitutivelaw if std_eq else None
+    law, nlgeom = stress_equilibrium(problem, global_frame=False)
+    constrained = has_mpc(problem)
     has_frame = (
         law is not None
         and hasattr(law, "get_local_frame")
@@ -365,15 +342,16 @@ def attach(
     )
 
     if (
-        std_eq
-        and ndim == 2
+        ndim == 2
         and assembly.space.get_dimension() == "2Dplane"
         and mesh.elm_type == "tri3"
         and assembly.n_elm_gp == 1
         and not nlgeom
     ):
         can_resident = (
-            not has_mpc and not has_frame and _extract_plane_material(law) is not None
+            not constrained
+            and not has_frame
+            and _extract_plane_material(law) is not None
         )
         if mode == "resident" or (mode == "auto" and can_resident):
             backend = WarpPlaneExecutionBackend(problem, device=device, verify=verify)
@@ -383,9 +361,9 @@ def attach(
             problem, device=device, rtol=rtol, reuse_elastic=reuse_elastic
         )
 
-    if std_eq and ndim == 3 and mesh.elm_type in {"hex8", "hex20", "tet4", "tet10"}:
+    if ndim == 3 and mesh.elm_type in _SOLID_ELEMENTS:
         can_resident = (
-            not has_mpc
+            not constrained
             and not has_frame
             and _extract_solid_material(law, nlgeom) is not None
         )

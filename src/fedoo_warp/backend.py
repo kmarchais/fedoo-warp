@@ -10,7 +10,14 @@ from math import isqrt
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
-from fedoo.core.increment import check_displacement_problem, displacement_data
+from fedoo.core.increment import (
+    UnsupportedModelError,
+    check_displacement_problem,
+    displacement_data,
+    force_reference,
+    require_quadrature,
+    stress_equilibrium,
+)
 from fedoo.util.voigt_tensors import StrainTensorList, StressTensorList
 
 from ._typing import override
@@ -36,18 +43,6 @@ except ImportError:
 
 
 from .point_law import PlaneJ2, PlaneStrainLaw, SolidJ2
-
-
-def _check_solid_quadrature(assembly: Any) -> None:
-    from fedoo.lib_elements import get_default_n_gp
-
-    count = get_default_n_gp(assembly.mesh.elm_type)
-    if assembly.n_elm_gp != count:
-        msg = (
-            f"Warp requires {count} Gauss points per {assembly.mesh.elm_type} "
-            f"element, got {assembly.n_elm_gp}"
-        )
-        raise ValueError(msg)
 
 
 class DeviceStatev:
@@ -299,32 +294,23 @@ def _extract_solid_material(law: Any, nlgeom: Any) -> tuple[str, np.ndarray] | N
     return None
 
 
-def _effective_nlgeom(problem: Any, assembly: Any) -> Any:
-    wf_nl = getattr(assembly.weakform, "nlgeom", None)
-    if wf_nl is not None:
-        return wf_nl
-    pb_nl = getattr(problem, "nlgeom", None)
-    if pb_nl is not None:
-        return pb_nl
-    return getattr(assembly, "_nlgeom", False)
+_SOLID_ELEMENTS = frozenset({"hex8", "hex20", "tet4", "tet10"})
 
 
-def _problem_has_mpc(problem: Any) -> bool:
-    return any(
-        getattr(bc, "bc_type", None) == "MPC" or type(bc).__name__ == "MPC"
-        for bc in problem.bc.list_all()
-    )
+def _plane_engine(
+    mesh: Any, properties: tuple[bool, float, float, float, float], device: str
+) -> tuple[bool, Any]:
+    from .plane_kernels import StructuredWarpPlane, UnstructuredWarpPlane
 
-
-def _is_standard_stress_eq(assembly: Any) -> bool:
-    import fedoo as fd
-
-    return (
-        not hasattr(assembly, "list_assembly")
-        and type(assembly.weakform) is fd.weakform.StressEquilibrium
-        and not assembly.mesh_change
-        and not assembly.mat_lumping
-        and assembly.weakform.incompressibility is None
+    elastic, *parameters = properties
+    fixed = np.zeros(2 * mesh.n_nodes, dtype=bool)
+    grid = _detect_regular_tri3_grid(mesh)
+    if grid is not None:
+        return True, StructuredWarpPlane(
+            *grid, *parameters, fixed, is_eliso=elastic, device=device
+        )
+    return False, UnstructuredWarpPlane(
+        mesh.nodes, mesh.elements, *parameters, fixed, is_eliso=elastic, device=device
     )
 
 
@@ -338,13 +324,25 @@ class _Execution(ABC):
     """Use one field and history contract for both Fedoo execution APIs."""
 
     engine: Any
-    verify_cpu: bool
+
+    def __init__(
+        self, problem: Any, device: str, verify: Literal["backend", "cpu"]
+    ) -> None:
+        self.problem = problem
+        self.assembly = problem.assembly
+        self.mesh = self.assembly.mesh
+        self.device = device
+        self.verify = verify
+        self.verify_cpu = verify == "cpu"
+        self.n_nodes = self.mesh.n_nodes
+        self.n_elem = self.mesh.n_elements
+        self.n_dof = self.assembly.space.ndim * self.n_nodes
+        self._fixed_mask = np.zeros(self.n_dof, dtype=bool)
 
     @abstractmethod
     def output_fields(self) -> dict[str, Callable[[], Any]]:
         """Return loaders for the current engine state."""
 
-    assembly: Any
     _live_statevs: list[weakref.ref[DeviceStatev]] | None = None
 
     def detach_views(self) -> None:
@@ -423,82 +421,29 @@ class WarpPlaneExecutionBackend(_Execution):
         verify: Literal["backend", "cpu"] = "backend",
         cg_rtol: float = 1e-4,
     ) -> None:
-        self.problem = problem
-        self.assembly = problem.assembly
-        self.mesh = self.assembly.mesh
-        self.device = device
-        self.verify = verify
-        self.verify_cpu = verify == "cpu"
+        law, geometry = stress_equilibrium(problem)
+        space = problem.assembly.space
+        if (
+            space.get_dimension() != "2Dplane"
+            or space.ndim != 2
+            or geometry
+            or problem.assembly.mesh.elm_type != "tri3"
+        ):
+            msg = "Requires small-strain plane Tri3 with one Gauss point"
+            raise UnsupportedModelError(msg)
+        require_quadrature(problem.assembly, 1)
+        material = _extract_plane_material(law)
+        if material is None:
+            msg = "Unsupported 2D plane constitutive law"
+            raise UnsupportedModelError(msg)
+
+        super().__init__(problem, device, verify)
         self.cg_rtol = float(cg_rtol)
-
-        if (
-            self.assembly.space.ndim != 2
-            or self.assembly.space.get_dimension() != "2Dplane"
-        ):
-            msg = "WarpPlaneExecutionBackend requires 2Dplane space"
-            raise ValueError(msg)
-        if _effective_nlgeom(problem, self.assembly):
-            msg = "WarpPlaneExecutionBackend requires small-strain (nlgeom=False)"
-            raise ValueError(msg)
-        if not _is_standard_stress_eq(self.assembly):
-            msg = "WarpPlaneExecutionBackend requires standard StressEquilibrium"
-            raise ValueError(msg)
-        if self.mesh.elm_type != "tri3" or self.assembly.n_elm_gp != 1:
-            msg = "WarpPlaneExecutionBackend requires tri3 with n_elm_gp=1"
-            raise ValueError(msg)
-        law = self.assembly.weakform.constitutivelaw
-        if (
-            hasattr(law, "get_local_frame")
-            and law.get_local_frame(self.assembly) is not None
-        ):
-            msg = "WarpPlaneExecutionBackend does not support rotated local frames"
-            raise ValueError(msg)
-        material_data = _extract_plane_material(law)
-        if material_data is None:
-            msg = "Unsupported 2D plane constitutive law for resident Warp backend"
-            raise ValueError(msg)
-        self.is_eliso, young, poisson, yield_stress, hardening_modulus = material_data
-
-        self.n_nodes = self.mesh.n_nodes
-        self.n_dof = 2 * self.n_nodes
-        self.n_elem = self.mesh.n_elements
-
-        fixed = np.zeros(self.n_dof, dtype=bool)
-        from .plane_kernels import StructuredWarpPlane, UnstructuredWarpPlane
-
-        grid = _detect_regular_tri3_grid(self.mesh)
-        self.structured = grid is not None
-        if grid is not None:
-            side, lx, ly = grid
-            self.engine: Any = StructuredWarpPlane(
-                side,
-                lx,
-                ly,
-                young,
-                poisson,
-                yield_stress,
-                hardening_modulus,
-                fixed,
-                is_eliso=self.is_eliso,
-                device=device,
-            )
-        else:
-            self.engine = UnstructuredWarpPlane(
-                self.mesh.nodes,
-                self.mesh.elements,
-                young,
-                poisson,
-                yield_stress,
-                hardening_modulus,
-                fixed,
-                is_eliso=self.is_eliso,
-                device=device,
-            )
-
+        self.is_eliso = material[0]
+        self.structured, self.engine = _plane_engine(self.mesh, material, device)
         _bind_plane_law(self.engine, law, structured=self.structured)
 
         self._last_dof_slave: np.ndarray | None = None
-        self._fixed_mask = np.zeros(self.n_dof, dtype=bool)
         self._base_force: np.ndarray | None = None
         self._force_difference: np.ndarray
         self._base_force_idx = 0
@@ -625,39 +570,19 @@ class WarpSolidExecutionBackend(_Execution):
         verify: Literal["backend", "cpu"] = "backend",
         mixed_precision: bool = False,
     ) -> None:
-        self.problem = problem
-        self.assembly = problem.assembly
-        self.mesh = self.assembly.mesh
-        self.device = device
-        self.verify = verify
-        self.verify_cpu = verify == "cpu"
+        assembly = problem.assembly
+        law, geometry = stress_equilibrium(problem)
+        if assembly.space.ndim != 3 or assembly.mesh.elm_type not in _SOLID_ELEMENTS:
+            msg = f"Unsupported 3D element type {assembly.mesh.elm_type!r}"
+            raise UnsupportedModelError(msg)
+        require_quadrature(assembly)
+        material = _extract_solid_material(law, geometry)
+        if material is None:
+            msg = "Unsupported 3D constitutive law"
+            raise UnsupportedModelError(msg)
 
-        if self.assembly.space.ndim != 3:
-            msg = "WarpSolidExecutionBackend requires 3D space"
-            raise ValueError(msg)
-        if not _is_standard_stress_eq(self.assembly):
-            msg = "WarpSolidExecutionBackend requires standard StressEquilibrium"
-            raise ValueError(msg)
-        if self.mesh.elm_type not in {"hex8", "hex20", "tet4", "tet10"}:
-            msg = f"Unsupported 3D element type {self.mesh.elm_type!r}"
-            raise ValueError(msg)
-        law = self.assembly.weakform.constitutivelaw
-        if (
-            hasattr(law, "get_local_frame")
-            and law.get_local_frame(self.assembly) is not None
-        ):
-            msg = "WarpSolidExecutionBackend does not support rotated local frames"
-            raise ValueError(msg)
-        material_data = _extract_solid_material(
-            law, _effective_nlgeom(problem, self.assembly)
-        )
-        if material_data is None:
-            msg = "Unsupported 3D constitutive law for resident Warp backend"
-            raise ValueError(msg)
-        self.law_name, props = material_data
-        _check_solid_quadrature(self.assembly)
-        self.n_nodes = self.mesh.n_nodes
-        self.n_dof = 3 * self.n_nodes
+        super().__init__(problem, device, verify)
+        self.law_name, props = material
         from .solid_kernels import WarpSolidEngine
 
         provider = getattr(law, "umat", None)
@@ -674,7 +599,6 @@ class WarpSolidExecutionBackend(_Execution):
                 isinstance(provider, SolidJ2) and provider.pass_props
             ),
         )
-        self._fixed_mask = np.zeros(self.n_dof, dtype=bool)
 
     def initialize(self, pb: Any) -> None:
         """Reset the solid backend before advancing the load history."""
@@ -728,14 +652,7 @@ class _VerifiedTrial:
         self, backend: WarpPlaneExecutionBackend | WarpSolidExecutionBackend
     ) -> None:
         self.backend = backend
-        parameters = backend.problem.nr_parameters
-
-        def reference_force(norm: float) -> float:
-            # Match Fedoo's force scale even when the force is below one.
-            reference = parameters["err0"]
-            return float(reference) if reference is not None else (norm or 1.0)
-
-        backend.engine.force_scale = reference_force
+        backend.engine.force_scale = force_reference(backend.problem)
 
     def __call__(
         self, problem: Any, limit: int, tolerance: float
@@ -756,56 +673,30 @@ class _VerifiedTrial:
             self.backend.rollback(problem)
 
 
-def _verified_engine(
-    problem: Any,
-) -> type[WarpPlaneExecutionBackend | WarpSolidExecutionBackend]:
-    assembly = problem.assembly
-    if not _is_standard_stress_eq(assembly):
-        msg = "requires a single standard StressEquilibrium assembly"
-        raise ValueError(msg)
+def _verified_backend(
+    problem: Any, device: str, *, mixed_precision: bool
+) -> WarpPlaneExecutionBackend | WarpSolidExecutionBackend:
     check_displacement_problem(problem)
-    dimension = assembly.space.ndim
-    material = assembly.weakform.constitutivelaw
-    if getattr(material, "umat_name", None) == "PRONK_closed":
+    if problem.assembly.space.ndim == 2:
+        if mixed_precision:
+            raise ValueError(_MIXED_PRECISION_ERROR)
+        return WarpPlaneExecutionBackend(problem, device=device, verify="cpu")
+    if (
+        getattr(
+            getattr(problem.assembly.weakform, "constitutivelaw", None),
+            "umat_name",
+            None,
+        )
+        == "PRONK_closed"
+    ):
         msg = "the original Fedoo Maxwell branch count requires a separate fix"
-        raise ValueError(msg)
-    if (
-        hasattr(material, "get_local_frame")
-        and material.get_local_frame(assembly) is not None
-    ):
-        msg = "rotated material frames require Fedoo"
-        raise ValueError(msg)
-    nlgeom = _effective_nlgeom(problem, assembly)
-    if (
-        dimension == 2
-        and assembly.space.get_dimension() == "2Dplane"
-        and assembly.mesh.elm_type == "tri3"
-        and assembly.n_elm_gp == 1
-        and not nlgeom
-        and _extract_plane_material(material) is not None
-    ):
-        return WarpPlaneExecutionBackend
-    if (
-        dimension == 3
-        and assembly.mesh.elm_type in {"hex8", "hex20", "tet4", "tet10"}
-        and _extract_solid_material(material, nlgeom) is not None
-    ):
-        _check_solid_quadrature(assembly)
-        return WarpSolidExecutionBackend
-    msg = "unsupported element, quadrature, kinematics or material"
-    raise ValueError(msg)
-
-
-def _select_engine(
-    problem: Any, fallback: Literal["raise", "cpu"]
-) -> type[WarpPlaneExecutionBackend | WarpSolidExecutionBackend] | None:
-    try:
-        return _verified_engine(problem)
-    except ValueError as exc:
-        if fallback == "raise":
-            raise
-        warnings.warn(f"Using Fedoo's CPU solver: {exc}", RuntimeWarning, stacklevel=3)
-        return None
+        raise UnsupportedModelError(msg)
+    return WarpSolidExecutionBackend(
+        problem,
+        device=device,
+        verify="cpu",
+        mixed_precision=mixed_precision,
+    )
 
 
 _MIXED_PRECISION_ERROR = "mixed_precision applies to 3D solids only"
@@ -831,18 +722,14 @@ def verified_solver(
         msg = "requires Fedoo's verified increment solver API"
         raise TypeError(msg)
     try:
-        engine = _select_engine(problem, fallback)
-        if engine is None:
-            return None
-        if mixed_precision and engine is not WarpSolidExecutionBackend:
-            raise ValueError(_MIXED_PRECISION_ERROR)
-        if mixed_precision:
-            return _VerifiedTrial(
-                WarpSolidExecutionBackend(
-                    problem, device=device, verify="cpu", mixed_precision=True
-                )
-            )
-        return _VerifiedTrial(engine(problem, device=device, verify="cpu"))
+        return _VerifiedTrial(
+            _verified_backend(problem, device, mixed_precision=mixed_precision)
+        )
+    except UnsupportedModelError as exc:
+        if fallback == "raise":
+            raise
+        warnings.warn(f"Using Fedoo's CPU solver: {exc}", RuntimeWarning, stacklevel=2)
+        return None
     except ModuleNotFoundError as exc:
         if exc.name is None or exc.name.partition(".")[0] != "simcoon_warp":
             raise
