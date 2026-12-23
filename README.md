@@ -17,9 +17,9 @@ Fedoo assembles the matrix on the CPU. Warp solves the reduced system with conju
 
 ## Nonlinear static problems
 
-This prototype requires the matching Fedoo fork with `fedoo.core.increment` and `fedoo.lib_elements.operators`, plus [simcoon-warp](https://github.com/kmarchais/simcoon-warp). The [increment hook](https://github.com/3MAH/fedoo/pull/123) alone lacks these two modules.
+Use the local Fedoo branch `prototype/shared-newton` with [simcoon-warp](https://github.com/kmarchais/simcoon-warp). This branch includes solver discovery and per-material UMAT selection. Fedoo handles force convergence, line search and trial acceptance. Warp keeps the fields, tangent assembly and linear solve on the device.
 
-Use the local Fedoo branch `feat/shared-operators` for callable solvers. The integration branch `prototype/shared-plugin-stack` also includes solver discovery and per-material UMAT selection. Install all three checkouts together in a Python 3.12 environment. The example uses environment variables pointing to the matching local checkouts.
+The [increment hook](https://github.com/3MAH/fedoo/pull/123) alone lacks the shared modules `fedoo.core.increment`, `fedoo.core.newton` and `fedoo.lib_elements.operators`. Install all three checkouts together in a Python 3.12 environment. The example uses environment variables pointing to the matching local checkouts.
 
 ```sh
 uv pip install "$FEDOO" "$SIMCOON_WARP" "${FEDOO_WARP}[plasticity]"
