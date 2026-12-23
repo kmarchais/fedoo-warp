@@ -870,24 +870,6 @@ def _cg_check(
         done[0] = 1
 
 
-# Register both precisions before the first launch. Discovering overloads one at a
-# time recompiles the entire module and can invalidate CUDA graph capture.
-for _field in (ScalarArray32, ScalarArray64):
-    wp.overload(_finish_sum, [_field, _field])
-    wp.overload(_tile_finish, [_field, int, _field, IndexArray])
-    wp.overload(_cg_step_tiled, [int, *[_field] * 5, int, IndexArray])
-    wp.overload(_cg_dir_x, [*[_field] * 6, IndexArray])
-    wp.overload(_cg_step, [*[_field] * 7, int, IndexArray])
-    wp.overload(_cg_dir, [*[_field] * 4, IndexArray])
-    wp.overload(_cg_check, [*[_field] * 3, IndexArray, IndexArray, int])
-
-
-@kernel
-def _add_f32_to_f64(u: ScalarArray64, dx: ScalarArray32, mask64: ScalarArray64) -> None:
-    i = int(wp.tid())  # ty: ignore[invalid-argument-type]
-    u[i] = u[i] + mask64[i] * Float64(dx[i])
-
-
 @kernel
 def _add_scaled_f32_to_f64(
     u: ScalarArray64, pred: ScalarArray32, scale: Float64, mask64: ScalarArray64
@@ -1165,6 +1147,25 @@ def _init_tol_f32(
     tol_sq[0] = max(floor_sq, val)
 
 
+# Register both precisions before the first launch. Discovering overloads one at a
+# time recompiles the entire module and can invalidate CUDA graph capture.
+for _field in (ScalarArray32, ScalarArray64):
+    wp.overload(_finish_sum, [_field, _field])
+    wp.overload(_tile_finish, [_field, int, _field, IndexArray])
+    wp.overload(_cg_step_tiled, [int, *[_field] * 5, int, IndexArray])
+    wp.overload(_cg_dir_x, [*[_field] * 6, IndexArray])
+    wp.overload(_cg_step, [*[_field] * 7, int, IndexArray])
+    wp.overload(_cg_dir, [*[_field] * 4, IndexArray])
+    wp.overload(_cg_check, [*[_field] * 3, IndexArray, IndexArray, int])
+    wp.overload(
+        _set_trial, [ScalarArray64, _field, ScalarArray64, Float64, ScalarArray64]
+    )
+    wp.overload(
+        _directional_work,
+        [ScalarArray64, ScalarArray64, _field, ScalarArray64, ScalarArray64],
+    )
+
+
 class _Plane(ABC):
     """Common trial state, conjugate gradient loop and host field access."""
 
@@ -1206,8 +1207,9 @@ class _Plane(ABC):
             self.trial_fint = wp.zeros(self.dof_count, dtype=Float64)
             self.res_buckets = wp.zeros(_BUCKETS, dtype=Float64)
             self.fint_buckets = wp.zeros(_BUCKETS, dtype=Float64)
-            self.res_sq = wp.zeros(1, dtype=Float64)
-            self.fint_sq = wp.zeros(1, dtype=Float64)
+            self.force_squares = wp.zeros(2, dtype=Float64)
+            self.res_sq = self.force_squares[:1]
+            self.fint_sq = self.force_squares[1:]
             self.pap_buckets = wp.zeros(_BUCKETS, dtype=precision)
             self.rho_buckets = wp.zeros(_BUCKETS, dtype=precision)
             self.err_buckets = wp.zeros(_BUCKETS, dtype=precision)
@@ -1337,14 +1339,12 @@ class _Plane(ABC):
     def _eval_trial(self, pred_mode: int) -> tuple[bool, float, float]: ...
 
     def _force_error(self) -> tuple[bool, float, float]:
-        wp.launch(_zero_scalar64, 1, inputs=[self.res_sq])
-        wp.launch(_zero_scalar64, 1, inputs=[self.fint_sq])
+        self.force_squares.zero_()
         wp.launch(_finish_sum, _BUCKETS, inputs=[self.res_buckets, self.res_sq])
         wp.launch(_finish_sum, _BUCKETS, inputs=[self.fint_buckets, self.fint_sq])
+        residual, internal = self.force_squares.numpy()
         err, force_scale = force_error(
-            float(self.res_sq.numpy()[0]),
-            float(self.fint_sq.numpy()[0]),
-            self.force_scale,
+            float(residual), float(internal), self.force_scale
         )
         if int(self.bad.numpy()[0]) or not np.isfinite(err):
             return False, float("inf"), force_scale
@@ -2016,9 +2016,9 @@ class StructuredWarpPlane(_Plane):
                     break
                 self._solve_cg_f32(1e-4, max_cg)
                 wp.launch(
-                    _add_f32_to_f64,
+                    _set_trial,
                     self.dof_count,
-                    inputs=[self._x64, self.x32, self.mask64],
+                    inputs=[self._x64, self.x32, self.mask64, Float64(1.0), self._x64],
                 )
             return self._x64.numpy()
 
