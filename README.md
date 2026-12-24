@@ -13,17 +13,18 @@ problem.set_solver(fw.solve, device="cuda:0")
 problem.solve()
 ```
 
-Fedoo assembles the matrix on the CPU. Warp solves the reduced system with conjugate gradients. For repeated right-hand sides with an unchanged matrix, reuse `fw.PreparedCG(matrix)`.
+Fedoo assembles the matrix on the CPU. Warp solves the reduced system with conjugate gradients. For repeated right-hand sides with an unchanged matrix, reuse `fw.PreparedCG(matrix)`. Compare with a cached CPU factorization if it fits in memory. Reusing the matrix on the GPU still requires a new iterative solve for each load.
 
 ## Nonlinear static problems
 
-Use the local Fedoo branch `prototype/shared-newton` with [simcoon-warp](https://github.com/kmarchais/simcoon-warp). This branch includes solver discovery and per-material UMAT selection. Fedoo handles force convergence, line search and trial acceptance. Warp keeps the fields, tangent assembly and linear solve on the device.
-
-The [increment hook](https://github.com/3MAH/fedoo/pull/123) alone lacks the shared modules `fedoo.core.increment`, `fedoo.core.newton` and `fedoo.lib_elements.operators`. Install all three checkouts together in a Python 3.12 environment. The example uses environment variables pointing to the matching local checkouts.
+The [Fedoo integration branch](https://github.com/kmarchais/fedoo/tree/feat/warp-tryout) combines the proposed increment hook, solver discovery, material callback, element operators and Newton routines. This example uses the released Simcoon wheel. It needs a CUDA device and Git.
 
 ```sh
-uv pip install "$FEDOO" "$SIMCOON_WARP" "${FEDOO_WARP}[plasticity]"
+uv venv --python 3.12
+uv pip install "fedoo @ git+https://github.com/kmarchais/fedoo.git@feat/warp-tryout" "simcoon==2.7.1" "simcoon-warp @ git+https://github.com/kmarchais/simcoon-warp.git@main" "fedoo-warp[plasticity] @ git+https://github.com/kmarchais/fedoo-warp.git@main"
 ```
+
+Run the next two blocks together in that environment. The first run compiles the kernels. For timing, repeat the calculation on a fresh problem in the same process.
 
 Keep your Fedoo material and assembly. For example, define J2 plasticity with the usual Simcoon properties.
 
@@ -45,23 +46,26 @@ problem.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 0.0015)
 On a fresh problem with loads and boundary conditions already defined, select a force criterion and pass the solver to Fedoo.
 
 ```python
-import fedoo_warp as fw
-
 problem.set_nr_criterion("Force")
 problem.nlsolve(
     dt=0.25,
     tmax=1.0,
     tol_nr=1e-8,
-    increment_solver=fw.resident_solver(problem),
+    increment_solver="wp_newton",
 )
+print(np.max(np.abs(problem.get_disp())))
 ```
 
-The solver calls the Simcoon Warp kernels directly. You only need `import simcoon_warp as sw` when you want to run a [separate material batch](https://github.com/kmarchais/simcoon-warp#switch-one-batch-to-warp).
+Fedoo checks each trial and controls the load steps. Warp keeps assembly, the linear solve and material history on the device. Call `problem.invalidate_increment_solver()` before editing a mesh, material, callback dependency or mutable solver option in place. Use `problem.reset()` to start a new analysis after changing a resident model. Ordinary load changes can reuse the same solver.
+
+The solver calls the Simcoon Warp kernels directly. To select a solver object explicitly, use `import fedoo_warp as fw`.
 
 - **`fw.resident_solver`** keeps material history on the device. Fedoo checks the displacement constraints and force residual using Warp's internal forces. Read fields through the original assembly or `problem.get_results` and copy arrays to keep snapshots. Host stiffness and displacement gradients are unavailable. Calling `problem.reset()` restores the CPU assembly and clears the solution.
 - **`fw.verified_solver`** asks Fedoo to recompute the material response on the CPU for an independent check. Use it in place of `fw.resident_solver` on a fresh problem.
 
 Both require a single stress equilibrium assembly and zero initial state. For Tri3 plane strain, set `n_elm_gp=1` when you create the assembly. For Hex8, Hex20, Tet4 and Tet10 solids, use the default quadrature. For a stateless custom plane strain material, use `fw.PlaneStrainLaw`. General Python material callbacks, multipoint constraints, plane stress and dynamics need a different solver.
+
+The [increment interface](https://github.com/3MAH/fedoo/pull/123) manages acceptance and rollback. This plugin also uses the proposed [element operators](https://github.com/3MAH/fedoo/pull/129) and [Newton controller](https://github.com/3MAH/fedoo/pull/130). The integration branch includes all three. Tested solid cases include EPICP, EPCHA, total Lagrangian NEOHC and ZENER_closed. The current Fedoo constructor cannot read the PRONK_closed branch count from a single property column.
 
 By default, unsupported problems raise an error. Pass `fallback="cpu"` to either solver to warn and let Fedoo handle an unsupported configuration. Missing dependencies and numerical failures still raise errors.
 
@@ -89,7 +93,7 @@ Fedoo looks up `wp_cg` in the `fedoo.linear_solvers` entry point group and `wp_n
 
 ## Pair a Simcoon batch with a resident point law
 
-[Fedoo #128](https://github.com/3MAH/fedoo/pull/128) lets each Simcoon material choose a batch function. The local integration branch provides the shared assembly API for resident increments. With [Fedoo #127](https://github.com/3MAH/fedoo/pull/127) and [Simcoon #186](https://github.com/3MAH/simcoon/pull/186), the two plugins can be selected by name.
+[Fedoo #128](https://github.com/3MAH/fedoo/pull/128) lets each Simcoon material choose a batch function. With the released Simcoon wheel, use `import simcoon_warp as sw` and `batch = sw.umat`. To select the batch by name, build the [Simcoon integration branch](https://github.com/kmarchais/simcoon/tree/feat/warp-tryout) with [Simcoon #186](https://github.com/3MAH/simcoon/pull/186) and use the following setup.
 
 ```python
 import fedoo as fd
