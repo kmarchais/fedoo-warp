@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
+from fedoo.core.increment import UnsupportedModelError
 from fedoo.core.newton import force_error, solve_equilibrium
 from fedoo.lib_elements.operators import element_operators
 from simcoon_warp.plasticity import epicp_plane_point
@@ -2201,7 +2202,7 @@ def _up_gather_fint_diag(
     ext_force: ScalarArray64,
     mask64: ScalarArray64,
     internal_force: ScalarArray64,
-    residual64: ScalarArray64,
+    residual: RealArray,
     inv_diag: Field64,
     res_buckets: ScalarArray64,
     fint_buckets: ScalarArray64,
@@ -2251,8 +2252,8 @@ def _up_gather_fint_diag(
     mask_y = mask64[node_count + i]
     rx = mask_x * (ext_force[i] - force_x)
     ry = mask_y * (ext_force[node_count + i] - force_y)
-    residual64[i] = rx
-    residual64[node_count + i] = ry
+    residual[i] = residual.dtype(rx)
+    residual[node_count + i] = residual.dtype(ry)
     b = i & (_BUCKETS - 1)
     wp.atomic_add(res_buckets, b, rx * rx + ry * ry)
     wp.atomic_add(fint_buckets, b, force_x * force_x + force_y * force_y)
@@ -2447,24 +2448,24 @@ def _up_action_dot_tiled_f64(
 
 
 @kernel
-def _up_precond_dot_tiled_f64(
+def _up_precond_dot_tiled(
     node_count: int,
-    residual: ScalarArray64,
+    residual: RealArray,
     inv_diag: Field64,
-    preconditioned: ScalarArray64,
-    rho_partial: ScalarArray64,
+    preconditioned: RealArray,
+    rho_partial: RealArray,
     done: IndexArray,
 ) -> None:
     if done[0] != 0:
         return
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     i = bid * _TILE_DIM + tid
-    dot = Float64(0.0)
+    dot = residual.dtype(0.0)
     if i < node_count:
         rx = residual[i]
         ry = residual[node_count + i]
-        zx = inv_diag[0, i] * rx + inv_diag[1, i] * ry
-        zy = inv_diag[1, i] * rx + inv_diag[2, i] * ry
+        zx = residual.dtype(inv_diag[0, i]) * rx + residual.dtype(inv_diag[1, i]) * ry
+        zy = residual.dtype(inv_diag[1, i]) * rx + residual.dtype(inv_diag[2, i]) * ry
         preconditioned[i] = zx
         preconditioned[node_count + i] = zy
         dot = rx * zx + ry * zy
@@ -2757,13 +2758,38 @@ def _tri3_geometry(
     return gradients, area, offset, links
 
 
+for _field in (ScalarArray32, ScalarArray64):
+    wp.overload(
+        _up_gather_fint_diag,
+        [
+            int,
+            IndexArray,
+            IndexArray,
+            Field64,
+            ScalarArray64,
+            Field64,
+            Field64,
+            *[ScalarArray64] * 4,
+            _field,
+            Field64,
+            ScalarArray64,
+            ScalarArray64,
+            IndexArray,
+        ],
+    )
+    wp.overload(
+        _up_precond_dot_tiled, [int, _field, Field64, _field, _field, IndexArray]
+    )
+
+
 class UnstructuredWarpPlane(_Plane):
-    r"""Solve irregular Tri3 meshes in FP64 with preconditioned CG.
+    r"""Solve irregular Tri3 meshes using FP64 Newton updates and preconditioned CG.
 
     The element strain is :math:`B_e u_e`. Each triangle has constant
     shape gradients, so :math:`K_e=A_e B_e^\mathsf{T} C_e B_e` for area
     :math:`A_e` and tangent :math:`C_e`. The preconditioner combines block
-    Jacobi with an optional auxiliary-grid correction.
+    Jacobi with an optional auxiliary-grid correction. In mixed mode only
+    the packed linear system and CG iterations use FP32.
     """
 
     def __init__(
@@ -2778,7 +2804,9 @@ class UnstructuredWarpPlane(_Plane):
         *,
         is_eliso: bool = False,
         device: str = "cuda:0",
+        mixed_precision: bool = False,
     ) -> None:
+        precision = Float32 if mixed_precision else Float64
         super().__init__(
             len(nodes),
             len(elements),
@@ -2788,7 +2816,7 @@ class UnstructuredWarpPlane(_Plane):
             hardening,
             is_eliso,
             device,
-            Float64,
+            precision,
         )
         self.has_committed_tangent = False
 
@@ -2804,21 +2832,39 @@ class UnstructuredWarpPlane(_Plane):
             self.c64 = wp.zeros((6, self.element_count), dtype=Float64)
             self.c_comm = wp.zeros((6, self.element_count), dtype=Float64)
             self.inv_diag = wp.zeros((3, self.node_count), dtype=Float64)
-            self.x64, self.r64, self.p64, self.ap64, self.z64 = self._cg_vectors
+            (
+                self.correction,
+                self.residual,
+                self.direction,
+                self.matrix_product,
+                self.preconditioned,
+            ) = self._cg_vectors
             self.cg_graph: Any = None
             degree = int(np.diff(offset).max())
             self.packed = (
                 self._use_tiled
-                and self.node_count >= _PACKED_MIN_NODES
+                and (mixed_precision or self.node_count >= _PACKED_MIN_NODES)
                 and degree <= _PACKED_MAX_DEGREE
             )
+            if mixed_precision and not self.packed:
+                msg = (
+                    f"Mixed Tri3 CG requires CUDA and at most {_PACKED_MAX_DEGREE} "
+                    "triangles per node"
+                )
+                raise UnsupportedModelError(msg)
+            self.mixed_precision = mixed_precision
             if self.packed:
                 shape = (2 * degree + 2, self.node_count)
                 self.packed_cols = wp.zeros(shape, dtype=Int32)
-                self.packed_blocks = wp.empty(shape, dtype=wp.mat22d)
+                self.assembled_blocks = wp.empty(shape, dtype=wp.mat22d)
+                self.packed_blocks = (
+                    wp.empty(shape, dtype=wp.mat22f)
+                    if mixed_precision
+                    else self.assembled_blocks
+                )
             self._hybrid_scaled = False
             self.grid = (
-                plane_accel.PlaneGrid(nodes, young)
+                plane_accel.PlaneGrid(nodes, young, precision)
                 if self._use_tiled and self.node_count >= _GRID_MIN_NODES
                 else None
             )
@@ -2835,7 +2881,7 @@ class UnstructuredWarpPlane(_Plane):
 
     @override
     def _apply_matrix(self) -> None:
-        output = [self.mask64, self.p64, self.ap64]
+        output = [self.mask64, self.direction, self.matrix_product]
         if self.packed:
             wp.launch_tiled(
                 plane_accel.action,
@@ -2882,13 +2928,13 @@ class UnstructuredWarpPlane(_Plane):
                 self.grid.apply(self)
             else:
                 wp.launch_tiled(
-                    _up_precond_dot_tiled_f64,
+                    _up_precond_dot_tiled,
                     dim=[self.n_blocks_n],
                     inputs=[
                         self.node_count,
-                        self.r64,
+                        self.residual,
                         self.inv_diag,
-                        self.z64,
+                        self.preconditioned,
                         self.rho_partial,
                         self.done,
                     ],
@@ -2907,9 +2953,9 @@ class UnstructuredWarpPlane(_Plane):
                 self.node_count,
                 inputs=[
                     self.node_count,
-                    self.r64,
+                    self.residual,
                     self.inv_diag,
-                    self.z64,
+                    self.preconditioned,
                     self.rho_buckets,
                     self.done,
                 ],
@@ -2935,11 +2981,12 @@ class UnstructuredWarpPlane(_Plane):
                     gc.enable()
             self.done.zero_()
 
-    def _solve_cg_f64(self, rtol: float, max_cg: int, floor_sq: float = 1e-32) -> int:
+    def _solve_cg(self, rtol: float, max_cg: int, floor_sq: float = 1e-32) -> int:
+        scalar = self.tol_sq.dtype
         wp.launch(
-            _init_tol_f64,
+            _init_tol_f32 if self.mixed_precision else _init_tol_f64,
             1,
-            inputs=[self.res_sq, self.tol_sq, Float64(rtol * rtol), Float64(floor_sq)],
+            inputs=[self.res_sq, self.tol_sq, scalar(rtol * rtol), scalar(floor_sq)],
         )
         if self.packed:
             wp.launch(
@@ -2953,14 +3000,24 @@ class UnstructuredWarpPlane(_Plane):
                     self.area,
                     self.c64,
                     self.packed_cols,
-                    self.packed_blocks,
+                    self.assembled_blocks,
                 ],
             )
-        self.x64.zero_()
+            if self.mixed_precision:
+                wp.launch(
+                    plane_accel.round_blocks,
+                    self.node_count,
+                    inputs=[
+                        self.packed_cols,
+                        self.assembled_blocks,
+                        self.packed_blocks,
+                    ],
+                )
+        self.correction.zero_()
         self.done.zero_()
         self.cg_iters.zero_()
         self._precondition(self.rho)
-        wp.copy(self.p64, self.z64)
+        wp.copy(self.direction, self.preconditioned)
         batches = max(1, (max_cg + 15) // 16)
         for _ in range(batches):
             if self.cg_graph is not None:
@@ -3017,7 +3074,7 @@ class UnstructuredWarpPlane(_Plane):
                 self.ext_force,
                 self.mask64,
                 self.trial_fint,
-                self.r64,
+                self.residual,
                 self.inv_diag,
                 self.res_buckets,
                 self.fint_buckets,
@@ -3041,7 +3098,7 @@ class UnstructuredWarpPlane(_Plane):
             max_cg = max(512, 4 * self.node_count)
 
             def solve(_index: int, floor_sq: float) -> int:
-                return self._solve_cg_f64(cg_rtol, max_cg, floor_sq=floor_sq)
+                return self._solve_cg(cg_rtol, max_cg, floor_sq=floor_sq)
 
             mode = 0
             if u_bc is not None and self.is_eliso == 0:
@@ -3091,11 +3148,17 @@ class UnstructuredWarpPlane(_Plane):
         with wp.ScopedDevice(self.device):
             if self._scratch6 is None:
                 self._scratch6 = wp.empty((6, self.element_count), dtype=Float64)
-            self.x64.assign(np.ascontiguousarray(u_host, dtype=np.float64))
+            values = (
+                wp.array(u_host, dtype=Float64)
+                if self.mixed_precision
+                else self.correction
+            )
+            if not self.mixed_precision:
+                values.assign(np.ascontiguousarray(u_host, dtype=np.float64))
             wp.launch(
                 _up_grad4,
                 self.element_count,
-                inputs=[self.node_count, self.tri, self.grad, self.x64, self._scratch6],
+                inputs=[self.node_count, self.tri, self.grad, values, self._scratch6],
             )
             out4 = self._scratch6[:4].numpy()
             grad = np.zeros((3, 3, self.element_count), dtype=np.float64)
@@ -3162,7 +3225,11 @@ class UnstructuredWarpPlane(_Plane):
                     self.inv_diag,
                 ],
             )
-            self.r64.assign(np.ascontiguousarray(rhs_host, dtype=np.float64))
+            self.residual.assign(
+                np.ascontiguousarray(
+                    rhs_host, dtype=wp.dtype_to_numpy(self.residual.dtype)
+                )
+            )
             self.res_sq.fill_(rhs_norm * rhs_norm)
-            self._solve_cg_f64(rtol, max(512, 4 * self.node_count))
-            return self.x64.numpy()
+            self._solve_cg(rtol, max(512, 4 * self.node_count))
+            return self.correction.numpy().astype(np.float64, copy=False)

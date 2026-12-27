@@ -271,7 +271,11 @@ _SOLID_ELEMENTS = frozenset({"hex8", "hex20", "tet4", "tet10"})
 
 
 def _plane_engine(
-    mesh: Any, properties: tuple[bool, float, float, float, float], device: str
+    mesh: Any,
+    properties: tuple[bool, float, float, float, float],
+    device: str,
+    *,
+    mixed_precision: bool = False,
 ) -> tuple[bool, Any]:
     from .plane_kernels import StructuredWarpPlane, UnstructuredWarpPlane
 
@@ -279,11 +283,20 @@ def _plane_engine(
     fixed = np.zeros(2 * mesh.n_nodes, dtype=bool)
     grid = _detect_regular_tri3_grid(mesh)
     if grid is not None:
+        if mixed_precision and not str(device).startswith("cuda"):
+            msg = "Mixed plane solves require CUDA"
+            raise UnsupportedModelError(msg)
         return True, StructuredWarpPlane(
             *grid, *parameters, fixed, is_eliso=elastic, device=device
         )
     return False, UnstructuredWarpPlane(
-        mesh.nodes, mesh.elements, *parameters, fixed, is_eliso=elastic, device=device
+        mesh.nodes,
+        mesh.elements,
+        *parameters,
+        fixed,
+        is_eliso=elastic,
+        device=device,
+        mixed_precision=mixed_precision,
     )
 
 
@@ -393,6 +406,7 @@ class WarpPlaneExecutionBackend(_Execution):
         device: str = "cuda:0",
         verify: Literal["backend", "cpu"] = "backend",
         cg_rtol: float = 1e-4,
+        mixed_precision: bool = False,
     ) -> None:
         law, geometry = stress_equilibrium(problem)
         space = problem.assembly.space
@@ -413,7 +427,9 @@ class WarpPlaneExecutionBackend(_Execution):
         super().__init__(problem, device, verify)
         self.cg_rtol = float(cg_rtol)
         self.is_eliso = material[0]
-        self.structured, self.engine = _plane_engine(self.mesh, material, device)
+        self.structured, self.engine = _plane_engine(
+            self.mesh, material, device, mixed_precision=mixed_precision
+        )
         _bind_plane_law(self.engine, law, structured=self.structured)
 
         self._last_dof_slave: np.ndarray | None = None
@@ -651,9 +667,9 @@ def _verified_backend(
 ) -> WarpPlaneExecutionBackend | WarpSolidExecutionBackend:
     check_displacement_problem(problem)
     if problem.assembly.space.ndim == 2:
-        if mixed_precision:
-            raise ValueError(_MIXED_PRECISION_ERROR)
-        return WarpPlaneExecutionBackend(problem, device=device, verify="cpu")
+        return WarpPlaneExecutionBackend(
+            problem, device=device, verify="cpu", mixed_precision=mixed_precision
+        )
     if (
         getattr(
             getattr(problem.assembly.weakform, "constitutivelaw", None),
@@ -670,9 +686,6 @@ def _verified_backend(
         verify="cpu",
         mixed_precision=mixed_precision,
     )
-
-
-_MIXED_PRECISION_ERROR = "mixed_precision applies to 3D solids only"
 
 
 def verified_solver(

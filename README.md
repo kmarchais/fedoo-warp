@@ -132,10 +132,10 @@ problem.nlsolve(dt=0.25, tmax=1.0, update_dt=False, tol_nr=1e-8, max_subiter=30)
 ```
 
 On a fresh problem, `wp_newton` checks the full correction and backtracks if
-needed. It recomputes each trial from committed history. The 3D solver uses
-double precision by default. On CUDA, opt into a mixed-precision linear
-solve for Hex8, Hex20, Tet4 or Tet10. Stress, history and the final equilibrium
-check still use FP64. Check your fields against a double-precision run.
+needed. It recomputes each trial from committed history. Unstructured Tri3
+and 3D solids use double precision by default. On CUDA, set
+`mixed_precision=True` to run conjugate gradients in FP32. Newton updates,
+stress, history and the final equilibrium check stay in FP64.
 
 ```python
 problem.set_nr_criterion("Force")
@@ -149,6 +149,10 @@ problem.nlsolve(
     increment_solver_options={"mixed_precision": True},
 )
 ```
+
+For unstructured Tri3, Warp sums the 2×2 stiffness blocks in FP64 before
+rounding each block to FP32. This option supports up to 32 triangles per
+node. The regular Tri3 grid solver already uses FP32 conjugate gradients.
 
 On a regular Hex8 grid in Fedoo box order, the solver uses an FP32 stencil
 and a multilevel preconditioner when each edge has the same odd number of

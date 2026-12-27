@@ -48,13 +48,19 @@ def test_unknown_callback_stays_with_fedoo() -> None:
 
 
 def _solve(
-    strength: float, *, custom: bool, resident: bool, irregular: bool
+    strength: float,
+    *,
+    custom: bool,
+    resident: bool,
+    irregular_side: int | None = None,
+    mixed: bool = False,
 ) -> list[tuple[np.ndarray, ...]]:
     fd.Assembly.delete_memory()
     fd.ModelingSpace("2Dplane")
-    mesh = fd.mesh.rectangle_mesh(9, 9, elm_type="tri3")
-    if irregular:
-        mesh.nodes[40, 0] += 0.02
+    side = irregular_side or 9
+    mesh = fd.mesh.rectangle_mesh(side, side, elm_type="tri3")
+    if irregular_side is not None:
+        mesh.nodes[side**2 // 2, 0] += 0.16 / (side - 1)
     # The test runs only on Fedoo builds with both optional keyword arguments.
     make_law = cast(
         "Callable[..., fd.constitutivelaw.Simcoon]", fd.constitutivelaw.Simcoon
@@ -70,11 +76,18 @@ def _solve(
     problem.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
     problem.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 0.0015)
     problem.set_nr_criterion("Force")
-    solver = fw.resident_solver(problem) if resident else None
+    solver = fw.resident_solver(problem, mixed_precision=mixed) if resident else None
     if resident:
         assert solver is not None
         assert isinstance(solver.trial.backend, WarpPlaneExecutionBackend)
-        assert solver.trial.backend.structured == (not irregular)
+        assert solver.trial.backend.structured == (irregular_side is None)
+        if mixed:
+            engine = solver.trial.backend.engine
+            assert engine.packed_blocks.dtype == wp.mat22f
+            assert engine.residual.dtype == wp.float32
+            assert engine.trial_u.dtype == wp.float64
+            assert engine.trial_stress.dtype == wp.float64
+            assert (engine.grid is not None) == (side == 33)
     frames = []
 
     def save(pb: fd.problem.NonLinear) -> None:
@@ -102,15 +115,35 @@ def _solve(
 @pytest.mark.skipif(
     not HAS_BOTH or not wp.is_cuda_available(), reason="requires both hooks and CUDA"
 )
-@pytest.mark.parametrize("irregular", [False, True])
-def test_experimental_yield_is_used_on_every_step(*, irregular: bool) -> None:
-    reference = _solve(250.0, custom=False, resident=False, irregular=irregular)
-    control = _solve(200.0, custom=False, resident=False, irregular=irregular)
+@pytest.mark.parametrize("side", [9, 33])
+def test_irregular_mixed_cg_matches_simcoon_history(side: int) -> None:
+    reference = _solve(250.0, custom=False, resident=False, irregular_side=side)
+    mixed = _solve(250.0, custom=False, resident=True, irregular_side=side, mixed=True)
+    assert len(reference) == 4
+    assert reference[-1][2][1].max() > 0
+    for fields, expected in zip(mixed, reference, strict=True):
+        for field, ref in zip(fields, expected, strict=True):
+            np.testing.assert_allclose(
+                field, ref, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(ref)))
+            )
+
+
+@pytest.mark.skipif(
+    not HAS_BOTH or not wp.is_cuda_available(), reason="requires both hooks and CUDA"
+)
+@pytest.mark.parametrize("irregular_side", [None, 9])
+def test_experimental_yield_is_used_on_every_step(irregular_side: int | None) -> None:
+    reference = _solve(
+        250.0, custom=False, resident=False, irregular_side=irregular_side
+    )
+    control = _solve(200.0, custom=False, resident=False, irregular_side=irregular_side)
     assert len(reference) == 4
     assert reference[-1][2][1].max() > 0
     assert not np.allclose(reference[-1][2][1], control[-1][2][1])
     for resident in (False, True):
-        frames = _solve(200.0, custom=True, resident=resident, irregular=irregular)
+        frames = _solve(
+            200.0, custom=True, resident=resident, irregular_side=irregular_side
+        )
         for actual, expected in zip(frames, reference, strict=True):
             for value, ref in zip(actual, expected, strict=True):
                 np.testing.assert_allclose(
@@ -122,7 +155,7 @@ def test_experimental_yield_is_used_on_every_step(*, irregular: bool) -> None:
     not HAS_BOTH or not wp.is_cuda_available(), reason="requires both hooks and CUDA"
 )
 def test_plane_from_point_matches_native_simcoon() -> None:
-    reference = _solve(250.0, custom=False, resident=False, irregular=False)
+    reference = _solve(250.0, custom=False, resident=False)
     paired = fw.PlaneJ2.from_point(raised_yield)
     make_law = cast(
         "Callable[..., fd.constitutivelaw.Simcoon]", fd.constitutivelaw.Simcoon
