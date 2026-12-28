@@ -26,6 +26,7 @@ from warp.optim.linear import cg, preconditioner
 from warp.sparse import bsr_from_triplets
 
 from ._typing import kernel
+from .aggregation import AggregationCG
 from .solid_cg import SparseSolidCG, StructuredSolidCG, structured_hex8_colors
 from .solid_grid import grid_side, solid_bpx
 
@@ -1275,13 +1276,21 @@ def _solid_tang6_to_81(voigt_tangent: ScalarField3D, full_tangent: ScalarField) 
 
 
 def _solid_geometry(
-    nodes: np.ndarray, elements: np.ndarray, elm_type: str
+    nodes: np.ndarray, elements: np.ndarray, elm_type: str, *, combine: bool = False
 ) -> tuple[IndexField, VectorField3D, ScalarField, IndexArray]:
     """Apply Fedoo's quadrature on the device for ordinary and periodic solids."""
     if elm_type not in {"hex8", "hex20", "tet4", "tet10"}:
         msg = f"Unsupported 3D element type {elm_type!r}"
         raise ValueError(msg)
     ref_d, ref_w = reference_rule(elm_type)
+    if combine:
+        # Identical gradients and histories give identical point updates.
+        # Sum the original weights so force and stiffness integrate the full cell.
+        if not np.all(ref_d == ref_d[:1]):
+            msg = "Cannot combine distinct element gradients"
+            raise ValueError(msg)
+        ref_d = ref_d[:1]
+        ref_w = np.array([ref_w.sum()])
     n_elem, width = elements.shape
     nq = len(ref_w)
     if ref_d.shape != (nq, 3, width) or nodes.shape[1:] != (3,):
@@ -1366,6 +1375,7 @@ class WarpSolidEngine:
             else None
         )
         self.mixed_precision = mixed_precision
+        self.aggregation: tuple[np.ndarray, float] | None = None
         self.sparse_cg = (
             SparseSolidCG(self.n_nodes, device)
             if mixed_precision and colors is None
@@ -1384,9 +1394,11 @@ class WarpSolidEngine:
         self._cached_pre: Any = None
         self._visco_mat_host: np.ndarray | None = None
 
+        combine = elm_type == "tet4" and law_name == "EPICP" and epicp_point is None
+        self._copies = len(reference_rule(elm_type)[1]) if combine else 1
         with wp.ScopedDevice(device):
             self.cells, self.grad, self.weight, self.bad = _solid_geometry(
-                nodes, elements, elm_type
+                nodes, elements, elm_type, combine=combine
             )
             self.nq = self.weight.shape[1]
             self.n_gp = self.n_elem * self.nq
@@ -1491,6 +1503,11 @@ class WarpSolidEngine:
         free3 = (~fixed_dof_flat.reshape(3, self.n_nodes).T).astype(np.float64)
         key = free3.tobytes()
         if key != self._mask_key:
+            if self.aggregation is not None:
+                points, width = self.aggregation
+                # Exclude partially constrained nodes from the coarse space too.
+                fixed = np.flatnonzero(~free3.all(axis=1))
+                self.sparse_cg = AggregationCG(points, fixed, width, self.device)
             self.free.assign(np.ascontiguousarray(free3))
             self._mask_key = key
             if self.stencil is not None:
@@ -2018,24 +2035,32 @@ class WarpSolidEngine:
         src = self.trial_fint if self.has_trial else self.fint
         return np.ascontiguousarray(src.numpy().T.ravel())
 
+    def _point_field(self, values: np.ndarray) -> np.ndarray:
+        # Fedoo orders all elements of each integration point consecutively.
+        return np.tile(values, self._copies) if self._copies > 1 else values
+
     def download_stress(self) -> np.ndarray:
         """Return the active stress field in Simcoon order."""
         if self.law_name in {"ZENER_closed", "PRONK_closed"}:
             src = self.trial_stress_m if self.has_trial else self.prev_stress_m
             return _mat3_to_voigt(src.numpy(), strain=False)
-        return (self.trial_stress if self.has_trial else self.old_stress).numpy()
+        return self._point_field(
+            (self.trial_stress if self.has_trial else self.old_stress).numpy()
+        )
 
     def download_strain(self) -> np.ndarray:
         """Return the active strain field in Simcoon order."""
         if self.law_name in {"ZENER_closed", "PRONK_closed"}:
             src = self.trial_strain_m if self.has_trial else self.prev_strain_m
             return _mat3_to_voigt(src.numpy(), strain=True)
-        return (self.trial_strain if self.has_trial else self.old_strain).numpy()
+        return self._point_field(
+            (self.trial_strain if self.has_trial else self.old_strain).numpy()
+        )
 
     def download_wm(self) -> np.ndarray:
         """Return the mechanical work history for each integration point."""
         src = self.trial_work if self.has_trial else self.old_work
-        return src.numpy()
+        return self._point_field(src.numpy())
 
     def download_statev(self) -> np.ndarray:
         """Reconstruct the material history in Simcoon state variable order."""
@@ -2077,7 +2102,9 @@ class WarpSolidEngine:
                         strain=True,
                     )
             return state
-        return (self.trial_state if self.has_trial else self.old_state).numpy()
+        return self._point_field(
+            (self.trial_state if self.has_trial else self.old_state).numpy()
+        )
 
     def download_F(self) -> np.ndarray:  # ruff: ignore[non-lowercase-function-name]  # F is the public deformation-gradient field.
         """Return deformation gradients for the active finite-strain state."""

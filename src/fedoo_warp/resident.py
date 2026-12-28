@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any, Literal
 
 from fedoo.core.increment import FieldLoader, IncrementAssembly
@@ -63,35 +64,58 @@ def resident_solver(
     device: str = "cuda:0",
     fallback: Literal["raise", "cpu"] = "raise",
     mixed_precision: bool = False,
+    aggregate_size: float | None = None,
 ) -> _ResidentAssembly | None:
     """Install a Warp assembly on a fresh problem and return its increment solver.
 
     Fedoo checks the displacement constraints and projected force residual using
     Warp's internal forces. Use verified_solver for independent CPU material checks.
+    Set aggregate_size in mesh units for two-level mixed Tet4 preconditioning.
     Reset the problem before switching back to ordinary CPU assembly.
     """
+    if aggregate_size is not None and (
+        not mixed_precision
+        or not math.isfinite(aggregate_size)
+        or aggregate_size <= 0
+        or problem.assembly.mesh.elm_type != "tet4"
+    ):
+        msg = "aggregate_size requires a positive length and mixed Tet4"
+        raise ValueError(msg)
     trial = verified_solver(
         problem, device=device, fallback=fallback, mixed_precision=mixed_precision
     )
     if trial is None:
         return None
+    if aggregate_size is not None:
+        if isinstance(trial.backend, WarpPlaneExecutionBackend):
+            msg = "Aggregate preconditioning requires a solid"
+            raise ValueError(msg)
+        trial.backend.engine.aggregation = (trial.backend.mesh.nodes, aggregate_size)
     assembly = _ResidentAssembly(trial)
     problem.change_assembly(assembly, update=False)
     return assembly
 
 
-def newton_solver(
+def newton_solver(  # ruff: ignore[too-many-parameters] - Fedoo forwards named solver options.
     problem: Any,
     *,
     device: str = "cuda:0",
     verify: Literal["device", "cpu"] = "device",
     fallback: Literal["raise", "cpu"] = "raise",
     mixed_precision: bool = False,
+    aggregate_size: float | None = None,
 ) -> _ResidentAssembly | _VerifiedTrial | None:
     """Build wp_newton using device internal forces or a CPU material check."""
+    if aggregate_size is not None and verify != "device":
+        msg = "aggregate_size requires device verification"
+        raise ValueError(msg)
     if verify == "device":
         return resident_solver(
-            problem, device=device, fallback=fallback, mixed_precision=mixed_precision
+            problem,
+            device=device,
+            fallback=fallback,
+            mixed_precision=mixed_precision,
+            aggregate_size=aggregate_size,
         )
     if verify == "cpu":
         return verified_solver(

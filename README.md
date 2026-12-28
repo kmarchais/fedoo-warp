@@ -150,6 +150,14 @@ problem.nlsolve(
 )
 ```
 
+For mixed Tet4 solves, try a two-level preconditioner by setting
+`increment_solver_options={"mixed_precision": True, "aggregate_size": 0.12}`.
+The size is the edge length of a spatial bin in mesh units. Nodes in a bin
+share a coarse displacement correction. Nodes with any prescribed component
+stay on the fine level. Choose a size that groups a few neighboring nodes.
+Check the solve time on your mesh, since the coarse correction adds work
+to each iteration. Omit `aggregate_size` to use block Jacobi alone.
+
 For unstructured Tri3, Warp sums the 2×2 stiffness blocks in FP64 before
 rounding each block to FP32. This option supports up to 32 triangles per
 node. The regular Tri3 grid solver already uses FP32 conjugate gradients.
