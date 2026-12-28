@@ -653,6 +653,11 @@ def _cg_step_tiled_f32(
     rho: ScalarArray64,
     pap: ScalarArray64,
     err_partial: ScalarArray64,
+    inverse: MatrixArray3F,
+    preconditioned: VectorArray3F,
+    rho_partial: ScalarArray64,
+    groups: IndexArray,
+    coarse: VectorArray3F,
     compute_err: int,
     done: IndexArray,
 ) -> None:
@@ -661,6 +666,7 @@ def _cg_step_tiled_f32(
     bid, tid = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
     i = bid * _TILE_DIM + tid
     val = Float64(0.0)
+    dot = Float64(0.0)
     if i < node_count:
         denom = pap[0]
         if denom > Float64(0.0):
@@ -670,12 +676,23 @@ def _cg_step_tiled_f32(
         else:
             # A stalled step must report the residual it left behind.
             r_new = residual[i]
+        if inverse:
+            z = inverse[i] * r_new
+            preconditioned[i] = z
+            for j in range(3):
+                dot += Float64(r_new[j]) * Float64(z[j])
+        if groups:
+            group = groups[i]
+            if group >= 0:
+                wp.atomic_add(coarse, group, r_new)
         if compute_err != 0:
             val = (
                 Float64(r_new[0]) * Float64(r_new[0])
                 + Float64(r_new[1]) * Float64(r_new[1])
                 + Float64(r_new[2]) * Float64(r_new[2])
             )
+    if inverse:
+        wp.tile_store(rho_partial, wp.tile_sum(wp.tile(dot)), offset=bid)  # ty: ignore[no-matching-overload]
     if compute_err != 0:
         wp.tile_store(err_partial, wp.tile_sum(wp.tile(val)), offset=bid)  # ty: ignore[no-matching-overload]
 
@@ -884,6 +901,11 @@ def _unpack_du_f64(
     )
 
 
+@kernel
+def _next_batch(remaining: IndexArray, done: IndexArray) -> None:
+    remaining[0] = remaining[0] - 1 if done[0] == 0 else 0
+
+
 class _GraphCG(ABC):
     """Share rescaling, FP64 reductions, convergence checks and graph replay."""
 
@@ -895,6 +917,12 @@ class _GraphCG(ABC):
 
     @abstractmethod
     def _precondition(self, rho_dst: ScalarArray64) -> None: ...
+
+    groups: IndexArray = None
+    coarse: VectorArray3F = None
+    _resident = False
+    _fuse = False
+    inverse: MatrixArray3F
 
     def _allocate_cg(self) -> None:
         self.n_blocks_n = (self.n_nodes + _TILE_DIM - 1) // _TILE_DIM
@@ -922,6 +950,8 @@ class _GraphCG(ABC):
 
         self._init_graph: Any = None
         self._batch_graph: Any = None
+        self._loop_graph: Any = None
+        self._remaining = wp.zeros(1, dtype=wp.int32)
         self._build_graphs()
 
     def _run_init_unpacked(self) -> None:
@@ -932,6 +962,8 @@ class _GraphCG(ABC):
         rho_a, rho_b = self.rho, self.next_rho
         for step in range(1, batch + 1):
             do_check = 1 if (step % _CG_CHECK_STRIDE == 0) else 0
+            if self.groups is not None:
+                self.coarse.zero_()
             self._apply_matrix()
             wp.launch_tiled(
                 _tile_finish_f64,
@@ -949,6 +981,11 @@ class _GraphCG(ABC):
                     rho_a,
                     self.pap,
                     self.err_partial,
+                    self.inverse if self._fuse else None,
+                    self.z32,
+                    self.rho_partial,
+                    self.groups,
+                    self.coarse,
                     do_check,
                     self.done,
                 ],
@@ -961,7 +998,10 @@ class _GraphCG(ABC):
                     inputs=[self.err_partial, self.n_blocks_n, self.err_sq, self.done],
                     block_dim=_TILE_DIM,
                 )
-            self._precondition(rho_b)
+            if self._fuse:
+                self._finish_rho(rho_b)
+            else:
+                self._precondition(rho_b)
             wp.launch(
                 _cg_dir_x_f32,
                 self.n_nodes,
@@ -991,6 +1031,18 @@ class _GraphCG(ABC):
                 )
             rho_a, rho_b = rho_b, rho_a
 
+    def _finish_rho(self, rho_dst: ScalarArray64) -> None:
+        wp.launch_tiled(
+            _tile_finish_f64,
+            dim=[1],
+            inputs=[self.rho_partial, self.n_blocks_n, rho_dst, self.done],
+            block_dim=_TILE_DIM,
+        )
+
+    def _loop_body(self) -> None:
+        self._run_batch_unpacked(_CG_BATCH)
+        wp.launch(_next_batch, 1, inputs=[self._remaining, self.done])
+
     def _build_graphs(self) -> None:
         if not wp.get_device(self.device).is_cuda:
             return
@@ -1010,6 +1062,14 @@ class _GraphCG(ABC):
                 with wp.ScopedCapture(force_module_load=False) as cap_init:
                     self._run_init_unpacked()
                 self._init_graph = cap_init.graph
+                if self._resident and (wp.get_cuda_driver_version() or (0, 0)) >= (
+                    12,
+                    4,
+                ):
+                    with wp.ScopedCapture(force_module_load=False) as loop:
+                        wp.capture_while(self._remaining, self._loop_body)
+                    self._loop_graph = loop.graph
+                    return
                 with wp.ScopedCapture(force_module_load=False) as cap_batch:
                     self._run_batch_unpacked(_CG_BATCH)
                 self._batch_graph = cap_batch.graph
@@ -1067,7 +1127,12 @@ class _GraphCG(ABC):
         )
         status = 0
         batches = max(1, (maxiter + _CG_BATCH - 1) // _CG_BATCH)
-        if self._init_graph is not None and self._batch_graph is not None:
+        if self._loop_graph is not None:
+            self._remaining.fill_(batches)
+            wp.capture_launch(self._init_graph)
+            wp.capture_launch(self._loop_graph)
+            status = int(self.done.numpy()[0])
+        elif self._init_graph is not None and self._batch_graph is not None:
             wp.capture_launch(self._init_graph)
             for _ in range(batches):
                 wp.capture_launch(self._batch_graph)
@@ -1437,6 +1502,9 @@ def _block_jacobi_dot(
 class SparseSolidCG(_GraphCG):
     """Reuse the element-to-block map for a fixed mesh, including masked entries."""
 
+    _resident = True
+    _fuse = True
+
     def __init__(self, nodes: int, device: str) -> None:
         self.n_nodes = nodes
         self.device = device
@@ -1519,9 +1587,4 @@ class SparseSolidCG(_GraphCG):
             ],
             block_dim=_TILE_DIM,
         )
-        wp.launch_tiled(
-            _tile_finish_f64,
-            dim=[1],
-            inputs=[self.rho_partial, self.n_blocks_n, rho_dst, self.done],
-            block_dim=_TILE_DIM,
-        )
+        self._finish_rho(rho_dst)
