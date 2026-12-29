@@ -52,6 +52,10 @@ def test_wall_transfer_across_seams() -> None:
         motion.lift(periodic)
     with pytest.raises(ValueError, match="inverted"):
         motion.fluid.elements(-grid.nodes)
+    moved = grid.nodes * [1.0, 0.9, 1.0]
+    np.testing.assert_allclose(motion.closure(grid.nodes, moved, 1.0), -0.05)
+    with pytest.raises(ValueError, match="Inverted"):
+        motion.closure(grid.nodes, -moved, 0.9)
 
 
 def test_closest_point_face_edge_vertex() -> None:

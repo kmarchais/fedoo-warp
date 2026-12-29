@@ -67,6 +67,12 @@ def projection(solid: TetGrid, targets: np.ndarray) -> tuple[csr_matrix, float]:
     return trace, float(distance[first].max())
 
 
+def _jacobians(grid: TetGrid, nodes: np.ndarray) -> np.ndarray:
+    """Signed Tet4 volume factors, with no batched LU factorization."""
+    a, b, c = edges(nodes, grid.cells).transpose(1, 0, 2)
+    return np.einsum("ij,ij->i", a, np.cross(b, c))
+
+
 @dataclass
 class Motion:
     """Map all periodic solid fluctuations to the fluid wall once per mesh pair."""
@@ -79,6 +85,10 @@ class Motion:
         self.targets = first[~self.fluid.free]
         self.trace, self.gap = projection(
             self.solid, self.fluid.grid.nodes[self.targets]
+        )
+        self.reference = (
+            _jacobians(self.solid, self.solid.nodes),
+            _jacobians(self.fluid.grid, self.fluid.grid.nodes),
         )
 
     def lift(self, fluctuation: np.ndarray) -> np.ndarray:
@@ -105,10 +115,12 @@ class Motion:
     ) -> float:
         """Relative change in solid plus pore volume error from the unloaded pair."""
         delta = 0.0
-        for grid, nodes in ((self.solid, solid_nodes), (self.fluid.grid, fluid_nodes)):
-            old = np.linalg.det(edges(grid.nodes, grid.cells))
-            new = np.linalg.det(edges(nodes, grid.cells))
-            if not np.all(old * new > 0):
+        grids = (self.solid, self.fluid.grid)
+        for grid, nodes, old in zip(
+            grids, (solid_nodes, fluid_nodes), self.reference, strict=True
+        ):
+            new = _jacobians(grid, nodes)
+            if not np.all(np.isfinite(new) & (old * new > 0)):
                 msg = "Inverted or collapsed mesh"
                 raise ValueError(msg)
             delta += np.abs(new).sum() / volume - np.abs(old).sum()
