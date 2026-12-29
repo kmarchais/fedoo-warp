@@ -580,7 +580,13 @@ increase, the weighted stress holds and all existing limits pass.
 Each accepted geometry becomes the starting point for the next gradient.
 The search stops early if none of the three move sizes improves the design.
 The output includes the starting sheet and each accepted update. Pass the
-last saved trial as the input to continue. Check small gains on finer meshes.
+last saved trial as the input to continue.
+
+Add `--verify-cells 28` to check the volume, connectivity, wall and five
+modulus limits on a second solid mesh before accepting a trial. The check
+remeshes the same spline fields for the candidate and the reference.
+Stress and flow still use the search grids. Refine both grids separately
+to check small gains.
 
 `--gpu-flow` assembles the moving Stokes matrices on CUDA and solves the
 three pressure gradients together with FP64 MINRES. The connectivity and

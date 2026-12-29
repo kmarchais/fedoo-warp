@@ -5,7 +5,38 @@ import numpy as np
 import pytest
 import warp as wp
 
+from examples import loaded_design as ld
+from examples import multiload as ml
 from fedoo_warp.periodic import periodic_rve_solve
+
+
+def test_finer_mesh_vetoes_a_marginal_shear_gain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fd.ModelingSpace("3D")
+    mesh = fd.mesh.box_mesh(nx=3, ny=3, nz=3, elm_type="hex8")
+    field = np.zeros((4, 4, 4))
+    sheet = ld.Sheet(field, mesh, 0.39)
+    ref = ml.Design(sheet, np.zeros((3, 3)), np.eye(6), np.empty(0), ml.WITH_SHEAR)
+    with pytest.raises(ValueError, match="finer"):
+        ld.Study(ref, 24, 16, verify_cells=24)
+    candidate = ld.Sheet(field + 0.01, mesh, 0.38)
+    fields = []
+
+    def remesh(values: np.ndarray, n: int) -> ld.Sheet:
+        assert n == 28
+        fields.append(values)
+        return ld.Sheet(values, mesh, 0.39)
+
+    # Fine reference, search candidate, fine candidate. Only Gyz fails.
+    tensors = iter(np.diag([1, 1, 1, 1, 1, g]) for g in (1.01, 1.0004, 1.0099))
+    monkeypatch.setattr(ld.pt, "mesh_field", remesh)
+    monkeypatch.setattr(ld, "connected_porosity", lambda _: True)
+    monkeypatch.setattr(ld, "screen", lambda _: 0)
+    monkeypatch.setattr(ld, "stiffness", lambda _: next(tensors))
+    study = ld.Study(ref, 24, 16, verify_cells=28)
+    assert study.measure(candidate) is None
+    np.testing.assert_array_equal(fields, [sheet.design, candidate.design])
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")

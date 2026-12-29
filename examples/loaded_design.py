@@ -6,12 +6,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import fedoo as fd
+import meshers
 import numpy as np
 from scipy.sparse.linalg import spsolve
 
 from examples import multiload as ml
 from examples import periodic_topology as pt
-from examples.design import Transport, Trial, search, strongest_retention
+from examples.design import Limits, Transport, Trial, search, strongest_retention
 from examples.flow_design import improve
 from examples.level_set import Sheet
 from examples.nucleation import DIAMETER, screen, stiffness
@@ -100,6 +101,18 @@ class Measurement:
         )
 
 
+def screened_tensor(sheet: Sheet, limits: Limits) -> np.ndarray | None:
+    """Test the volume, network, wall and elastic floors on the same solid mesh."""
+    if sheet.volume > limits.volume or not connected_porosity(sheet):
+        return None
+    try:
+        screen(sheet)
+    except ValueError:
+        return None
+    tensor = stiffness(sheet.mesh)
+    return tensor if limits.accepts(sheet.volume, tensor) else None
+
+
 @dataclass
 class Study:
     """Fedoo and Meshers adapter for the retention search."""
@@ -109,23 +122,35 @@ class Study:
     fluid_cells: int
     solve: Solve = spsolve
     pore_model: type[Pores] = Pores
+    verify_cells: int | None = None
 
     def __post_init__(self) -> None:
         if self.reference.protected != ml.WITH_SHEAR:
             msg = "Expected five stiffness limits"
             raise ValueError(msg)
+        if self.verify_cells is not None:
+            if self.verify_cells <= self.cells:
+                msg = "Verification needs a finer solid mesh"
+                raise ValueError(msg)
+            # Keep the physical level set fixed. Refitting either volume
+            # would compare different geometries on the two grids.
+            ref = pt.mesh_field(self.reference.sheet.design, self.verify_cells)
+            self.verification = Limits(ref.volume, stiffness(ref.mesh), ml.WITH_SHEAR)
 
     def measure(self, sheet: Sheet) -> Measurement | None:
         """Apply every original constraint before scoring deformed transport."""
-        if sheet.volume > self.reference.sheet.volume or not connected_porosity(sheet):
+        tensor = screened_tensor(sheet, self.reference.limits)
+        if tensor is None:
             return None
-        try:
-            screen(sheet)
-        except ValueError:
-            return None
-        tensor = stiffness(sheet.mesh)
-        if not self.reference.limits.accepts(sheet.volume, tensor):
-            return None
+        if self.verify_cells is not None:
+            try:
+                fine = pt.mesh_field(sheet.design, self.verify_cells)
+            except meshers.MeshingError as error:
+                LOGGER.info("Rejected verification mesh %s", error)
+                return None
+            if screened_tensor(fine, self.verification) is None:
+                LOGGER.info("Rejected at solid resolution %d", self.verify_cells)
+                return None
         fluid = pores(sheet.design, self.fluid_cells, self.pore_model)
         if fluid.networks != 1:
             msg = "Pore discretization does not resolve the connected network"
@@ -162,6 +187,11 @@ def _arguments() -> argparse.Namespace:
     )
     parser.add_argument("--cells", type=int, default=24)
     parser.add_argument("--fluid-cells", type=int, default=16)
+    parser.add_argument(
+        "--verify-cells",
+        type=int,
+        help="Recheck geometry and stiffness limits on a finer solid mesh",
+    )
     search_mode = parser.add_mutually_exclusive_group()
     search_mode.add_argument(
         "--steps",
@@ -186,6 +216,8 @@ def _arguments() -> argparse.Namespace:
         "--pardiso", action="store_true", help="Use the optional CPU dependency group"
     )
     args = parser.parse_args()
+    if args.verify_cells is not None and args.verify_cells <= args.cells:
+        parser.error("--verify-cells must exceed --cells")
     if args.steps < 0 or (args.steps and len(args.designs) < ENDPOINTS):
         parser.error("Use two endpoints for a positive number of search steps")
     if args.shape_steps < 0 or (args.shape_steps and len(args.designs) != 1):
@@ -196,7 +228,9 @@ def _arguments() -> argparse.Namespace:
 def _study(args: argparse.Namespace) -> Study:
     fd.ModelingSpace("3D")
     reference = ml.remesh(pt.initial(), args.cells, 0.39, ml.WITH_SHEAR)
-    study = Study(reference, args.cells, args.fluid_cells)
+    study = Study(
+        reference, args.cells, args.fluid_cells, verify_cells=args.verify_cells
+    )
     if args.pardiso:
         # Keep the optional x86 solver out of the default SciPy path.
         from pypardiso import spsolve as pardiso  # ruff: ignore[import-outside-top-level]
