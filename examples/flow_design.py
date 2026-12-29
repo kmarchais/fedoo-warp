@@ -5,6 +5,7 @@ from dataclasses import InitVar, dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
+from scipy.ndimage import gaussian_filter
 from scipy.optimize import linprog
 from scipy.sparse.linalg import spsolve
 
@@ -246,10 +247,56 @@ def maximin(
     return (directions @ result.x[:-1]).reshape(loads.shape[1:])
 
 
-def propose(
-    current: ml.Design, reference: ml.Design, responses: list[Response], limit: float
+LP_INFEASIBLE = 2
+
+
+class NoAscentError(ValueError):
+    """The constraints leave no improving full-space move."""
+
+
+def filtered_maximin(
+    loads: np.ndarray,
+    volume: np.ndarray,
+    slack: np.ndarray,
+    rate: np.ndarray,
+    limit: float,
 ) -> np.ndarray:
-    """Seek higher minimum K and smaller peak fractional loss at fixed stress.
+    """Search all controls, smoothing the update before it moves the wall.
+
+    The periodic Gaussian filter G is symmetric. For a raw update z, the
+    slope along Gz is (G gradient) dot z. Only the constraint rows need
+    filtering. A bound on z also bounds Gz, a weighted average.
+    """
+    if not limit > 0 or not np.any(rate > 0):
+        msg = "Expected a positive move limit and at least one objective"
+        raise ValueError(msg)
+    slopes = gaussian_filter(loads, (0, 0.65, 0.65, 0.65), mode="wrap")
+    constraint = gaussian_filter(volume, 0.65, mode="wrap").ravel()
+    result = linprog(
+        np.r_[np.zeros(volume.size), -1.0],
+        A_ub=np.column_stack((-slopes.reshape(len(loads), -1), rate)),
+        b_ub=slack,
+        A_eq=np.r_[constraint, 0.0][None, :],
+        b_eq=[0.0],
+        bounds=[(-limit, limit)] * volume.size + [(0.0, None)],
+    )
+    if result.status == LP_INFEASIBLE or (result.success and result.x[-1] <= 0):
+        msg = "No joint ascent step"
+        raise NoAscentError(msg)
+    if not result.success:
+        raise RuntimeError(result.message)
+    return gaussian_filter(result.x[:-1].reshape(volume.shape), 0.65, mode="wrap")
+
+
+def propose(
+    current: ml.Design,
+    reference: ml.Design,
+    responses: list[Response],
+    limit: float,
+    *,
+    full_space: bool = False,
+) -> np.ndarray:
+    """Seek higher minimum K and smaller peak loss without reducing stress.
 
     Keep half the modulus surplus in reserve for the independent remesh.
     Equal relative gains in minimum K and reductions in worst loss have the
@@ -264,7 +311,8 @@ def propose(
         [r.loaded_gradient for r in responses]
         + [r.retention_gradient for r in responses]
     )
-    loads, steps = pt.project_gradients(
+    project = pt.control_gradients if full_space else pt.project_gradients
+    loads, basis_or_volume = project(
         current.sheet,
         current.gradients / scale[:, None, None],
         spline_gradients=hydraulic,
@@ -281,7 +329,13 @@ def propose(
     rate = np.r_[
         np.zeros(len(scale)), np.ones(3), np.full(3, max(0.0, 1 / retained.min() - 1))
     ]
-    return maximin(loads, steps, slack, rate, limit)
+    if full_space:
+        # Target a small stiffness reserve in the prediction. The exact
+        # acceptance checks on both meshes are unchanged.
+        slack[1 : len(scale)] = (stiffness - 0.001) / 2
+        rate[0] = 0.5
+        return filtered_maximin(loads, basis_or_volume, slack, rate, limit)
+    return maximin(loads, basis_or_volume, slack, rate, limit)
 
 
 def better(a: Trial, b: Trial) -> bool:
@@ -294,7 +348,11 @@ def better(a: Trial, b: Trial) -> bool:
 
 
 def improve(
-    study: "ld.Study", start: "ld.Measurement", iterations: int
+    study: "ld.Study",
+    start: "ld.Measurement",
+    iterations: int,
+    *,
+    full_space: bool = False,
 ) -> Iterator["ld.Measurement"]:
     """Propose coefficient updates and check every state on new meshes.
 
@@ -316,7 +374,13 @@ def improve(
             elastic=current.elastic,
         )
         for limit in (0.075, 0.035, 0.015):
-            change = propose(mechanics, study.reference, gradients, limit)
+            try:
+                change = propose(
+                    mechanics, study.reference, gradients, limit, full_space=full_space
+                )
+            except NoAscentError:
+                # A smaller box cannot restore feasibility or improve the optimum.
+                return
             proposal = study.evaluate(current.sheet.design + change)
             if proposal is not None and better(proposal.trial, current.trial):
                 current = proposal

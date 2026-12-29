@@ -16,7 +16,7 @@ from examples.pore_gpu import WarpMinres
 LOGGER = logging.getLogger(__name__)
 
 
-def optimize(output: Path, steps: int = 2) -> None:
+def optimize(output: Path, steps: int = 2, *, full_space: bool = False) -> None:
     """Rebuild the reference and the connected starting geometry from scratch."""
     fd.ModelingSpace("3D")
     cells = 24
@@ -52,7 +52,9 @@ def optimize(output: Path, steps: int = 2) -> None:
 
     output.mkdir(parents=True, exist_ok=False)
     save(0, start)
-    for index, result in enumerate(improve(study, start, steps), start=1):
+    for index, result in enumerate(
+        improve(study, start, steps, full_space=full_space), start=1
+    ):
         save(index, result)
 
 
@@ -60,8 +62,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=2, help="Maximum accepted moves")
     parser.add_argument("--output", type=Path, default=Path("gyroid-results"))
+    parser.add_argument(
+        "--full-space",
+        action="store_true",
+        help="Search all spline controls with a predicted stiffness reserve",
+    )
     args = parser.parse_args()
     if args.steps < 0 or args.output.exists():
         parser.error("Use a nonnegative step count and a new output directory")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    optimize(args.output, args.steps)
+    optimize(args.output, args.steps, full_space=args.full_space)
