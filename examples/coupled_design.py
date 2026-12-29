@@ -15,6 +15,7 @@ from pathlib import Path
 import fedoo as fd
 import numpy as np
 
+from examples import design as rules
 from examples import multiload as ml
 from examples import open_design as od
 from examples import shear_design as sd
@@ -57,16 +58,7 @@ class Point:
 
 def frontier(points: Iterable[Point]) -> list[Point]:
     """Discard a cell only if another matches every objective and beats one."""
-    cells = list(points)
-    scores = np.array([p.objectives for p in cells])
-    if not np.all(np.isfinite(scores)):
-        msg = "Nonfinite objective"
-        raise ValueError(msg)
-    result = []
-    for cell, row in zip(cells, scores, strict=True):
-        dominated = np.all(scores >= row, axis=1) & np.any(scores > row, axis=1)
-        if not dominated.any():
-            result.append(cell)
+    result = rules.frontier(points, lambda p: p.objectives)
     return sorted(result, key=lambda p: -p.design.objective)
 
 

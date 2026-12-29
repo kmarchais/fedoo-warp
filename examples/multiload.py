@@ -6,10 +6,12 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
+from typing import Any
 
 import fedoo as fd
 import numpy as np
 
+from examples import design as rules
 from examples.gyroid_shape import DEPTHS
 from examples.level_set import Sheet
 from examples.nonlinear_adjoint import BULK, SHEAR, edges, scatter
@@ -28,19 +30,27 @@ TRANSVERSE = (0, 1)
 WITH_SHEAR = (*TRANSVERSE, 3, 4, 5)
 
 
-def compression(mesh: fd.Mesh, axis: int) -> tuple[np.ndarray, np.ndarray]:
+def load_path(
+    mesh: fd.Mesh, axis: int, *, sensitivity: bool = False, record: bool = False
+) -> dict[str, Any]:
     """Start from virgin material and constrain both transverse macro strains."""
     history = np.zeros((len(DEPTHS), 3, 3))
     history[:, axis, axis] = -DEPTHS
-    result = periodic_rve_solve(
+    return periodic_rve_solve(
         mesh,
         "EPICP",
         PROPERTIES,
         np.zeros(mesh.n_elements, dtype=np.int32),
         history,
-        axial_sensitivity=True,
+        axial_sensitivity=sensitivity,
         sensitivity_axis=axis,
+        record_fluctuations=record,
     )
+
+
+def compression(mesh: fd.Mesh, axis: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return normal stresses and the final shape derivative."""
+    result = load_path(mesh, axis, sensitivity=True)
     return -result["macro_stress"][:, axis], result["axial_coordinates"]
 
 
@@ -98,15 +108,16 @@ class Design:
     @property
     def moduli(self) -> np.ndarray:
         """Young's and shear moduli in xx, yy, zz, xy, xz, yz order, in MPa."""
-        return 1 / np.diag(np.linalg.inv(self.tensor))
+        return rules.moduli(self.tensor)
+
+    @property
+    def limits(self) -> rules.Limits:
+        """Solid budget and stiffness floors set by this design."""
+        return rules.Limits(self.sheet.volume, self.tensor, self.protected)
 
     def feasible(self, reference: "Design") -> bool:
         """Check the volume cap and every modulus floor set by the reference."""
-        indices = list(reference.protected)
-        return bool(
-            self.sheet.volume <= reference.sheet.volume
-            and np.all(self.moduli[indices] >= reference.moduli[indices])
-        )
+        return reference.limits.accepts(self.sheet.volume, self.tensor)
 
 
 def evaluate(sheet: Sheet, protected: tuple[int, ...] = TRANSVERSE) -> Design:
