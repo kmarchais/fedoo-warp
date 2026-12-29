@@ -42,10 +42,10 @@ class TetGrid:
             raise ValueError(msg)
         return ids.ravel()
 
-    def interface(self) -> np.ndarray:
+    def interface(self, *, pairing: np.ndarray | None = None) -> np.ndarray:
         """Remove internal faces and paired cuts, leaving only the pore wall."""
         faces = self.cells[:, FACES].reshape(-1, 3)
-        labels = self.pairing()[faces]
+        labels = (self.pairing() if pairing is None else pairing)[faces]
         # Encode sorted triples without changing lexicographic face order.
         size = int(labels.max()) + 1
         triples = np.sort(labels, axis=1)
@@ -109,7 +109,8 @@ class Pores:
         self.cells = self.ids[grid.cells]
         self.count = int(self.ids.max() + 1)
         self.free = np.ones(self.count, bool)
-        self.free[self.ids[grid.interface()]] = False
+        self.skin = np.unique(grid.interface(pairing=self.ids))
+        self.free[self.ids[self.skin]] = False
         self.orientation = np.sign(np.linalg.det(edges(grid.nodes, grid.cells)))
         graph = self.assemble(np.ones((len(self.cells), 4, 4)))
         self.networks, labels = connected_components(graph, directed=False)

@@ -68,9 +68,12 @@ def _candidates(
     return rows, ids, offsets
 
 
-def projection(solid: TetGrid, targets: np.ndarray) -> tuple[csr_matrix, float]:
+def projection(
+    solid: TetGrid, targets: np.ndarray, *, faces: np.ndarray | None = None
+) -> tuple[csr_matrix, float]:
     """Project wall samples onto the nearest periodic copy of the solid."""
-    faces = solid.interface()
+    if faces is None:
+        faces = solid.interface()
     triangles = solid.nodes[faces]
     rows, ids, offsets = _candidates(triangles, targets)
     weights, distance = closest(offsets)
@@ -104,8 +107,15 @@ class Motion:
     def __post_init__(self) -> None:
         _, first = np.unique(self.fluid.ids, return_index=True)
         self.targets = first[~self.fluid.free]
+        # A remesh creates a new Motion. Keep the physical wall nodes and
+        # periodic representatives for every lift and shape derivative here.
+        ids = self.solid.pairing()
+        _, representatives = np.unique(ids, return_index=True)
+        self._copies = representatives[ids]
+        faces = self.solid.interface(pairing=ids)
+        self.skin = np.unique(faces)
         self.trace, self.gap = projection(
-            self.solid, self.fluid.grid.nodes[self.targets]
+            self.solid, self.fluid.grid.nodes[self.targets], faces=faces
         )
         self.reference = (
             _jacobians(self.solid, self.solid.nodes),
@@ -122,10 +132,8 @@ class Motion:
         ):
             msg = "Expected finite solid nodal vectors"
             raise ValueError(msg)
-        ids = self.solid.pairing()
-        _, first = np.unique(ids, return_index=True)
-        flat = np.moveaxis(fluctuation, -2, 0).reshape(len(ids), -1)
-        if not np.allclose(flat, flat[first[ids]], atol=1.0e-11, rtol=0.0):
+        flat = np.moveaxis(fluctuation, -2, 0).reshape(len(self._copies), -1)
+        if not np.allclose(flat, flat[self._copies], atol=1.0e-11, rtol=0.0):
             msg = "Nonperiodic fluctuation"
             raise ValueError(msg)
         extended = self.fluid.extend(self.trace @ flat, system)

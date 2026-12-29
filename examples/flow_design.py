@@ -1,7 +1,7 @@
 """Shape derivatives of permeability along a periodic EPICP load path."""
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -26,9 +26,10 @@ class Surface:
 
     field: np.ndarray
     grid: TetGrid
+    wall: InitVar[np.ndarray | None] = None
 
-    def __post_init__(self) -> None:
-        self.skin = np.unique(self.grid.interface())
+    def __post_init__(self, wall: np.ndarray | None) -> None:
+        self.skin = np.unique(self.grid.interface()) if wall is None else wall
         points = self.grid.nodes[self.skin]
         self.matrix = pt.transfer(points, len(self.field))
         self.velocity = pt.surface_velocity(self.field, points)
@@ -95,8 +96,9 @@ class Coupled:
     solve: Solve = spsolve
 
     def __post_init__(self) -> None:
-        self.solid = Surface(self.sheet.design, self.motion.solid)
-        self.pore = Surface(self.sheet.design, self.motion.fluid.grid)
+        self.solid = Surface(self.sheet.design, self.motion.solid, self.motion.skin)
+        fluid = self.motion.fluid
+        self.pore = Surface(self.sheet.design, fluid.grid, fluid.skin)
         self.labels = ml.labels_for(self.sheet.mesh)
 
     def hydraulic(

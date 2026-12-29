@@ -68,6 +68,9 @@ def test_replay_validates_fields_and_keeps_first_minimum() -> None:
 def test_wall_transfer_across_seams() -> None:
     grid = slit(4)
     motion = Motion(grid, Pores(grid))
+    physical_wall = np.unique(grid.interface())
+    np.testing.assert_array_equal(motion.skin, physical_wall)
+    np.testing.assert_array_equal(motion.fluid.skin, physical_wall)
     periodic = np.tile([0.3, -1.2, 0.2], (2, len(grid.nodes), 1))
     periodic[1, :, 1] = grid.nodes[:, 1]
     np.testing.assert_allclose(motion.lift(periodic), periodic, atol=1.0e-13)
