@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import warp as wp
 
+from examples.pore_assembly import WarpPores
 from examples.pore_fem import Pores, TetGrid
 from examples.pore_gpu import RepeatedPores, WarpMinres
 from examples.pore_gradient import hydraulic_gradient, motion_gradient
@@ -123,3 +124,30 @@ def test_three_direction_minres() -> None:
     np.testing.assert_allclose(result, reference, atol=1.0e-11, rtol=1.0e-8)
     with pytest.raises(RuntimeError, match="MINRES"):
         RepeatedPores(grid).permeability(grid.nodes, 1, WarpMinres(maxiter=1))
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_condensed_assembly_and_motion() -> None:
+    grid = slit(6)
+    reference = Pores(grid)
+    cuda = WarpPores(grid)
+    for amplitude in (0.0, 0.02, -0.01):
+        nodes = grid.nodes.copy()
+        nodes[:, 1] += amplitude * np.sin(2 * np.pi * nodes[:, 0])
+        a, b, weight = reference.assemble_at(nodes)
+        matrix, loads, bubble = cuda.assemble_at(nodes)
+        np.testing.assert_allclose(matrix.toarray(), a.toarray(), atol=1.0e-14)
+        np.testing.assert_allclose(loads, b, atol=1.0e-16)
+        np.testing.assert_allclose(bubble, weight, rtol=1.0e-13)
+        expected, fields = reference.response(nodes, 1)
+        result, solution = cuda.response(nodes, 1, WarpMinres())
+        np.testing.assert_allclose(result, expected, atol=1.0e-11, rtol=1.0e-8)
+        np.testing.assert_allclose(
+            hydraulic_gradient(cuda, nodes, 1, solution, 0),
+            hydraulic_gradient(reference, nodes, 1, fields, 0),
+            atol=1.0e-10,
+        )
+    with pytest.raises(ValueError, match="inverted"):
+        cuda.assemble_at(-grid.nodes)
+    with pytest.raises(ValueError, match="position"):
+        cuda.assemble_at(grid.nodes[:-1])

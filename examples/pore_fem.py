@@ -143,32 +143,40 @@ class Pores:
         grad = element.gradients
         tau = (3 / 140) / np.sum(grad**2, axis=(1, 2))
         gram = element.gram
-        laplace = self.assemble(gram)[self.free][:, self.free]
-        stabilization = self.assemble(-tau[:, None, None] * gram)[self.pressure][
-            :, self.pressure
-        ]
-        coupling = [
-            self.assemble(vol[:, None, None] * grad[:, :, i, None] / 4)[self.pressure][
-                :, self.free
-            ]
-            for i in AXES
-        ]
-        blocks = [
-            [laplace if i == j else None for j in AXES] + [coupling[i].T] for i in AXES
-        ]
-        matrix = bmat([*blocks, [*coupling, stabilization]], format="csr")
-        rhs = np.zeros((matrix.shape[0], 3))
-        mass = np.bincount(self.cells.ravel(), np.repeat(vol / 4, 4))[self.free]
-        rhs[: 3 * len(mass)] = (
-            np.repeat(np.eye(3), len(mass), axis=0) * np.tile(mass, 3)[:, None]
+        matrix = self.blocks(
+            self.assemble(gram),
+            self.assemble(-tau[:, None, None] * gram),
+            [self.assemble(vol[:, None, None] * grad[:, :, i, None] / 4) for i in AXES],
         )
+        mass = np.bincount(self.cells.ravel(), np.repeat(vol / 4, 4))
         np.add.at(
             pressure_load := np.zeros((self.count, 3)),
             self.cells,
             -(vol * tau)[:, None, None] * grad,
         )
-        rhs[3 * len(mass) :] = pressure_load[self.pressure]
-        return matrix, rhs, float(vol @ tau)
+        return matrix, self.loads(mass, pressure_load), float(vol @ tau)
+
+    def blocks(
+        self, laplace: csr_matrix, stabilization: csr_matrix, coupling: list[csr_matrix]
+    ) -> csr_matrix:
+        """Apply no-slip boundaries and pressure gauges to the five scalar blocks."""
+        velocity = laplace[self.free][:, self.free]
+        pressure = stabilization[self.pressure][:, self.pressure]
+        coupling = [c[self.pressure][:, self.free] for c in coupling]
+        blocks = [
+            [velocity if i == j else None for j in AXES] + [coupling[i].T] for i in AXES
+        ]
+        return csr_matrix(bmat([*blocks, [*coupling, pressure]], format="csr"))
+
+    def loads(self, mass: np.ndarray, pressure: np.ndarray) -> np.ndarray:
+        """Use the same reduced order for the three driving gradients."""
+        free = mass[self.free]
+        velocity = np.repeat(np.eye(3), len(free), axis=0) * np.tile(free, 3)[:, None]
+        return np.vstack((velocity, pressure[self.pressure]))
+
+    def assemble_at(self, nodes: np.ndarray) -> tuple[csr_matrix, np.ndarray, float]:
+        """Assemble the condensed system on a deformed grid."""
+        return self.system(self.elements(nodes))
 
     def permeability(
         self, nodes: np.ndarray, volume: float, solve: Solve = spsolve
@@ -183,7 +191,7 @@ class Pores:
         if not np.isfinite(volume) or volume <= 0:
             msg = "Expected positive cell volume"
             raise ValueError(msg)
-        matrix, rhs, bubble = self.system(self.elements(nodes))
+        matrix, rhs, bubble = self.assemble_at(nodes)
         x = solve(matrix, rhs)
         residual = np.linalg.norm(matrix @ x - rhs, axis=0) / np.linalg.norm(
             rhs, axis=0

@@ -562,7 +562,7 @@ print(best.flow.worst, best.flow.capacity)
 ### Permeability gradients
 
 ```sh
-uv run --no-project python -m examples.loaded_design "$sheet" --output "$results" --shape-steps 1 --gpu-flow
+uv run --no-project python -m examples.loaded_design "$sheet" --output "$results" --shape-steps 4 --gpu-flow
 ```
 
 Start from one fitted, connected field such as the reshaped gyroid.
@@ -577,9 +577,13 @@ optimizer moves the periodic spline coefficients within a box bound,
 refits the volume and solves all 27 combinations on fresh meshes. It
 accepts a step only if both minimum permeability and worst retention
 increase, the weighted stress holds and all existing limits pass.
-Use a finer solid and pore mesh to check small gains.
+Each accepted geometry becomes the starting point for the next gradient.
+The search stops early if none of the three move sizes improves the design.
+The output includes the starting sheet and each accepted update. Pass the
+last saved trial as the input to continue. Check small gains on finer meshes.
 
-`--gpu-flow` runs three independent FP64 MINRES recurrences together
-on CUDA. The CPU assembles the moving Stokes matrices, reusing their
-sparsity pattern. The solver checks the residual in the original units
-and checks permeability reciprocity before scoring the design.
+`--gpu-flow` assembles the moving Stokes matrices on CUDA and solves the
+three pressure gradients together with FP64 MINRES. The connectivity and
+sparse layout stay fixed during a load path. The CPU handles wall motion,
+scaling, residual checks in physical units and permeability reciprocity.
+Each new mesh gets a new sparse layout.

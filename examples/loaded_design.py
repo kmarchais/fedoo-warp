@@ -180,7 +180,7 @@ def _arguments() -> argparse.Namespace:
     backend.add_argument(
         "--gpu-flow",
         action="store_true",
-        help="Solve the three pressure gradients together on CUDA",
+        help="Assemble Stokes on CUDA and solve the three pressure gradients together",
     )
     backend.add_argument(
         "--pardiso", action="store_true", help="Use the optional CPU dependency group"
@@ -204,10 +204,11 @@ def _study(args: argparse.Namespace) -> Study:
         study.solve = pardiso
     if args.gpu_flow:
         # Import CUDA kernels only when the device solver is requested.
-        from examples.pore_gpu import RepeatedPores, WarpMinres  # ruff: ignore[import-outside-top-level]
+        from examples.pore_assembly import WarpPores  # ruff: ignore[import-outside-top-level]
+        from examples.pore_gpu import WarpMinres  # ruff: ignore[import-outside-top-level]
 
         study.solve = WarpMinres()
-        study.pore_model = RepeatedPores
+        study.pore_model = WarpPores
     return study
 
 
