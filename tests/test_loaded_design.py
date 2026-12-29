@@ -13,8 +13,10 @@ from examples.mesh_jobs import mesh_pool, schedule
 from fedoo_warp.periodic import periodic_rve_solve
 
 
-def test_finer_mesh_vetoes_a_marginal_shear_gain(
+@pytest.mark.parametrize("veto", ["surface", "topology", "shear"])
+def test_finer_mesh_checks_the_fitted_solid_again(
     monkeypatch: pytest.MonkeyPatch,
+    veto: str,
 ) -> None:
     fd.ModelingSpace("3D")
     mesh = fd.mesh.box_mesh(nx=3, ny=3, nz=3, elm_type="hex8")
@@ -35,11 +37,16 @@ def test_finer_mesh_vetoes_a_marginal_shear_gain(
     tensors = iter(np.diag([1, 1, 1, 1, 1, g]) for g in (1.01, 1.0004, 1.0099))
     monkeypatch.setattr(ld.pt, "mesh_field", remesh)
     monkeypatch.setattr(ld, "connected_porosity", lambda _: True)
-    monkeypatch.setattr(ld, "screen", lambda _: 0)
+    screens = []
+    monkeypatch.setattr(ld, "screen", lambda sheet: screens.append(sheet) or 0)
+    monkeypatch.setattr(ld, "open_surface", lambda _: veto != "surface")
+    monkeypatch.setattr(ld.pt, "mesh_euler", lambda _: int(veto == "topology"))
     monkeypatch.setattr(ld, "stiffness", lambda _: next(tensors))
     study = ld.Study(ref, 24, 16, verify_cells=28, retain_fields=False)
     assert study.measure(candidate) is None
     np.testing.assert_array_equal(fields, [sheet.design, candidate.design])
+    assert screens == [candidate]
+    assert len(list(tensors)) == int(veto != "shear")
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")

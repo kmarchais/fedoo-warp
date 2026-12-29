@@ -8,7 +8,12 @@ from pathlib import Path
 import fedoo as fd
 import meshers
 import numpy as np
-from scipy.ndimage import distance_transform_edt, gaussian_filter, map_coordinates
+from scipy.ndimage import (
+    distance_transform_edt,
+    gaussian_filter,
+    map_coordinates,
+    minimum_filter1d,
+)
 from scipy.sparse import csr_matrix
 
 from examples.graded_gyroid import surface
@@ -94,6 +99,65 @@ def raster(field: np.ndarray, n: int) -> np.ndarray:
         mode="grid-wrap",
         prefilter=False,
     )
+
+
+def phase_samples(field: np.ndarray, n: int) -> np.ndarray:
+    """Evaluate the periodic cubic on a tensor grid for sign tests.
+
+    Three one-dimensional interpolation passes replace one 64-point stencil
+    per voxel. Recheck near-zero values in the original summation order so a
+    rounding difference cannot open a passage or change the wall mask.
+    """
+    size = len(field)
+    if field.shape != (size,) * 3 or field.dtype != np.float64 or size > n:
+        return raster(field, n)
+    coordinates = np.arange(n) * (size / n)
+    weights = np.stack([
+        map_coordinates(row, [coordinates], order=3, mode="grid-wrap", prefilter=False)
+        for row in np.eye(size)
+    ])
+    values = field
+    for _ in AXES:
+        values = (values.reshape(-1, size) @ weights).reshape((*values.shape[:2], n))
+        values = values.transpose(2, 0, 1)
+    threshold = 256 * np.finfo(float).eps * np.max(np.abs(field))
+    uncertain = np.nonzero(np.abs(values) <= threshold)
+    if len(uncertain[0]):
+        values[uncertain] = map_coordinates(
+            field,
+            coordinates[np.asarray(uncertain)],
+            order=3,
+            mode="grid-wrap",
+            prefilter=False,
+        )
+    return values
+
+
+def _ball_erosion(mask: np.ndarray, radius: float) -> np.ndarray:
+    """Intersect all periodic voxel shifts inside a closed Euclidean ball."""
+    pad = int(radius)
+    extent = np.arange(-pad, pad + 1)
+    squared = extent[:, None] ** 2 + extent[None, :] ** 2
+    # A cross-section at (x, y) is a contiguous line of z offsets.
+    # Pack after filtering z. The remaining shifts touch whole bytes only.
+    result = np.packbits(np.ones_like(mask), axis=2)
+    for dz in range(pad, -1, -1):
+        inside = np.sqrt(squared + dz**2) <= radius
+        rim = inside & (np.sqrt(squared + (dz + 1) ** 2) > radius)
+        line = minimum_filter1d(mask, 2 * dz + 1, axis=2, mode="wrap")
+        packed = np.pad(
+            np.packbits(line, axis=2), ((pad, pad), (pad, pad), (0, 0)), mode="wrap"
+        )
+        for i, j in zip(*np.nonzero(rim), strict=True):
+            result &= packed[i : i + mask.shape[0], j : j + mask.shape[1]]
+    return np.unpackbits(result, count=mask.shape[2], axis=2).astype(bool)
+
+
+def wall_fits(mask: np.ndarray, diameter: float) -> bool:
+    """Test the one-voxel allowance without computing all distances."""
+    radius = diameter * len(mask) / 2
+    core = _ball_erosion(mask, radius)
+    return bool(core.any() and not np.any(mask & _ball_erosion(~core, radius + 1)))
 
 
 def wall(mask: np.ndarray, diameter: float) -> float:
@@ -204,7 +268,7 @@ def fit(field: np.ndarray, n: int, budget: float, diameter: float) -> Sheet | No
     best = None
     last_offset, last_error = offset, 0.0
     for _ in range(5):
-        if wall(samples < offset, diameter) > 1.0:
+        if not wall_fits(samples < offset, diameter):
             return best
         try:
             trial = mesh_field(field - offset, n)
@@ -276,6 +340,23 @@ def optimize(n: int, iterations: int, law: str, diameter: float) -> Sheet:
     return current
 
 
+def entity_keys(entities: np.ndarray) -> np.ndarray:
+    """Encode unoriented vertex tuples in lexicographic order, without collisions."""
+    size = int(entities.max(initial=0)) + 1
+    width = entities.shape[1]
+    if size**width > np.iinfo(np.intp).max:
+        ordered = np.sort(entities, axis=1)
+        return np.unique(ordered, axis=0, return_inverse=True)[1].ravel()
+    # A sorting network avoids launching a sort for every edge or triangle.
+    first, second, *rest = entities.astype(np.intp, copy=False).T
+    low, high = np.minimum(first, second), np.maximum(first, second)
+    if not rest:
+        return low * size + high
+    (third,) = rest
+    middle = np.maximum(low, np.minimum(high, third))
+    return (np.minimum(low, third) * size + middle) * size + np.maximum(high, third)
+
+
 def mesh_euler(mesh: fd.Mesh) -> int:
     """Check opposite face nodes and identify periodic vertices before counting."""
     nodes = mesh.nodes.copy()
@@ -293,7 +374,9 @@ def mesh_euler(mesh: fd.Mesh) -> int:
 
     def count(size: int) -> int:
         entities = cells[:, list(combinations(range(4), size))].reshape(-1, size)
-        return len(np.unique(np.sort(entities), axis=0))
+        keys = entity_keys(entities)
+        keys.sort()
+        return int(keys.size > 0) + int(np.count_nonzero(keys[1:] != keys[:-1]))
 
     return len(vertices) - count(2) + count(3) - len(cells)
 

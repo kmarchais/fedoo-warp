@@ -56,3 +56,44 @@ def test_flat_wall_volume_fit(monkeypatch: pytest.MonkeyPatch) -> None:
     sheet = periodic_topology.fit(field, 16, 0.39, 0.06)
     assert sheet is not None
     assert 0.39 * 0.999 <= sheet.volume <= 0.39
+
+
+@pytest.mark.parametrize(("size", "n"), [(3, 11), (8, 24), (16, 29)])
+def test_tensor_grid_preserves_phase_at_zero(size: int, n: int) -> None:
+    rng = np.random.default_rng(42)
+    field = rng.normal(size=(size,) * 3)
+    # Exact cancellation at a seam, plus a perturbed sign on either side.
+    field[0] = 0.0
+    field[-1] = -field[1]
+    expected = periodic_topology.raster(field, n)
+    sampled = periodic_topology.phase_samples(field, n)
+    np.testing.assert_allclose(sampled, expected, rtol=0.0, atol=1e-14)
+    np.testing.assert_array_equal(np.sign(sampled), np.sign(expected))
+
+
+@pytest.mark.parametrize("radius", [0.8, 1.0, np.sqrt(2.0), 2.4, 3.84, 4.0])
+def test_periodic_ball_preserves_wall_decisions(radius: float) -> None:
+    n = 21
+    diameter = 2 * radius / n
+    rng = np.random.default_rng(123)
+    for width in (2, 5, 8, 10):
+        slab = np.zeros((n,) * 3, dtype=bool)
+        slab[:width] = True
+        slab = np.roll(slab, -width // 2, axis=0)
+        for mask in (slab, slab & (rng.random(slab.shape) > 0.005), np.ones_like(slab)):
+            assert periodic_topology.wall_fits(mask, diameter) == (
+                wall(mask, diameter) <= 1.0
+            )
+
+
+@pytest.mark.parametrize("width", [2, 3])
+def test_unoriented_keys_preserve_tuple_order(width: int) -> None:
+    rng = np.random.default_rng(42)
+    for size in (17, 3_000_000):
+        entities = rng.integers(size, size=(500, width), dtype=np.int32)
+        entities[1::2] = entities[::2, ::-1]
+        keys = periodic_topology.entity_keys(entities)
+        expected = np.unique(np.sort(entities, axis=1), axis=0, return_inverse=True)
+        np.testing.assert_array_equal(
+            np.unique(keys, return_inverse=True)[1], expected[1].ravel()
+        )

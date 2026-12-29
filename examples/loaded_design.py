@@ -22,7 +22,7 @@ from examples.mesh_jobs import schedule
 from examples.nucleation import DIAMETER, screen, stiffness
 from examples.pore_fem import AXES, Pores, Solve, TetGrid
 from examples.pore_motion import Motion
-from examples.porosity import connected_porosity
+from examples.porosity import connected_porosity, open_surface
 
 LOGGER = logging.getLogger(__name__)
 ENDPOINTS = 2
@@ -155,24 +155,35 @@ class Measurement:
         )
 
 
+def _tet_grid(sheet: Sheet) -> TetGrid:
+    return TetGrid(sheet.mesh.nodes, np.asarray(sheet.mesh.elements))
+
+
 def screened_tensor(sheet: Sheet, limits: Limits) -> np.ndarray | None:
     """Test the volume, network, wall and elastic floors on the same solid mesh."""
-    tensor, _ = _screened_fields(sheet, limits, retain=False)
+    tensor, _, _ = _screened_fields(sheet, limits, retain=False)
     return tensor
 
 
 def _screened_fields(
-    sheet: Sheet, limits: Limits, *, retain: bool
-) -> tuple[np.ndarray | None, ml.ElasticFields | None]:
-    if sheet.volume > limits.volume or not connected_porosity(sheet):
-        return None, None
-    try:
-        screen(sheet)
-    except ValueError:
-        return None, None
+    sheet: Sheet, limits: Limits, *, retain: bool, expected_euler: int | None = None
+) -> tuple[np.ndarray | None, ml.ElasticFields | None, int | None]:
+    if sheet.volume > limits.volume:
+        return None, None, None
+    if expected_euler is None:
+        if not connected_porosity(sheet):
+            return None, None, None
+        try:
+            expected_euler = screen(sheet)
+        except ValueError:
+            return None, None, None
+    elif not open_surface(sheet.mesh) or pt.mesh_euler(sheet.mesh) != expected_euler:
+        return None, None, None
     elastic = ml.ElasticFields(sheet.mesh) if retain else None
     tensor = stiffness(sheet.mesh) if elastic is None else elastic.tensor
-    return (tensor, elastic) if limits.accepts(sheet.volume, tensor) else (None, None)
+    if not limits.accepts(sheet.volume, tensor):
+        return None, None, None
+    return tensor, elastic, expected_euler
 
 
 @dataclass
@@ -219,7 +230,7 @@ class Study:
         verification: Callable[[], Sheet] | None,
         pore_mesh: Callable[[], Sheet],
     ) -> Measurement | None:
-        tensor, elastic = _screened_fields(
+        tensor, elastic, characteristic = _screened_fields(
             sheet, self.reference.limits, retain=self.retain_fields
         )
         if tensor is None:
@@ -230,17 +241,23 @@ class Study:
             except meshers.MeshingError as error:
                 LOGGER.info("Rejected verification mesh %s", error)
                 return None
-            if screened_tensor(fine, self.verification) is None:
+            # Only the spline lattice is shared. Check both fitted surfaces,
+            # mesh Euler counts, volumes and stiffness tensors independently.
+            if not np.array_equal(fine.design, sheet.design):
+                msg = "Verification requires the same spline coefficients"
+                raise ValueError(msg)
+            checked, _, _ = _screened_fields(
+                fine, self.verification, retain=False, expected_euler=characteristic
+            )
+            if checked is None:
                 LOGGER.info("Rejected at solid resolution %d", self.verify_cells)
                 return None
-        mesh = pore_mesh().mesh
-        fluid = self.pore_model(TetGrid(mesh.nodes, np.asarray(mesh.elements)))
+        fluid = self.pore_model(_tet_grid(pore_mesh()))
         if fluid.networks != 1:
             msg = "Pore discretization does not resolve the connected network"
             raise ValueError(msg)
-        grid = TetGrid(sheet.mesh.nodes, np.asarray(sheet.mesh.elements))
         stress, path = mechanics(sheet.mesh)
-        motion = Motion(grid, fluid)
+        motion = Motion(_tet_grid(sheet), fluid)
         if self.retain_fields:
             flow, defects, replay = track_with_replay(motion, path, self.solve)
         else:

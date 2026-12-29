@@ -15,7 +15,15 @@ from scipy.ndimage import gaussian_filter
 from examples.gyroid_shape import DEPTHS, STRENGTH
 from examples.level_set import Sheet
 from examples.nonlinear_adjoint import BULK, HARDENING, POISSON, SHEAR, YOUNG, edges
-from examples.periodic_topology import euler, fit, initial, mesh_euler, raster, wall
+from examples.periodic_topology import (
+    euler,
+    fit,
+    initial,
+    mesh_euler,
+    phase_samples,
+    raster,
+    wall_fits,
+)
 from fedoo_warp.periodic import (
     periodic_effective_stiffness,
     periodic_mapping,
@@ -121,9 +129,9 @@ def proposals(
 
 def screen(sheet: Sheet) -> int:
     """Cross-check the topology and rolling-ball screen on a second grid."""
-    mask = raster(sheet.design, 128) < 0
+    mask = phase_samples(sheet.design, 128) < 0
     characteristic = mesh_euler(sheet.mesh)
-    if characteristic != euler(mask) or wall(mask, DIAMETER) > 1.0:
+    if characteristic != euler(mask) or not wall_fits(mask, DIAMETER):
         msg = "Inconsistent mesh topology or wall screen"
         raise ValueError(msg)
     return characteristic
