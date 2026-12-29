@@ -183,6 +183,7 @@ def fit(field: np.ndarray, n: int, budget: float, diameter: float) -> Sheet | No
     if not slope > 0:
         return None
     best = None
+    last_offset, last_error = offset, 0.0
     for _ in range(5):
         if wall(samples < offset, diameter) > 1.0:
             return best
@@ -193,9 +194,15 @@ def fit(field: np.ndarray, n: int, budget: float, diameter: float) -> Sheet | No
             return best
         error = trial.volume - budget
         if error <= 0:
-            best = trial
+            if best is None or trial.volume > best.volume:
+                best = trial
             if abs(error) < budget * 1.0e-3:
                 break
+        # A flat wall can place an entire grid plane in the sampling window.
+        # Use the measured change in solid volume once two meshes are available.
+        if (error - last_error) * (offset - last_offset) > 0:
+            slope = (error - last_error) / (offset - last_offset)
+        last_offset, last_error = offset, error
         offset -= (error + budget * 0.0003) / slope
     return best
 
