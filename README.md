@@ -511,3 +511,50 @@ independent pressure gradients. Flow uses the unloaded geometry. Fluid
 pressure does not load the solid. Check narrow passages at more than one
 flow resolution. Use `--output` with a directory to save each verified
 design's spline, volume, stress histories, elastic tensor and permeability.
+
+## Permeability under compression
+
+Use two fitted solid fields from the connected pore study. Put the chamber
+that exceeds the gyroid’s weighted stress first and the more open chamber
+that falls below it second. Each input is an NPZ with a cubic array of
+periodic spline coefficients under `field`.
+
+```sh
+uv run --no-project python -m examples.loaded_design "$medium" "$larger" --output "$results" --cells 24 --fluid-cells 16 --steps 1
+```
+
+With `--steps 0` the example only measures the supplied designs. A search
+step proposes a blend near the reference stress, refits its solid volume
+and repeats the geometry, stiffness, J2 and flow solves. The stress score
+weights the final x, y and z compression tests by 20%, 20% and 60%.
+The search maximizes the lowest Kii(t)/Kii(0) over three flow directions
+and all three loading paths at 0.2%, 0.4% and 0.6% strain. Compare the
+absolute minima too. A narrow channel can retain most of a small flow.
+
+Warp saves the periodic displacement after each converged step. The example
+moves the pore walls with the solid, extends the fluctuations harmonically
+and solves steady no-slip Stokes flow on the moved mesh. This assumes open
+pores with fixed connectivity and no pressure feedback. It does not model
+contact or pore closure. The default CPU solver uses SciPy. On supported
+hosts with the optional CPU dependencies, use `--pardiso` for larger meshes.
+Repeat with `--fluid-cells 24` to check sensitivity to pore resolution.
+
+### Design library boundary
+
+- `examples.design` uses NumPy for stiffness limits, retention, Pareto
+  ranking and search. A callback takes spline coefficients and returns
+  a measured `Trial` or rejects the geometry with `None`.
+- `examples.loaded_design.Study` handles Meshers, Fedoo, the constitutive
+  model and the transfer from solid to pore mesh. The flow solver takes
+  NumPy arrays and a sparse solve function.
+- `load_trials` reads accepted measurements without importing a simulator.
+  It checks the load schedule, weights and mesh resolutions before ranking.
+  Compare trials from the same material and boundary conditions.
+
+```python
+from examples.design import load_trials, strongest_retention
+
+trials = load_trials(measurement_paths)
+best = strongest_retention(trials, minimum=gyroid_stress)
+print(best.flow.worst, best.flow.capacity)
+```

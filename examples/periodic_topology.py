@@ -65,7 +65,9 @@ def transfer(points: np.ndarray, size: int) -> csr_matrix:
     )
 
 
-def mesh_field(field: np.ndarray, n: int) -> Sheet:
+def mesh_field(
+    field: np.ndarray, n: int, *, expected_components: int | None = 1
+) -> Sheet:
     """Generate a fresh conforming cell with paired boundary meshes."""
 
     def implicit(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
@@ -77,7 +79,7 @@ def mesh_field(field: np.ndarray, n: int) -> Sheet:
         cells=(n, n, n),
         compile_expression=False,
         periodic=(True, True, True),
-        expected_components=1,
+        expected_components=expected_components,
         geometry_tolerance=0.02,
     )
     volume = abs(np.linalg.det(edges(grid.points, grid.tetrahedra))).sum() / 6

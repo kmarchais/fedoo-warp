@@ -1,0 +1,225 @@
+"""One-way deformation-to-flow coupling for connected periodic cells."""
+
+import argparse
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+import fedoo as fd
+import numpy as np
+from scipy.sparse.linalg import spsolve
+
+from examples import multiload as ml
+from examples import periodic_topology as pt
+from examples.design import Transport, Trial, search, strongest_retention
+from examples.level_set import Sheet
+from examples.nucleation import DIAMETER, screen, stiffness
+from examples.pore_fem import AXES, Pores, Solve, TetGrid
+from examples.pore_motion import Motion
+from examples.porosity import connected_porosity
+
+LOGGER = logging.getLogger(__name__)
+ENDPOINTS = 2
+
+
+def mechanics(mesh: fd.Mesh) -> tuple[np.ndarray, np.ndarray]:
+    """Measure stresses and accepted periodic fluctuations in physical node order."""
+    ids, _ = ml.periodic_mapping(mesh)
+    labels = np.full(mesh.n_nodes, -1, dtype=int)
+    labels[mesh.elements] = ids
+    if np.any(labels < 0):
+        msg = "Unused solid node"
+        raise ValueError(msg)
+    paths = []
+    stress = []
+    for i in AXES:
+        result = ml.load_path(mesh, i, record=True)
+        stress.append(-result["macro_stress"][:, i])
+        paths.append(result["fluctuation_history"].transpose(0, 2, 1)[:, labels])
+    return np.stack(stress), np.stack(paths)
+
+
+def pores(field: np.ndarray, n: int) -> Pores:
+    """Count components after periodic pairing, since cuts can split a channel."""
+    mesh = pt.mesh_field(-field, n, expected_components=None).mesh
+    return Pores(TetGrid(mesh.nodes, np.asarray(mesh.elements)))
+
+
+def track(
+    motion: Motion, fluctuation: np.ndarray, solve: Solve = spsolve
+) -> tuple[Transport, np.ndarray]:
+    """Solve Stokes at equilibrium after each independent J2 increment."""
+    fluid = motion.fluid
+    extended = motion.lift(fluctuation)
+    baseline = fluid.permeability(fluid.grid.nodes, 1.0, solve)
+    loaded = np.empty((3, len(ml.DEPTHS), 3, 3))
+    defects = np.empty(loaded.shape[:2])
+    for axis in AXES:
+        for index, depth in enumerate(ml.DEPTHS):
+            scale = np.ones(3)
+            scale[axis] -= depth
+            nodes = fluid.grid.nodes * scale + extended[axis, index]
+            solid = motion.solid.nodes * scale + fluctuation[axis, index]
+            defects[axis, index] = motion.closure(solid, nodes, 1 - depth)
+            loaded[axis, index] = fluid.permeability(nodes, 1 - depth, solve)
+    return Transport(baseline, loaded), defects
+
+
+@dataclass
+class Measurement:
+    """An evaluated periodic solid with all nine deformed flow states."""
+
+    sheet: Sheet
+    tensor: np.ndarray
+    stress: np.ndarray
+    flow: Transport
+    closure: np.ndarray
+    solid_cells: int
+    fluid_cells: int
+
+    @property
+    def trial(self) -> Trial:
+        """Only the coefficients and objectives cross into the search."""
+        return Trial(
+            self.sheet.design, float(ml.WEIGHTS @ self.stress[:, -1]), self.flow
+        )
+
+    def save(self, path: Path) -> None:
+        """Preserve the accepted design and the individual load measurements."""
+        np.savez(
+            path,
+            field=self.sheet.design,
+            volume=self.sheet.volume,
+            tensor=self.tensor,
+            stress=self.stress,
+            compression=ml.DEPTHS,
+            weights=ml.WEIGHTS,
+            darcy=self.flow.unloaded,
+            loaded=self.flow.loaded,
+            closure=self.closure,
+            solid_cells=self.solid_cells,
+            fluid_cells=self.fluid_cells,
+        )
+
+
+@dataclass
+class Study:
+    """Fedoo and Meshers adapter for the retention search."""
+
+    reference: ml.Design
+    cells: int
+    fluid_cells: int
+    solve: Solve = spsolve
+
+    def __post_init__(self) -> None:
+        if self.reference.protected != ml.WITH_SHEAR:
+            msg = "Expected five stiffness limits"
+            raise ValueError(msg)
+
+    def measure(self, sheet: Sheet) -> Measurement | None:
+        """Apply every original constraint before scoring deformed transport."""
+        if sheet.volume > self.reference.sheet.volume or not connected_porosity(sheet):
+            return None
+        try:
+            screen(sheet)
+        except ValueError:
+            return None
+        tensor = stiffness(sheet.mesh)
+        if not self.reference.limits.accepts(sheet.volume, tensor):
+            return None
+        fluid = pores(sheet.design, self.fluid_cells)
+        if fluid.networks != 1:
+            msg = "Pore discretization does not resolve the connected network"
+            raise ValueError(msg)
+        grid = TetGrid(sheet.mesh.nodes, np.asarray(sheet.mesh.elements))
+        stress, path = mechanics(sheet.mesh)
+        flow, defects = track(Motion(grid, fluid), path, self.solve)
+        return Measurement(
+            sheet, tensor, stress, flow, defects, self.cells, self.fluid_cells
+        )
+
+    def evaluate(self, field: np.ndarray) -> Measurement | None:
+        """Refit a proposed level set to the reference volume."""
+        sheet = pt.fit(field, self.cells, self.reference.sheet.volume, DIAMETER)
+        return None if sheet is None else self.measure(sheet)
+
+
+def main() -> None:
+    """Compare fitted candidates and optimize between two stress levels."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "designs",
+        nargs="+",
+        type=Path,
+        help="Fitted candidate NPZ files, excluding the reference",
+    )
+    parser.add_argument("--cells", type=int, default=24)
+    parser.add_argument("--fluid-cells", type=int, default=16)
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=0,
+        help="Blend the first two fields around the gyroid compression target",
+    )
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--pardiso", action="store_true", help="Use the optional CPU dependency group"
+    )
+    args = parser.parse_args()
+    if args.steps < 0 or (args.steps and len(args.designs) < ENDPOINTS):
+        parser.error("Use two endpoints for a positive number of search steps")
+    fd.ModelingSpace("3D")
+    reference = ml.remesh(pt.initial(), args.cells, 0.39, ml.WITH_SHEAR)
+    study = Study(reference, args.cells, args.fluid_cells)
+    if args.pardiso:
+        # Keep the optional x86 solver out of the default SciPy path.
+        from pypardiso import spsolve as pardiso  # ruff: ignore[import-outside-top-level]
+
+        study.solve = pardiso
+    args.output.mkdir(parents=True, exist_ok=True)
+    trials = []
+
+    def record(result: Measurement) -> Trial:
+        trial = result.trial
+        result.save(args.output / f"trial-{len(trials)}.npz")
+        LOGGER.info(
+            "Trial %d, stress %.6f MPa, minimum retention %.6f, minimum K/L² %s",
+            len(trials),
+            trial.stress,
+            trial.flow.worst,
+            trial.flow.capacity,
+        )
+        trials.append(trial)
+        return trial
+
+    for path in args.designs:
+        with np.load(path, allow_pickle=False) as data:
+            sheet = pt.mesh_field(data["field"], args.cells)
+        measured = study.measure(sheet)
+        if measured is None:
+            parser.error(f"{path} failed the design constraints")
+        record(measured)
+    if args.steps:
+
+        def evaluate(field: np.ndarray) -> Trial | None:
+            measurement = study.evaluate(field)
+            return None if measurement is None else record(measurement)
+
+        search(trials[0], trials[1], reference.objective, evaluate, args.steps)
+    for floor in (0.0, reference.objective):
+        if any(t.stress >= floor for t in trials):
+            best = strongest_retention(trials, floor)
+            index = next(i for i, t in enumerate(trials) if t is best)
+            LOGGER.info(
+                "Best above %.6f MPa (inclusive) is trial %d at %.4f%% retention",
+                floor,
+                index,
+                100 * best.flow.worst,
+            )
+        else:
+            LOGGER.info("No trial reaches %.6f MPa", floor)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    main()
