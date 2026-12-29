@@ -46,8 +46,11 @@ def track(
     motion: Motion, fluctuation: np.ndarray, solve: Solve = spsolve
 ) -> tuple[Transport, np.ndarray]:
     """Solve Stokes at equilibrium after each independent J2 increment."""
-    transport, defects, _ = track_with_replay(motion, fluctuation, solve)
-    return transport, defects
+    extended = motion.lift(fluctuation)
+    fluid = motion.fluid
+    baseline = fluid.permeability(fluid.grid.nodes, 1.0, solve)
+    loaded, defects = _track_loaded(motion, fluctuation, extended, solve)
+    return Transport(baseline, loaded), defects
 
 
 def _keep_minima(
@@ -75,8 +78,22 @@ def track_with_replay(
     baseline, unloaded = fluid.response(fluid.grid.nodes, 1.0, solve)
     # A solver can overwrite its output buffer on the next call.
     unloaded = unloaded.copy()
-    minima = np.full(3, np.inf)
     limiting = [unloaded] * 3
+    loaded, defects = _track_loaded(motion, fluctuation, extended, solve, limiting)
+    replay = HydraulicReplay(motion, system, unloaded, tuple(limiting))
+    return Transport(baseline, loaded), defects, replay
+
+
+def _track_loaded(
+    motion: Motion,
+    fluctuation: np.ndarray,
+    extended: np.ndarray,
+    solve: Solve,
+    limiting: list[np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Only keep velocity and pressure fields when a shape step follows."""
+    fluid = motion.fluid
+    minima = np.full(3, np.inf)
     loaded = np.empty((3, len(ml.DEPTHS), 3, 3))
     defects = np.empty(loaded.shape[:2])
     for axis in AXES:
@@ -88,9 +105,9 @@ def track_with_replay(
             defects[axis, index] = motion.closure(solid, nodes, 1 - depth)
             tensor, fields = fluid.response(nodes, 1 - depth, solve)
             loaded[axis, index] = tensor
-            _keep_minima(minima, limiting, tensor, fields)
-    replay = HydraulicReplay(motion, system, unloaded, tuple(limiting))
-    return Transport(baseline, loaded), defects, replay
+            if limiting is not None:
+                _keep_minima(minima, limiting, tensor, fields)
+    return loaded, defects
 
 
 @dataclass
@@ -191,7 +208,11 @@ class Study:
         grid = TetGrid(sheet.mesh.nodes, np.asarray(sheet.mesh.elements))
         stress, path = mechanics(sheet.mesh)
         motion = Motion(grid, fluid)
-        flow, defects, replay = track_with_replay(motion, path, self.solve)
+        if self.retain_fields:
+            flow, defects, replay = track_with_replay(motion, path, self.solve)
+        else:
+            flow, defects = track(motion, path, self.solve)
+            replay = None
         return Measurement(
             sheet,
             tensor,
@@ -202,7 +223,7 @@ class Study:
             self.fluid_cells,
             motion,
             path,
-            replay if self.retain_fields else None,
+            replay,
         )
 
     def evaluate(self, field: np.ndarray) -> Measurement | None:

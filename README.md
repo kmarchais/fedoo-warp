@@ -575,6 +575,22 @@ The compression and flow adjoints reuse the displacements from the
 accepted load paths. At each step the solver rebuilds the plastic state
 and checks force balance before advancing. A new mesh needs a fresh solve.
 
+For shape steps, the example also keeps the harmonic factorization and
+up to four Stokes solutions in memory. It saves the unloaded solution
+and the first state that minimizes permeability in each direction.
+Before reusing a solution, it checks the residual and reciprocity on
+the current geometry. Runs without shape steps skip this storage.
+
+To reuse the fields in a script, keep the same `motion` and load history.
+
+```python
+from examples.flow_design import Coupled
+from examples.loaded_design import track_with_replay
+
+flow, defects, replay = track_with_replay(motion, fluctuations, solve)
+gradients = Coupled(sheet, motion, solve).critical(flow, fluctuations, replay=replay)
+```
+
 For a separate EPICP adjoint, save the forward result with
 `record_fluctuations=True` and pass its `fluctuation_history` as
 `replay_fluctuations` to `periodic_rve_solve`. Keep the mesh, material
@@ -598,8 +614,8 @@ remeshes the same spline fields for the candidate and the reference.
 Stress and flow still use the search grids. Refine both grids separately
 to check small gains.
 
-`--gpu-flow` assembles the moving Stokes matrices on CUDA and solves the
-three pressure gradients together with FP64 MINRES. The connectivity and
-sparse layout stay fixed during a load path. The CPU handles wall motion,
-scaling, residual checks in physical units and permeability reciprocity.
-Each new mesh gets a new sparse layout.
+`--gpu-flow` assembles the Stokes matrices on CUDA and solves the three
+pressure gradients together with FP64 MINRES. Warp differentiates the
+Stokes and harmonic element energies on the GPU. The CPU handles wall
+projection, harmonic solves, scaling, residual checks in physical units
+and permeability reciprocity. Each new mesh gets a new sparse layout.
