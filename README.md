@@ -238,3 +238,40 @@ energy with the converged displacement held fixed. Both inverse examples
 check their gradients against centered differences of complete solves.
 This shortcut applies to this linear elastic energy objective. Other outputs
 can require a separate adjoint solve.
+
+## Nonlinear reaction gradients and gyroid shape
+
+Start with the Python 3.12 environment above. Both examples need CUDA.
+PhysicsNeMo is optional.
+
+```sh
+uv pip install "simcoon-warp @ https://github.com/kmarchais/simcoon-warp/archive/ede9c9647858005596c89e1c609da647dbe1bfbd.zip" simcoon==2.7.1 meshers==0.4.1
+uv run --no-project python -m examples.nonlinear_adjoint
+uv run --no-project python -m examples.gyroid_shape --output gyroid.vtu
+```
+
+[Load reversal](examples/nonlinear_adjoint.py) solves six displacement increments
+on a 3D cube. It compares reactions against Fedoo with the C++ Simcoon law and
+checks the yield stress derivative of 0.25 R₃ + R₆ by centered differences.
+Positive reaction means compression.
+
+The example uses a Fedoo mesh, a separate Tet4 assembly in NumPy/SciPy,
+simcoon-warp EPICP updates and fedoo-warp CG. At each accepted step it saves
+the plastic state and constrained tangent. In reverse order, Warp replays
+the converged return, checks the forces and history, and propagates the
+next step’s history derivatives. A transposed tangent solve accounts for the
+change in equilibrium. This implementation assumes small strains, linear
+isotropic hardening and fixed displacement constraints. A gradient at a
+yield transition can be one-sided.
+
+[Shape optimization](examples/gyroid_shape.py) maximizes the compressive
+reaction at 0.006 mm. It projects the coordinate gradient onto smooth
+x motions that vanish on the box faces and conserve total solid volume.
+With only x varying, each signed tetrahedral volume is affine in the step.
+The line search rejects inversions and volumes below 60% of their original
+value. Connectivity and material properties stay fixed.
+
+The optional VTU stores the optimized coordinates. Subtract the point field
+`shape_change_mm` to reconstruct the initial mesh. The point field
+`reaction_gradient_N_per_mm` holds the final raw gradient before projection.
+The cell field `volume_ratio` gives final divided by initial element volume.
