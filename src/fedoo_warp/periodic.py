@@ -788,6 +788,9 @@ def periodic_rve_solve(
         each element. Scale Young's modulus, yield and hardening together
         at every step. This leaves local plastic evolution at fixed strain
         unchanged, so the scale enters only via the quadrature weights.
+        Also return ``axial_coordinates``, derivatives with respect to the
+        original node positions at fixed periodic pairing. Boundary
+        movements must preserve the unit cell and paired faces.
 
     """
     if law_name not in {"NEOHC", "EPCHA", "EPICP", "ZENER_closed", "PRONK_closed"}:
@@ -832,7 +835,7 @@ def periodic_rve_solve(
 
     element_count, width = c_per.shape
     with wp.ScopedDevice(device):
-        _, grad, weight, failure_flag = _solid_geometry(
+        physical_cells, grad, weight, failure_flag = _solid_geometry(
             mesh.nodes, np.asarray(mesh.elements), mesh.elm_type
         )
         quadrature_count = weight.shape[1]
@@ -1158,7 +1161,9 @@ def periodic_rve_solve(
         }
 
         if axial_sensitivity:
-            result["axial_sensitivity"] = _reverse_epicp(
+            result["axial_sensitivity"], result["axial_coordinates"] = _reverse_epicp(
+                physical_cells,
+                mesh.n_nodes,
                 checkpoints,
                 cells,
                 grad,
@@ -1176,6 +1181,8 @@ def periodic_rve_solve(
 
 
 def _reverse_epicp(
+    physical_cells: IndexField,
+    node_count: int,
     checkpoints: list[tuple[Tensor3D, VectorArray, ScalarField]],
     cells: IndexField,
     grad: VectorField3D,
@@ -1188,13 +1195,15 @@ def _reverse_epicp(
     cols: IndexArray,
     blocks: TensorArray,
     multigrid: LinearOperator | None,
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray]:
     """Replay converged returns, with one implicit equilibrium adjoint per step."""
     count, width = cells.shape
     nodes = free.size
     points = weight.size
     scales = wp.clone(weight, requires_grad=True)
     total = wp.zeros_like(weight)
+    coordinates = wp.zeros(node_count, dtype=Vector3D)
+    grad.requires_grad = True
     # Previous total strain only contributes to unused work increments.
     previous = wp.zeros((6, points), dtype=Float64)
     strain = wp.empty_like(previous)
@@ -1206,6 +1215,7 @@ def _reverse_epicp(
         stress = wp.empty_like(previous, requires_grad=True)
         state = wp.zeros_like(history, requires_grad=True)
         scales.grad.zero_()
+        grad.grad.zero_()
         with wp.Tape() as tape:
             wp.launch(
                 _per_eval_epicp,
@@ -1250,13 +1260,47 @@ def _reverse_epicp(
             raise RuntimeError(msg)
         tape.zero()
         tape.backward(grads={stress: direct, state: carry, residual: adjoint})
-        wp.launch(_add_weights, weight.shape, inputs=[total, scales.grad])
+        wp.launch(
+            _geometry_pullback,
+            weight.shape,
+            inputs=[
+                physical_cells,
+                grad,
+                grad.grad,
+                weight,
+                scales.grad,
+                total,
+                coordinates,
+            ],
+        )
         wp.copy(carry, history.grad)
         direct.zero_()
-    return np.sum(total.numpy() * weight.numpy(), axis=1)
+    return np.sum(total.numpy(), axis=1), coordinates.numpy()
 
 
 @kernel
-def _add_weights(total: ScalarField, derivative: ScalarField) -> None:
+def _geometry_pullback(
+    cells: IndexField,
+    gradient: VectorField3D,
+    gradient_bar: VectorField3D,
+    weight: ScalarField,
+    weight_bar: ScalarField,
+    total: ScalarField,
+    coordinates: VectorArray,
+) -> None:
+    """Pull volume and inverse Jacobian derivatives back to the original nodes."""
     element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
-    total[element, quadrature] += derivative[element, quadrature]
+    volume_term = weight[element, quadrature] * weight_bar[element, quadrature]
+    total[element, quadrature] += volume_term
+    pullback = volume_term * IDENTITY
+    for local in range(cells.shape[1]):
+        pullback -= wp.outer(
+            gradient[element, quadrature, local],
+            gradient_bar[element, quadrature, local],
+        )
+    for local in range(cells.shape[1]):
+        wp.atomic_add(
+            coordinates,
+            cells[element, local],
+            pullback * gradient[element, quadrature, local],
+        )
