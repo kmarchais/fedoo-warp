@@ -1625,6 +1625,16 @@ class WarpSolidEngine:
             self._last_force_scale = scale
         return math.isfinite(error), error
 
+    def solve_epicp_adjoint(self, tangent: wp.array[Any]) -> None:
+        """Solve a saved symmetric Tet4 J2 tangent from rhs into du in FP64."""
+        if self.elm_type != "tet4" or self.law_name != "EPICP":
+            msg = "The symmetric adjoint requires Tet4 EPICP"
+            raise ValueError(msg)
+        with wp.ScopedDevice(self.device):
+            self._assemble_and_solve_tangent(
+                tangent, is_sym21=True, rtol=1e-11, abs_tol=0.0, full_precision=True
+            )
+
     def _assemble_and_solve_tangent(
         self,
         tangent: wp.array[Any],
@@ -1632,6 +1642,7 @@ class WarpSolidEngine:
         is_sym21: bool,
         rtol: float,
         abs_tol: float,
+        full_precision: bool = False,
     ) -> None:
         if self.stencil is not None:
             self._cached_iso_key = None
@@ -1672,7 +1683,7 @@ class WarpSolidEngine:
                     self.blocks,
                 ],
             )
-        if self.sparse_cg is not None:
+        if self.sparse_cg is not None and not full_precision:
             self._cached_iso_key = None
             self.sparse_cg.assemble(self.rows, self.cols, self.blocks)
             self._solve_mixed(self.sparse_cg, rtol, abs_tol)
