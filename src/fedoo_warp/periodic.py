@@ -767,6 +767,7 @@ def periodic_rve_solve(
     axial_sensitivity: bool = False,
     sensitivity_axis: int = 2,
     record_fluctuations: bool = False,
+    fluctuation_seed: np.ndarray | None = None,
 ) -> dict[str, Any]:
     r"""Solve a nonlinear periodic cell for a history of macroscopic gradients.
 
@@ -821,6 +822,11 @@ def periodic_rve_solve(
     record_fluctuations : bool
         Save each accepted fluctuation in ``fluctuation_history``, with shape
         (steps, 3, periodic nodes). The affine part is excluded.
+    fluctuation_seed : ndarray, optional
+        Derivative of a scalar objective with respect to the accepted
+        fluctuation history, in the same layout. For EPICP, return its
+        pullback to physical nodes in ``fluctuation_coordinates``. Treat
+        the prescribed gradients and mesh pairing as fixed.
 
     """
     if law_name not in {"NEOHC", "EPCHA", "EPICP", "ZENER_closed", "PRONK_closed"}:
@@ -829,8 +835,12 @@ def periodic_rve_solve(
     if sensitivity_axis not in {0, 1, 2}:
         msg = "Expected sensitivity_axis 0, 1 or 2"
         raise ValueError(msg)
-    if axial_sensitivity and law_name != "EPICP":
-        msg = "Periodic axial sensitivities require EPICP"
+    if axial_sensitivity and fluctuation_seed is not None:
+        msg = "Choose one periodic adjoint objective per solve"
+        raise ValueError(msg)
+    differentiate = axial_sensitivity or fluctuation_seed is not None
+    if differentiate and law_name != "EPICP":
+        msg = "Periodic sensitivities require EPICP"
         raise ValueError(msg)
     c_per, n_per = periodic_mapping(mesh)
     phase_ids = np.ascontiguousarray(phases, dtype=np.int32)
@@ -855,7 +865,13 @@ def periodic_rve_solve(
     if strain_history.ndim != 3 or strain_history.shape[1:] != (3, 3):
         msg = "macro_history must have shape (n_steps, 3, 3)"
         raise ValueError(msg)
-    if axial_sensitivity and (
+    if fluctuation_seed is not None and (
+        fluctuation_seed.shape != (len(strain_history), 3, n_per)
+        or not np.isfinite(fluctuation_seed).all()
+    ):
+        msg = "Expected finite fluctuation seeds with shape (steps, 3, periodic nodes)"
+        raise ValueError(msg)
+    if differentiate and (
         phase_ids.shape != (len(c_per),)
         or np.any(phase_ids < 0)
         or np.any(phase_ids >= len(props_arr))
@@ -1185,7 +1201,7 @@ def periodic_rve_solve(
             if not converged:
                 msg = f"periodic Newton exceeded {max_subiter} iterations"
                 raise RuntimeError(msg)
-            if axial_sensitivity:
+            if differentiate:
                 checkpoints.append((
                     macro,
                     wp.clone(displacement, requires_grad=True),
@@ -1200,8 +1216,8 @@ def periodic_rve_solve(
 
         result = accepted_history()
 
-        if axial_sensitivity:
-            result["axial_sensitivity"], result["axial_coordinates"] = _reverse_epicp(
+        if differentiate:
+            weights_bar, nodes_bar = _reverse_epicp(
                 sensitivity_axis,
                 physical_cells,
                 mesh.n_nodes,
@@ -1217,7 +1233,13 @@ def periodic_rve_solve(
                 cols,
                 blocks,
                 pre_mg,
+                fluctuation_seed,
             )
+            if axial_sensitivity:
+                result["axial_sensitivity"] = weights_bar
+                result["axial_coordinates"] = nodes_bar
+            else:
+                result["fluctuation_coordinates"] = nodes_bar
         return result
 
 
@@ -1237,6 +1259,7 @@ def _reverse_epicp(
     cols: IndexArray,
     blocks: TensorArray,
     multigrid: LinearOperator | None,
+    fluctuation_seed: np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Replay converged returns, with one implicit equilibrium adjoint per step."""
     count, width = cells.shape
@@ -1251,8 +1274,10 @@ def _reverse_epicp(
     strain = wp.empty_like(previous)
     carry = wp.zeros_like(checkpoints[0][2], requires_grad=False)
     direct = wp.zeros_like(previous)
-    direct[axis : axis + 1].fill_(-1.0)
-    for macro, displacement, history in reversed(checkpoints):
+    if fluctuation_seed is None:
+        direct[axis : axis + 1].fill_(-1.0)
+    for index in reversed(range(len(checkpoints))):
+        macro, displacement, history = checkpoints[index]
         residual = wp.zeros(nodes, dtype=Vector3D, requires_grad=True)
         stress = wp.empty_like(previous, requires_grad=True)
         state = wp.zeros_like(history, requires_grad=True)
@@ -1276,6 +1301,9 @@ def _reverse_epicp(
                 outputs=[strain, state, tangent, residual, stress],
             )
         tape.backward(grads={stress: direct, state: carry})
+        if fluctuation_seed is not None:
+            seed = wp.array(fluctuation_seed[index].T, dtype=Vector3D)
+            wp.launch(_add_seed, nodes, inputs=[seed, displacement.grad])
         displacement.grad[0:1].zero_()
         # The consistent J2 tangent is symmetric. The residual is minus
         # internal force, so its adjoint seed has a positive sign.
@@ -1318,6 +1346,12 @@ def _reverse_epicp(
         wp.copy(carry, history.grad)
         direct.zero_()
     return np.sum(total.numpy(), axis=1), coordinates.numpy()
+
+
+@kernel
+def _add_seed(seed: VectorArray, target: VectorArray) -> None:
+    i = wp.tid()
+    target[i] = target[i] + seed[i]
 
 
 @kernel
