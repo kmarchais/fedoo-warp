@@ -2,6 +2,8 @@
 
 Build the mesh, material, loads and boundary conditions in Fedoo. Choose a Warp solver on the same Fedoo problem. Fedoo controls the load steps and provides the results.
 
+**[Gyroid design under compression](examples/gyroid/README.md)** · Compare three measured cells with NumPy or run the coupled plasticity and flow optimization on CUDA. The example includes the starting geometry and pinned dependencies.
+
 ## Linear problems with stock Fedoo
 
 Install from this checkout with `uv pip install .`. For a real symmetric positive definite system, select the solver before calling `solve`.
