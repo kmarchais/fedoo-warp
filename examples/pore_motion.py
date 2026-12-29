@@ -76,8 +76,9 @@ class Motion:
 
     def __post_init__(self) -> None:
         _, first = np.unique(self.fluid.ids, return_index=True)
+        self.targets = first[~self.fluid.free]
         self.trace, self.gap = projection(
-            self.solid, self.fluid.grid.nodes[first[~self.fluid.free]]
+            self.solid, self.fluid.grid.nodes[self.targets]
         )
 
     def lift(self, fluctuation: np.ndarray) -> np.ndarray:

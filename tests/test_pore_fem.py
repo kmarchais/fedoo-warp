@@ -4,8 +4,11 @@ from itertools import permutations
 
 import numpy as np
 import pytest
+import warp as wp
 
 from examples.pore_fem import Pores, TetGrid
+from examples.pore_gpu import RepeatedPores, WarpMinres
+from examples.pore_gradient import hydraulic_gradient, motion_gradient
 from examples.pore_motion import Motion, closest
 
 
@@ -57,3 +60,62 @@ def test_closest_point_face_edge_vertex() -> None:
     weights, gap = closest(tri - samples[:, None, :])
     np.testing.assert_allclose(weights, [[0.5, 0.25, 0.25], [0.5, 0.5, 0], [1, 0, 0]])
     np.testing.assert_allclose(gap, 1.0)
+
+
+def test_stokes_shape_gradient_on_deformed_slit() -> None:
+    grid = slit(6)
+    fluid = Pores(grid)
+    nodes = grid.nodes.copy()
+    nodes[:, 1] += 0.03 * np.cos(2 * np.pi * nodes[:, 0])
+    _, x = fluid.response(nodes, 1)
+    grad = hydraulic_gradient(fluid, nodes, 1, x, 0)
+    direction = np.zeros_like(nodes)
+    direction[:, 1] = (nodes[:, 1] - 0.5) * np.sin(2 * np.pi * nodes[:, 2]) + nodes[
+        :, 1
+    ]
+    eps = 1.0e-5
+
+    def objective(t: float) -> float:
+        return float(fluid.permeability(nodes + t * direction, 1)[0, 0])
+
+    numeric = (objective(eps) - objective(-eps)) / (2 * eps)
+    np.testing.assert_allclose(np.sum(direction * grad), numeric, rtol=1.0e-7)
+
+
+def test_motion_pullback_with_independent_walls() -> None:
+    solid = slit(4)
+    mesh = slit(6)
+    interior = (mesh.nodes != 0) & (mesh.nodes != 1)
+    mesh.nodes[interior] += 0.009
+    motion = Motion(solid, Pores(mesh))
+    u = np.sin(2 * np.pi * solid.nodes)
+    lifted = motion.lift(u)
+    seed = np.random.default_rng(42).normal(size=lifted.shape)
+    back = motion_gradient(motion, u, lifted, np.ones(3), seed)
+    ds = np.sin(2 * np.pi * solid.nodes)
+    df = np.sin(4 * np.pi * mesh.nodes)
+    du = np.cos(2 * np.pi * solid.nodes)
+
+    def value(t: float) -> float:
+        g = TetGrid(mesh.nodes + t * df, mesh.cells)
+        other = Motion(TetGrid(solid.nodes + t * ds, solid.cells), Pores(g))
+        return float(np.sum(seed * (g.nodes + other.lift(u + t * du))))
+
+    predicted = (
+        np.sum(ds * back.solid) + np.sum(df * back.pore) + np.sum(du * back.fluctuation)
+    )
+    eps = 1.0e-6
+    np.testing.assert_allclose(
+        predicted, (value(eps) - value(-eps)) / (2 * eps), rtol=1.0e-6
+    )
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_three_direction_minres() -> None:
+    grid = slit(6)
+    reference = Pores(grid).permeability(grid.nodes, 1)
+    solver = WarpMinres()
+    result = RepeatedPores(grid).permeability(grid.nodes, 1, solver)
+    np.testing.assert_allclose(result, reference, atol=1.0e-11, rtol=1.0e-8)
+    with pytest.raises(RuntimeError, match="MINRES"):
+        RepeatedPores(grid).permeability(grid.nodes, 1, WarpMinres(maxiter=1))

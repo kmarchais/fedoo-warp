@@ -174,6 +174,12 @@ class Pores:
         self, nodes: np.ndarray, volume: float, solve: Solve = spsolve
     ) -> np.ndarray:
         """Apply three unit gradients, averaging over the current total volume."""
+        return self.response(nodes, volume, solve)[0]
+
+    def response(
+        self, nodes: np.ndarray, volume: float, solve: Solve = spsolve
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return the tensor and stationary velocity-pressure variables."""
         if not np.isfinite(volume) or volume <= 0:
             msg = "Expected positive cell volume"
             raise ValueError(msg)
@@ -189,4 +195,4 @@ class Pores:
         if not np.allclose(tensor, tensor.T, atol=1.0e-11, rtol=1.0e-6):
             msg = "Stokes reciprocity failed"
             raise RuntimeError(msg)
-        return tensor
+        return tensor, x
