@@ -602,6 +602,32 @@ def periodic_effective_stiffness(
         Use periodic BPX on a nested grid.
 
     """
+    columns, _ = _elastic_response(mesh, material, device=device, multigrid=multigrid)
+    return columns
+
+
+def periodic_axial_sensitivity(
+    mesh: Mesh, material: np.ndarray, *, device: str = "cuda:0"
+) -> tuple[float, np.ndarray]:
+    """Return C33 and its derivative for independent element log-stiffness scales.
+
+    Both moduli scale together. At equilibrium the fluctuation variation
+    contributes zero, leaving the integral of stress contracted with strain.
+    """
+    columns, derivative = _elastic_response(
+        mesh, material, device=device, multigrid=False, axial=True
+    )
+    return float(columns[2, 0]), derivative
+
+
+def _elastic_response(
+    mesh: Mesh,
+    material: np.ndarray,
+    *,
+    device: str,
+    multigrid: bool,
+    axial: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
     c_per, n_per = periodic_mapping(mesh)
     moduli = np.ascontiguousarray(material, dtype=np.float64)
     if moduli.shape != (len(c_per), 2) or not np.all(
@@ -634,7 +660,8 @@ def periodic_effective_stiffness(
         zero = wp.zeros(n_per, dtype=Vector3D)
         point_stress = wp.zeros(element_count * quadrature_count, dtype=Tensor3D)
         cols_out = []
-        for i, j in _IJ:
+        derivative = np.empty(0)
+        for i, j in ((2, 2),) if axial else _IJ:
             macro_strain = np.zeros((3, 3), dtype=np.float64)
             macro_strain[i, j] = macro_strain[j, i] = 1.0 if i == j else 0.5
             macro = Tensor3D(*macro_strain.ravel())
@@ -689,9 +716,18 @@ def periodic_effective_stiffness(
             else:
                 msg = f"unbalanced periodic linear forces {imbalance}"
                 raise RuntimeError(msg)
-            average_stress = point_stress.numpy().sum(axis=0)
+            stresses = point_stress.numpy()
+            if axial:
+                weighted = stresses.reshape(element_count, quadrature_count, 3, 3)
+                trace = np.trace(weighted, axis1=2, axis2=3)
+                norm = np.sum(weighted**2, axis=(2, 3))
+                energy = trace**2 / (9 * moduli[:, :1]) + (norm - trace**2 / 3) / (
+                    2 * moduli[:, 1:]
+                )
+                derivative = np.sum(energy / weight.numpy(), axis=1)
+            average_stress = stresses.sum(axis=0)
             cols_out.append([average_stress[r, k] for r, k in _IJ])
-        return np.array(cols_out, dtype=np.float64).T
+        return np.array(cols_out, dtype=np.float64).T, derivative
 
 
 def periodic_rve_solve(
