@@ -69,11 +69,12 @@ def periodic_mapping(mesh: Mesh) -> tuple[np.ndarray, int]:
     unique, node_ids, counts = np.unique(
         np.round(folded, 12), axis=0, return_inverse=True, return_counts=True
     )
-    if not np.array_equal(
-        counts, 2 ** np.sum(unique == 0.0, axis=1)
-    ) or not np.array_equal(unique[0], [0.0, 0.0, 0.0]):
+    if not np.array_equal(counts, 2 ** np.sum(unique == 0.0, axis=1)) or not len(
+        unique
+    ):
         msg = "opposite faces must match on [0, 1]^3"
         raise ValueError(msg)
+    # Node zero fixes translation. A porous cell need not contain the origin.
     return node_ids.ravel()[mesh.elements].astype(np.int32), len(unique)
 
 
@@ -644,27 +645,49 @@ def periodic_effective_stiffness(
                 inputs=[cells, grad, weight, mat_d, zero, macro, rhs, point_stress],
             )
             solution.zero_()
-            cg_result = cg(
-                stiffness,
-                rhs,
-                solution,
-                M=preconditioner_op,
-                tol=1e-11,
-                maxiter=max(1000, 4 * n_per),
-                check_every=10,
-            )
-            _, residual_error, target = cast("tuple[int, float, float]", cg_result)
-            if not np.isfinite(residual_error) or residual_error > max(target, 1e-8):
-                msg = f"periodic linear CG failed: {residual_error} > {target}"
-                raise RuntimeError(msg)
-            rhs.zero_()
-            wp.launch(
-                _per_response_iso,
-                (element_count, quadrature_count),
-                inputs=[cells, grad, weight, mat_d, solution, macro, rhs, point_stress],
-            )
-            if float(np.linalg.norm(rhs.numpy())) > _FORCE_TOLERANCE:
-                msg = "unbalanced periodic linear forces"
+            # A unit strain with stiff phases can meet relative CG convergence
+            # before the absolute force check. Correct the true residual once.
+            for attempt in range(2):
+                update = wp.zeros_like(solution) if attempt else solution
+                cg_result = cg(
+                    stiffness,
+                    rhs,
+                    update,
+                    M=preconditioner_op,
+                    tol=1e-11,
+                    maxiter=max(1000, 4 * n_per),
+                    check_every=10,
+                )
+                _, residual_error, target = cast("tuple[int, float, float]", cg_result)
+                if not np.isfinite(residual_error) or residual_error > max(
+                    target, 1e-8
+                ):
+                    msg = f"periodic linear CG failed: {residual_error} > {target}"
+                    raise RuntimeError(msg)
+                if attempt:
+                    wp.launch(
+                        _per_add_du, n_per, inputs=[solution, update, Float64(1.0)]
+                    )
+                rhs.zero_()
+                wp.launch(
+                    _per_response_iso,
+                    (element_count, quadrature_count),
+                    inputs=[
+                        cells,
+                        grad,
+                        weight,
+                        mat_d,
+                        solution,
+                        macro,
+                        rhs,
+                        point_stress,
+                    ],
+                )
+                imbalance = float(np.linalg.norm(rhs.numpy()))
+                if imbalance <= _FORCE_TOLERANCE:
+                    break
+            else:
+                msg = f"unbalanced periodic linear forces {imbalance}"
                 raise RuntimeError(msg)
             average_stress = point_stress.numpy().sum(axis=0)
             cols_out.append([average_stress[r, k] for r, k in _IJ])
