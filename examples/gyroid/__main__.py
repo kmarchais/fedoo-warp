@@ -5,12 +5,14 @@ import logging
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
+from time import perf_counter
 
 import fedoo as fd
 import numpy as np
 
 from examples import multiload, periodic_topology
 from examples.flow_design import improve
+from examples.gyroid.compare import DATA
 from examples.loaded_design import Measurement, Study
 from examples.mesh_jobs import mesh_pool
 from examples.pore_assembly import WarpPores
@@ -24,29 +26,44 @@ def optimize(
     steps: int = 2,
     *,
     full_space: bool = False,
+    large: bool = False,
     pool: ProcessPoolExecutor | None = None,
 ) -> None:
     """Rebuild the reference and the connected starting geometry from scratch."""
     fd.ModelingSpace("3D")
-    cells = 24
-    reference = multiload.remesh(
-        periodic_topology.initial(), cells, 0.39, multiload.WITH_SHEAR
-    )
+    if large:
+        cells, verify_cells, fluid_cells = 32, 36, 24
+        # Refine the same physical cell without changing its level-set offset.
+        with np.load(DATA / "reference.npz") as seed:
+            sheet = periodic_topology.mesh_field(seed["field"], cells)
+        reference = multiload.evaluate(sheet, multiload.WITH_SHEAR)
+    else:
+        cells, verify_cells, fluid_cells = 24, 28, 16
+        reference = multiload.remesh(
+            periodic_topology.initial(), cells, 0.39, multiload.WITH_SHEAR
+        )
     study = Study(
         reference,
         cells,
-        fluid_cells=16,
-        verify_cells=28,
+        fluid_cells=fluid_cells,
+        verify_cells=verify_cells,
         solve=WarpMinres(),
         pore_model=WarpPores,
-        retain_fields=steps > 0,
+        retain_fields=steps > 0 or large,
         mesh_pool=pool,
     )
-    with np.load(Path(__file__).with_name("data") / "start.npz") as seed:
-        start = study.measure(seed["field"])
+    with np.load(DATA / "start.npz") as seed:
+        field = seed["field"]
+    started = perf_counter()
+    start = study.measure(field)
     if start is None:
         msg = "The starting sheet failed a geometry or stiffness check"
         raise ValueError(msg)
+    LOGGER.info(
+        "Starting cell including meshing   %.3f s   %d solid tetrahedra",
+        perf_counter() - started,
+        start.sheet.mesh.n_elements,
+    )
 
     def save(index: int, result: Measurement) -> None:
         trial = result.trial
@@ -72,6 +89,11 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=2, help="Maximum accepted moves")
     parser.add_argument("--output", type=Path, default=Path("gyroid-results"))
     parser.add_argument(
+        "--large",
+        action="store_true",
+        help="Refine the saved reference and start on 32/36 solid and 24 fluid grids",
+    )
+    parser.add_argument(
         "--full-space",
         action="store_true",
         help="Search all spline controls with a predicted stiffness reserve",
@@ -86,4 +108,10 @@ if __name__ == "__main__":
         parser.error("Use a nonnegative step count and a new output directory")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     with mesh_pool() if args.parallel_mesh else nullcontext() as workers:
-        optimize(args.output, args.steps, full_space=args.full_space, pool=workers)
+        optimize(
+            args.output,
+            args.steps,
+            full_space=args.full_space,
+            large=args.large,
+            pool=workers,
+        )
