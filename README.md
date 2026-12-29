@@ -275,3 +275,34 @@ The optional VTU stores the optimized coordinates. Subtract the point field
 `shape_change_mm` to reconstruct the initial mesh. The point field
 `reaction_gradient_N_per_mm` holds the final raw gradient before projection.
 The cell field `volume_ratio` gives final divided by initial element volume.
+
+## Resident nonlinear adjoint
+
+Use the plasticity dependencies above and install this checkout with
+`uv pip install .` so the Newton engine includes the FP64 adjoint solve.
+
+```sh
+uv run --no-project python -m examples.resident_shape --cells 20 --order 3 --iterations 3 --output optimized.vtu
+uv run --no-project python -m benchmarks.adjoint --cells 10 16 20
+```
+
+[Resident J2](examples/resident_adjoint.py) keeps each accepted displacement,
+incoming material state and packed tangent on the GPU. The backward pass
+replays one increment at a time. Its linear solves use FP64 even when Newton
+uses mixed precision. Memory for checkpoints grows with the number of load
+increments. The host still controls the loop, reads reactions and assembles
+the final coordinate gradient from edge derivatives.
+
+[Shape ascent](examples/resident_shape.py) moves nodes in three directions.
+Order 3 supplies 27 sine fields per axis. The first projection removes the
+volume derivative. Each trial then corrects the actual volume, holds the
+six box faces fixed and checks every tetrahedron before solving. The first
+direction is checked with two perturbed nonlinear load histories.
+
+[Comparison](benchmarks/adjoint.py) times setup, three compression increments
+and the backward pass, excluding mesh generation and compilation. It compares
+the original NumPy/SciPy assembly with Warp CG against resident FP64 and
+mixed Newton. The original also checks its replay fields at each step.
+Errors use the peak absolute difference divided by the peak reference
+magnitude for each returned quantity. A yield transition can change the
+active set during a finite-difference check.
