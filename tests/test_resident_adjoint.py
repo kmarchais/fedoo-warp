@@ -64,3 +64,28 @@ def test_invalid_weights() -> None:
     fd.ModelingSpace("3D")
     with pytest.raises(ValueError, match="reaction weight"):
         solve(cube(), np.array([0.001, 0.002]), 200.0, np.ones(1))
+
+
+@pytest.mark.parametrize(("law", "parameter"), [("NEOHC", 27000.0), ("EPCHA", 200.0)])
+def test_material_and_shape(law: str, parameter: float) -> None:
+    fd.ModelingSpace("3D")
+    mesh = cube()
+    depths = np.array([0.002, 0.005, 0.008, -0.004]) * (10 if law == "NEOHC" else 1)
+    weights = np.array([0.0, 0.2, 0.0, 1.0])
+    _, derivative, gradient = solve(mesh, depths, parameter, weights, law=law)
+    motion = np.zeros_like(mesh.nodes)
+    motion[:, 0] = mesh.nodes[:, 0] * (1 + mesh.nodes[:, 2])
+
+    def reaction(step: float, change: float) -> float:
+        moved = fd.Mesh(mesh.nodes + step * motion, np.asarray(mesh.elements), "tet4")
+        return float(
+            weights @ solve(moved, depths, parameter + change, None, law=law)[0]
+        )
+
+    delta = 1.0e-5
+    for actual, x, y in [
+        (derivative, 0.0, delta * parameter),
+        (np.sum(gradient * motion), delta, 0.0),
+    ]:
+        expected = (reaction(x, y) - reaction(-x, -y)) / (2 * (x + y))
+        np.testing.assert_allclose(actual, expected, rtol=1.0e-4, atol=1.0e-7)

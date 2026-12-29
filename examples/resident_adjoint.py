@@ -1,4 +1,4 @@
-"""Discrete J2 adjoint using the plugin's resident Tet4 Newton engine."""
+"""Discrete nonlinear adjoint using the plugin's resident Tet4 Newton engine."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -7,7 +7,9 @@ import fedoo as fd
 import numpy as np
 import warp as wp
 
+from examples.material_replay import backstrain, epcha, neohc
 from examples.nonlinear_adjoint import (
+    BULK,
     HARDENING,
     POISSON,
     YOUNG,
@@ -82,19 +84,28 @@ def accumulate(total: TensorArray, change: TensorArray) -> None:
     total[i] += change[i]
 
 
+@kernel
+def add_solution(total: VectorArray, change: VectorArray) -> None:
+    """Accumulate preconditioned corrections to the transpose solve."""
+    i = wp.tid()
+    total[i] += change[i]
+
+
 @dataclass
 class Snapshot:
     """Committed history at entry and converged displacement and tangent."""
 
     displacement: wp.array[Any]
-    initial: wp.array[Any]
+    initial: wp.array[Any] | None
     tangent: wp.array[Any]
 
 
 class Resident:
     """One prescribed-load history per instance, on the current CUDA device."""
 
-    def __init__(self, mesh: fd.Mesh, strength: float, *, mixed: bool = False) -> None:
+    def __init__(
+        self, mesh: fd.Mesh, strength: float, *, law: str = "EPICP", mixed: bool = False
+    ) -> None:
         if mesh.elm_type != "tet4" or mesh.nodes.shape[1] != DIMENSION:
             msg = "The resident adjoint needs a 3D Tet4 mesh"
             raise ValueError(msg)
@@ -104,12 +115,36 @@ class Resident:
         self.fixed = np.tile(top | np.isclose(z, z.min()), 3)
         self.load = np.zeros_like(mesh.nodes, dtype=np.float64)
         self.load[top, 2] = -1.0
+        self.history_types: tuple[type, ...] = (Matrix, Real)
+        self.replay = replay
+        props = np.array([YOUNG, POISSON, 0.0, strength, HARDENING, 1.0])
+        if law == "EPCHA":
+            self.history_types = (Matrix, Real, Matrix, Matrix)
+            self.replay = epcha
+            props = np.array([
+                YOUNG,
+                POISSON,
+                0.0,
+                strength,
+                100.0,
+                10.0,
+                5000.0,
+                50.0,
+                2000.0,
+                20.0,
+            ])
+        elif law == "NEOHC":
+            self.history_types = ()
+            self.replay = neohc
+            props = np.array([strength, BULK])
+        elif law != "EPICP":
+            raise ValueError(law)
         self.engine = WarpSolidEngine(
             mesh.nodes,
             self.cells,
             "tet4",
-            "EPICP",
-            np.array([YOUNG, POISSON, 0.0, strength, HARDENING, 1.0]),
+            law,
+            props,
             mixed_precision=mixed,
         )
         self.shape = wp.array(
@@ -136,8 +171,8 @@ class Resident:
             self.steps.append(
                 Snapshot(
                     wp.clone(engine.trial_u, requires_grad=True),
-                    wp.clone(engine.old_state),
-                    wp.clone(engine.tang21),
+                    wp.clone(engine.old_state) if self.history_types else None,
+                    wp.clone(engine.tang21 if self.history_types else engine.tang81),
                 )
             )
         engine.commit()
@@ -148,18 +183,14 @@ class Resident:
         engine = self.engine
         total = wp.zeros_like(self.shape, requires_grad=False)
         derivative = 0.0
-        carry = [wp.zeros(engine.n_elem, dtype=t) for t in (Matrix, Real)]
+        carry = [wp.zeros(engine.n_elem, dtype=t) for t in self.history_types]
         for step, weight in zip(reversed(self.steps), reversed(weights), strict=True):
+            # A fresh tape has no registered gradients to clear on its first pass.
+            self.shape.grad.zero_()
+            self.strength.grad.zero_()
+            step.displacement.grad.zero_()
             local = Local(self, step)
-            local.reverse(float(weight), carry)
-            wp.launch(
-                restrict,
-                engine.n_nodes,
-                inputs=[step.displacement.grad, engine.free, engine.rhs],
-            )
-            # EPICP has a symmetric consistent tangent. Reuse its Newton assembly.
-            engine.solve_epicp_adjoint(step.tangent)
-            local.reverse(float(weight), carry, correct=True)
+            local.solve_transpose(step, float(weight), carry)
             wp.launch(accumulate, engine.n_elem, inputs=[total, self.shape.grad])
             derivative += float(self.strength.grad.numpy()[0])
             carry = [wp.clone(field.grad) for field in local.history]
@@ -176,13 +207,20 @@ class Local:
         count = self.engine.n_elem
         self.load = wp.array(model.load, dtype=Vector)
         self.history = [
-            wp.empty(count, dtype=t, requires_grad=True) for t in (Matrix, Real)
+            wp.empty(count, dtype=t, requires_grad=True) for t in model.history_types
         ]
-        wp.launch(unpack, count, inputs=[step.initial], outputs=self.history)
+        if step.initial is not None:
+            wp.launch(unpack, count, inputs=[step.initial], outputs=self.history[:2])
+            for start, field in zip((8, 14), self.history[2:], strict=False):
+                wp.launch(
+                    backstrain, count, inputs=[step.initial, start], outputs=[field]
+                )
         motion = wp.empty_like(model.shape, requires_grad=True)
         self.outputs = [
-            wp.empty(count, dtype=t, requires_grad=True) for t in (Matrix, Matrix, Real)
+            wp.empty(count, dtype=t, requires_grad=True)
+            for t in (Matrix, *model.history_types)
         ]
+        flags = [wp.zeros(1, dtype=wp.int32)] if model.replay is epcha else []
         with wp.Tape() as self.tape:
             wp.launch(
                 gather,
@@ -191,20 +229,50 @@ class Local:
                 outputs=[motion],
             )
             wp.launch(
-                replay,
+                model.replay,
                 count,
                 inputs=[model.shape, motion, model.strength, *self.history],
-                outputs=self.outputs,
+                outputs=[*self.outputs, *flags],
             )
+        if flags and flags[0].numpy()[0]:
+            msg = "Chaboche replay exceeded its static iteration budget"
+            raise RuntimeError(msg)
+
+    def solve_transpose(
+        self, step: Snapshot, weight: float, carry: list[wp.array[Any]]
+    ) -> None:
+        """Use tape products for the exact nonsymmetric Chaboche transpose."""
+        engine = self.engine
+        estimate = wp.zeros_like(self.load)
+        self.reverse(weight, carry, estimate)
+        scale = 0.0
+        for iteration in range(12):
+            wp.launch(
+                restrict,
+                engine.n_nodes,
+                inputs=[step.displacement.grad, engine.free, engine.rhs],
+            )
+            if engine.law_name == "EPCHA":
+                norm = float(np.linalg.norm(engine.rhs.numpy()))
+                if iteration == 0:
+                    scale = norm
+                if norm <= 1.0e-9 * scale:
+                    return
+            engine.solve_adjoint_correction(step.tangent)
+            wp.launch(add_solution, engine.n_nodes, inputs=[estimate, engine.du])
+            self.reverse(weight, carry, estimate)
+            if engine.law_name != "EPCHA":
+                return
+        msg = "Chaboche transpose iteration did not converge"
+        raise RuntimeError(msg)
 
     def reverse(
-        self, weight: float, carry: list[wp.array[Any]], *, correct: bool = False
+        self, weight: float, carry: list[wp.array[Any]], correction: wp.array[Any]
     ) -> None:
         """Seed the force with the direct load weight minus the equilibrium adjoint."""
         self.tape.zero()
         engine = self.engine
         seed = wp.empty_like(self.load)
-        correction = engine.du if correct else wp.zeros_like(self.load)
         wp.launch(
             seed_force,
             engine.n_nodes,
@@ -216,15 +284,16 @@ class Local:
         self.tape.backward(grads=dict(zip(self.outputs, [force, *carry], strict=True)))
 
 
-def solve(
+def solve(  # ruff: ignore[too-many-parameters] - Keep material and precision keyword-only.
     mesh: fd.Mesh,
     depths: np.ndarray,
     strength: float,
     weights: np.ndarray | None,
     *,
+    law: str = "EPICP",
     mixed: bool = False,
 ) -> tuple[np.ndarray, float, np.ndarray]:
-    """Return all reactions and optional yield and shape derivatives."""
+    """Return reactions and derivatives w.r.t. yield (NEOHC shear) and coordinates."""
     if depths.ndim != 1 or not depths.size or not np.isfinite(depths).all():
         msg = "Expected a finite nonempty vector of prescribed depths"
         raise ValueError(msg)
@@ -234,10 +303,10 @@ def solve(
         msg = "Provide one finite reaction weight per load step"
         raise ValueError(msg)
     if not np.isfinite(strength) or strength <= 0:
-        msg = "Yield strength must be positive and finite"
+        msg = "Material parameter must be positive and finite"
         raise ValueError(msg)
     with wp.ScopedDevice("cuda:0"):
-        model = Resident(mesh, strength, mixed=mixed)
+        model = Resident(mesh, strength, law=law, mixed=mixed)
         reactions = np.array([
             model.advance(depth, save=weights is not None) for depth in depths
         ])

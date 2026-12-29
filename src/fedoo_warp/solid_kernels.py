@@ -1630,9 +1630,19 @@ class WarpSolidEngine:
         if self.elm_type != "tet4" or self.law_name != "EPICP":
             msg = "The symmetric adjoint requires Tet4 EPICP"
             raise ValueError(msg)
+        self.solve_adjoint_correction(tangent)
+
+    def solve_adjoint_correction(self, tangent: wp.array[Any]) -> None:
+        """Apply the FP64 Tet4 Newton inverse, a preconditioner for EPCHA."""
+        if self.elm_type != "tet4" or self.law_name not in {"EPICP", "EPCHA", "NEOHC"}:
+            raise ValueError(self.law_name)
         with wp.ScopedDevice(self.device):
             self._assemble_and_solve_tangent(
-                tangent, is_sym21=True, rtol=1e-11, abs_tol=0.0, full_precision=True
+                tangent,
+                is_sym21=self.law_name != "NEOHC",
+                rtol=1e-11,
+                abs_tol=0.0,
+                full_precision=True,
             )
 
     def _assemble_and_solve_tangent(
