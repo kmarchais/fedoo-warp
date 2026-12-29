@@ -105,7 +105,9 @@ def test_plastic_history_pullback() -> None:
     seed = np.random.default_rng(42).normal(size=path.shape)
     with pytest.raises(ValueError, match="sensitivity objective"):
         periodic_rve_solve(mesh, *args, replay_fluctuations=path)
-    result = periodic_rve_solve(mesh, *args, fluctuation_seed=seed)
+    result = periodic_rve_solve(
+        mesh, *args, fluctuation_seed=seed, multigrid="auxiliary"
+    )
     replay = periodic_rve_solve(
         mesh, *args, fluctuation_seed=seed, replay_fluctuations=path
     )

@@ -11,10 +11,13 @@ from warp.optim.linear import LinearOperator, preconditioner
 from ._typing import kernel
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     # Warp generates concrete BSR structures and indexed array types at runtime.
-    BsrMatrix = Indices = Blocks = Entries = Vectors = Any
+    BsrMatrix = GridIndices = Indices = Blocks = Entries = Vectors = Any
 else:
     Indices = wp.array[wp.int32]
+    GridIndices = wp.array2d[wp.int32]
     Blocks = wp.array[wp.mat33d]
     Entries = wp.array2d[wp.float64]
     Vectors = wp.array[wp.vec3d]
@@ -71,8 +74,92 @@ def _multiply(  # ruff: ignore[too-many-parameters, too-many-positional-paramete
     result[row] = total
 
 
+@kernel
+def _restrict(
+    residual: Vectors, indices: GridIndices, weights: Entries, forces: Vectors
+) -> None:
+    node = wp.tid()
+    for corner in range(8):
+        wp.atomic_add(
+            forces, indices[corner, node], residual[node] * weights[corner, node]
+        )
+
+
+@kernel
+def _prolong(
+    coarse: Vectors,
+    indices: GridIndices,
+    weights: Entries,
+    result: Vectors,
+    scale: wp.float64,
+) -> None:
+    node = wp.tid()
+    value = wp.vec3d()
+    for corner in range(8):
+        value += coarse[indices[corner, node]] * weights[corner, node]
+    result[node] += value * scale
+
+
+class AuxiliaryGrid:
+    r"""Add a periodic grid correction to block Jacobi on an irregular mesh.
+
+    The same trilinear weights restrict forces and interpolate displacement.
+    Translating the grid puts the pinned node exactly at the BPX origin.
+    The correction :math:`P B P^T` therefore preserves the pin and is
+    symmetric positive semidefinite. Only the preconditioner sees this grid.
+    """
+
+    def __init__(
+        self, nodes: np.ndarray, shear: float, bpx: Callable[[int], LinearOperator]
+    ) -> None:
+        # Roughly one coarse node per eight mesh nodes, on a dyadic grid.
+        side = 2 ** max(2, round(np.log2(len(nodes)) / 3) - 1)
+        points = (nodes - nodes[0]) * side
+        lower = np.floor(points).astype(int)
+        delta = points - lower
+        corners = np.indices((2, 2, 2)).reshape(3, 8).T[:, None, :]
+        weights = np.where(corners, delta, 1 - delta).prod(axis=2)
+        indices = np.ravel_multi_index(
+            np.moveaxis((lower + corners) % side, 2, 0), (side,) * 3
+        )
+        self.indices = wp.array(indices, dtype=wp.int32)
+        self.weights = wp.array(weights, dtype=wp.float64)
+        self.forces = wp.empty(side**3, dtype=wp.vec3d)
+        self.correction = wp.empty_like(self.forces)
+        self.grid = bpx(side)
+        # BPX supplies the level weights. Scale its compliance by shear stiffness.
+        self.scale = wp.float64(1.0 / (3.0 * shear))
+
+    def combine(self, local: LinearOperator) -> LinearOperator:
+        """Reuse grid transfers as the local tangent changes during Newton."""
+
+        def apply(
+            x: wp.array[Any],
+            y: wp.array[Any],
+            z: wp.array[Any],
+            alpha: float,
+            beta: float,
+        ) -> None:
+            if alpha != 1 or beta != 0:
+                msg = "Only PCG preconditioning is supported"
+                raise ValueError(msg)
+            local.matvec(x, y, z, alpha=alpha, beta=beta)
+            self.forces.zero_()
+            wp.launch(
+                _restrict, x.size, inputs=[x, self.indices, self.weights, self.forces]
+            )
+            self.grid.matvec(self.forces, self.correction, self.correction, 1.0, 0.0)
+            wp.launch(
+                _prolong,
+                x.size,
+                inputs=[self.correction, self.indices, self.weights, z, self.scale],
+            )
+
+        return LinearOperator(local.shape, local.dtype, local.device, apply)
+
+
 def periodic_system(
-    matrix: BsrMatrix, multigrid: LinearOperator | None
+    matrix: BsrMatrix, multigrid: LinearOperator | AuxiliaryGrid | None
 ) -> tuple[BsrMatrix | LinearOperator, LinearOperator]:
     """Pack compact 3x3 rows for repeated CUDA products under the active device.
 
@@ -80,6 +167,9 @@ def periodic_system(
     block component from consecutive addresses. Bound padding on irregular
     meshes and keep Warp's standard path for short or multigrid solves.
     """
+    if isinstance(multigrid, AuxiliaryGrid):
+        operator, local = periodic_system(matrix, None)
+        return operator, multigrid.combine(local)
     if multigrid is not None:
         return matrix, multigrid
     rows = matrix.nrow

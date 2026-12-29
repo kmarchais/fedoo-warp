@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import warp as wp
@@ -17,7 +17,7 @@ from simcoon_warp.viscoelastic import (
 from warp.optim.linear import LinearOperator, cg, preconditioner
 from warp.sparse import bsr_from_triplets
 
-from ._periodic_cg import periodic_system
+from ._periodic_cg import AuxiliaryGrid, periodic_system
 from ._typing import kernel
 from .solid_kernels import (
     IDENTITY,
@@ -57,6 +57,11 @@ _FORCE_TOLERANCE = 1e-8
 
 def periodic_mapping(mesh: Mesh) -> tuple[np.ndarray, int]:
     """Pair matching nodes on opposite faces of the unit cube."""
+    cells, nodes = _periodic_nodes(mesh)
+    return cells, len(nodes)
+
+
+def _periodic_nodes(mesh: Mesh) -> tuple[np.ndarray, np.ndarray]:
     coordinates = np.asarray(mesh.nodes, dtype=np.float64)
     if not np.isfinite(coordinates).all() or np.any(
         (coordinates < -_FACE_TOLERANCE) | (coordinates > 1.0 + _FACE_TOLERANCE)
@@ -76,7 +81,7 @@ def periodic_mapping(mesh: Mesh) -> tuple[np.ndarray, int]:
         msg = "opposite faces must match on [0, 1]^3"
         raise ValueError(msg)
     # Node zero fixes translation. A porous cell need not contain the origin.
-    return node_ids.ravel()[mesh.elements].astype(np.int32), len(unique)
+    return node_ids.ravel()[mesh.elements].astype(np.int32), unique
 
 
 @kernel
@@ -586,7 +591,7 @@ def periodic_effective_stiffness(
     material: np.ndarray,
     *,
     device: str = "cuda:0",
-    multigrid: bool = False,
+    multigrid: bool | Literal["auxiliary"] = False,
 ) -> np.ndarray:
     """Compute the effective 6 x 6 stiffness of a periodic unit cell.
 
@@ -599,8 +604,9 @@ def periodic_effective_stiffness(
         Bulk and shear moduli per element.
     device : str
         Warp device for assembly and solves.
-    multigrid : bool
-        Use periodic BPX on a nested grid.
+    multigrid : bool or "auxiliary"
+        True uses BPX on a nested lattice. "auxiliary" interpolates a BPX
+        correction onto arbitrary periodic nodes and adds local relaxation.
 
     """
     columns, _ = _elastic_response(mesh, material, device=device, multigrid=multigrid)
@@ -612,7 +618,7 @@ def periodic_elastic_fields(
     material: np.ndarray,
     *,
     device: str = "cuda:0",
-    multigrid: bool = False,
+    multigrid: bool | Literal["auxiliary"] = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return stiffness and six nodal fluctuation fields in periodic node order.
 
@@ -645,11 +651,12 @@ def _elastic_response(
     material: np.ndarray,
     *,
     device: str,
-    multigrid: bool,
+    multigrid: bool | Literal["auxiliary"],
     axial: bool = False,
     fields: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    c_per, n_per = periodic_mapping(mesh)
+    c_per, nodes = _periodic_nodes(mesh)
+    n_per = len(nodes)
     moduli = np.ascontiguousarray(material, dtype=np.float64)
     if moduli.shape != (len(c_per), 2) or not np.all(
         np.isfinite(moduli) & (moduli > 0.0)
@@ -673,12 +680,12 @@ def _elastic_response(
             inputs=[cells, grad, weight, mat_d, rows, cols, blocks],
         )
         stiffness = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
-        operator, preconditioner_op = periodic_system(
-            stiffness,
-            _make_periodic_preconditioner(mesh, n_per, stiffness, multigrid=True)
-            if multigrid
-            else None,
-        )
+        grid = None
+        if multigrid == "auxiliary":
+            grid = AuxiliaryGrid(nodes, float(moduli[:, 1].mean()), periodic_bpx)
+        elif multigrid:
+            grid = _make_periodic_preconditioner(mesh, n_per, stiffness, multigrid=True)
+        operator, preconditioner_op = periodic_system(stiffness, grid)
         rhs = wp.zeros(n_per, dtype=Vector3D)
         solution = wp.zeros(n_per, dtype=Vector3D)
         zero = wp.zeros(n_per, dtype=Vector3D)
@@ -766,7 +773,7 @@ def periodic_rve_solve(
     dt: float | None = None,
     tol_nr: float = 1e-8,
     max_subiter: int = 25,
-    multigrid: bool = False,
+    multigrid: bool | Literal["auxiliary"] = False,
     device: str = "cuda:0",
     axial_sensitivity: bool = False,
     sensitivity_axis: int = 2,
@@ -806,8 +813,9 @@ def periodic_rve_solve(
         Newton convergence tolerance.
     max_subiter : int
         Maximum Newton corrections per increment.
-    multigrid : bool
-        Use the periodic BPX preconditioner.
+    multigrid : bool or "auxiliary"
+        True uses BPX on a nested lattice. For EPICP, "auxiliary" adds
+        a regular-grid correction on arbitrary periodic meshes.
     device : str
         Warp device for assembly and solves.
     macro_history : np.ndarray, shape (n_steps, 3, 3)
@@ -854,7 +862,11 @@ def periodic_rve_solve(
     if replay_fluctuations is not None and not differentiate:
         msg = "A replay requires a periodic sensitivity objective"
         raise ValueError(msg)
-    c_per, n_per = periodic_mapping(mesh)
+    if multigrid == "auxiliary" and law_name != "EPICP":
+        msg = "Auxiliary grid preconditioning requires EPICP"
+        raise ValueError(msg)
+    c_per, nodes = _periodic_nodes(mesh)
+    n_per = len(nodes)
     phase_ids = np.ascontiguousarray(phases, dtype=np.int32)
     props_arr = np.ascontiguousarray(phase_props, dtype=np.float64)
     if props_arr.ndim == 1:
@@ -964,7 +976,7 @@ def periodic_rve_solve(
             )
             stiffness = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
             preconditioner_op = _make_periodic_preconditioner(
-                mesh, n_per, stiffness, multigrid=multigrid
+                mesh, n_per, stiffness, multigrid=bool(multigrid)
             )
             ev_old = wp.zeros((n_gp, branch_count), dtype=Tensor3D)
             ev_new = wp.zeros((n_gp, branch_count), dtype=Tensor3D)
@@ -1078,11 +1090,12 @@ def periodic_rve_solve(
         old_state = wp.zeros((n_state, n_gp), dtype=Float64)
         trial_state = wp.zeros((n_state, n_gp), dtype=Float64)
 
-        pre_mg = (
-            _make_periodic_preconditioner(mesh, n_per, None, multigrid=True)
-            if multigrid
-            else None
-        )
+        pre_mg = None
+        if multigrid == "auxiliary":
+            shear = props_arr[:, 0] / (2 * (1 + props_arr[:, 1]))
+            pre_mg = AuxiliaryGrid(nodes, float(shear.mean()), periodic_bpx)
+        elif multigrid:
+            pre_mg = _make_periodic_preconditioner(mesh, n_per, None, multigrid=True)
 
         for step, h_bar in enumerate(strain_history):
             macro = Tensor3D(*h_bar.ravel())
@@ -1204,7 +1217,7 @@ def periodic_rve_solve(
                     ],
                 )
                 stiffness = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
-                if law_name == "EPICP":
+                if law_name == "EPICP" or isinstance(pre_mg, AuxiliaryGrid):
                     operator, preconditioner_op = periodic_system(stiffness, pre_mg)
                 else:
                     operator = stiffness
@@ -1296,7 +1309,7 @@ def _reverse_epicp(
     rows: IndexArray,
     cols: IndexArray,
     blocks: TensorArray,
-    multigrid: LinearOperator | None,
+    multigrid: LinearOperator | AuxiliaryGrid | None,
     fluctuation_seed: np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Replay converged returns, with one implicit equilibrium adjoint per step."""

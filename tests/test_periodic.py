@@ -60,8 +60,10 @@ def test_periodic_linear_laminate_matches_analytical(side: int) -> None:
 
     c_cg = fw.periodic_effective_stiffness(mesh, mat, multigrid=False)
     c_mg = fw.periodic_effective_stiffness(mesh, mat, multigrid=True)
+    c_aux = fw.periodic_effective_stiffness(mesh, mat, multigrid="auxiliary")
     np.testing.assert_allclose(c_cg, c_exact, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(c_mg, c_exact, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(c_aux, c_exact, rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.parametrize("law_name", ["NEOHC", "EPCHA", "PRONK_closed"])

@@ -16,7 +16,7 @@ from examples import design as rules
 from examples.gyroid_shape import DEPTHS
 from examples.level_set import Sheet
 from examples.nonlinear_adjoint import BULK, SHEAR, Real
-from examples.nucleation import DIAMETER, PROPERTIES, screen
+from examples.nucleation import DIAMETER, PROPERTIES, grid_for, screen
 from examples.periodic_topology import AXES, SIZE, fit, initial, project_gradients
 from fedoo_warp.periodic import (
     periodic_elastic_fields,
@@ -73,6 +73,7 @@ def load_path(  # ruff: ignore[too-many-parameters] - Mirror the solver's keywor
         PROPERTIES,
         np.zeros(mesh.n_elements, dtype=np.int32),
         history,
+        multigrid=grid_for(mesh),
         axial_sensitivity=sensitivity,
         sensitivity_axis=axis,
         record_fluctuations=record,
@@ -202,7 +203,7 @@ class ElasticFields:
 
     def __init__(self, mesh: fd.Mesh) -> None:
         self.tensor, self.fields = periodic_elastic_fields(
-            mesh, np.tile([BULK, SHEAR], (mesh.n_elements, 1))
+            mesh, np.tile([BULK, SHEAR], (mesh.n_elements, 1)), multigrid=grid_for(mesh)
         )
         np.testing.assert_allclose(self.tensor, self.tensor.T, atol=1.0e-5, rtol=1.0e-8)
         np.linalg.cholesky(self.tensor)

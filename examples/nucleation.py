@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
+from typing import Literal
 
 import fedoo as fd
 import numpy as np
@@ -24,12 +25,18 @@ from fedoo_warp.periodic import (
 LOGGER = logging.getLogger(__name__)
 DIAMETER = 0.06
 PROPERTIES = np.array([YOUNG, POISSON, 0.0, STRENGTH, HARDENING, 1.0])
+GRID_MIN_NODES = 4096
+
+
+def grid_for(mesh: fd.Mesh) -> Literal["auxiliary", False]:
+    """Keep local preconditioning for small cells."""
+    return "auxiliary" if mesh.n_nodes >= GRID_MIN_NODES else False
 
 
 def stiffness(mesh: fd.Mesh) -> np.ndarray:
     """Return all six engineering-strain columns, in MPa."""
     matrix = periodic_effective_stiffness(
-        mesh, np.tile([BULK, SHEAR], (mesh.n_elements, 1))
+        mesh, np.tile([BULK, SHEAR], (mesh.n_elements, 1)), multigrid=grid_for(mesh)
     )
     np.testing.assert_allclose(matrix, matrix.T, atol=1.0e-5, rtol=1.0e-8)
     np.linalg.cholesky(matrix)
@@ -77,6 +84,7 @@ def solve(sheet: Sheet) -> Cell:
         PROPERTIES,
         np.zeros(sheet.mesh.n_elements, dtype=np.int32),
         history,
+        multigrid=grid_for(sheet.mesh),
     )
     return Cell(sheet, result["macro_stress"], result["fluctuation"].T)
 
