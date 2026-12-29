@@ -142,7 +142,7 @@ def surface_velocity(field: np.ndarray, points: np.ndarray) -> np.ndarray:
 
 
 def project_gradients(
-    sheet: Sheet, gradients: np.ndarray
+    sheet: Sheet, gradients: np.ndarray, *, spline_gradients: np.ndarray | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return spline gradients and their smoothed constant-volume directions."""
     nodes = sheet.mesh.nodes
@@ -163,6 +163,8 @@ def project_gradients(
         )
 
     loads = np.stack([project(gradient) for gradient in gradients])
+    if spline_gradients is not None:
+        loads = np.concatenate((loads, spline_gradients))
     constraint = project(volume)
     smooth = gaussian_filter(constraint, 0.65, mode="wrap")
     multiplier = np.sum(loads * smooth, axis=(1, 2, 3), keepdims=True) / np.sum(

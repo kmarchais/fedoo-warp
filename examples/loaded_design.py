@@ -12,6 +12,7 @@ from scipy.sparse.linalg import spsolve
 from examples import multiload as ml
 from examples import periodic_topology as pt
 from examples.design import Transport, Trial, search, strongest_retention
+from examples.flow_design import improve
 from examples.level_set import Sheet
 from examples.nucleation import DIAMETER, screen, stiffness
 from examples.pore_fem import AXES, Pores, Solve, TetGrid
@@ -24,12 +25,7 @@ ENDPOINTS = 2
 
 def mechanics(mesh: fd.Mesh) -> tuple[np.ndarray, np.ndarray]:
     """Measure stresses and accepted periodic fluctuations in physical node order."""
-    ids, _ = ml.periodic_mapping(mesh)
-    labels = np.full(mesh.n_nodes, -1, dtype=int)
-    labels[mesh.elements] = ids
-    if np.any(labels < 0):
-        msg = "Unused solid node"
-        raise ValueError(msg)
+    labels = ml.labels_for(mesh)
     paths = []
     stress = []
     for i in AXES:
@@ -39,10 +35,10 @@ def mechanics(mesh: fd.Mesh) -> tuple[np.ndarray, np.ndarray]:
     return np.stack(stress), np.stack(paths)
 
 
-def pores(field: np.ndarray, n: int) -> Pores:
+def pores(field: np.ndarray, n: int, model: type[Pores] = Pores) -> Pores:
     """Count components after periodic pairing, since cuts can split a channel."""
     mesh = pt.mesh_field(-field, n, expected_components=None).mesh
-    return Pores(TetGrid(mesh.nodes, np.asarray(mesh.elements)))
+    return model(TetGrid(mesh.nodes, np.asarray(mesh.elements)))
 
 
 def track(
@@ -76,6 +72,8 @@ class Measurement:
     closure: np.ndarray
     solid_cells: int
     fluid_cells: int
+    motion: Motion
+    fluctuation: np.ndarray
 
     @property
     def trial(self) -> Trial:
@@ -110,6 +108,7 @@ class Study:
     cells: int
     fluid_cells: int
     solve: Solve = spsolve
+    pore_model: type[Pores] = Pores
 
     def __post_init__(self) -> None:
         if self.reference.protected != ml.WITH_SHEAR:
@@ -127,15 +126,24 @@ class Study:
         tensor = stiffness(sheet.mesh)
         if not self.reference.limits.accepts(sheet.volume, tensor):
             return None
-        fluid = pores(sheet.design, self.fluid_cells)
+        fluid = pores(sheet.design, self.fluid_cells, self.pore_model)
         if fluid.networks != 1:
             msg = "Pore discretization does not resolve the connected network"
             raise ValueError(msg)
         grid = TetGrid(sheet.mesh.nodes, np.asarray(sheet.mesh.elements))
         stress, path = mechanics(sheet.mesh)
-        flow, defects = track(Motion(grid, fluid), path, self.solve)
+        motion = Motion(grid, fluid)
+        flow, defects = track(motion, path, self.solve)
         return Measurement(
-            sheet, tensor, stress, flow, defects, self.cells, self.fluid_cells
+            sheet,
+            tensor,
+            stress,
+            flow,
+            defects,
+            self.cells,
+            self.fluid_cells,
+            motion,
+            path,
         )
 
     def evaluate(self, field: np.ndarray) -> Measurement | None:
@@ -144,8 +152,7 @@ class Study:
         return None if sheet is None else self.measure(sheet)
 
 
-def main() -> None:
-    """Compare fitted candidates and optimize between two stress levels."""
+def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "designs",
@@ -155,19 +162,38 @@ def main() -> None:
     )
     parser.add_argument("--cells", type=int, default=24)
     parser.add_argument("--fluid-cells", type=int, default=16)
-    parser.add_argument(
+    search_mode = parser.add_mutually_exclusive_group()
+    search_mode.add_argument(
         "--steps",
         type=int,
         default=0,
         help="Blend the first two fields around the gyroid compression target",
     )
+    search_mode.add_argument(
+        "--shape-steps",
+        type=int,
+        default=0,
+        help="Optimize all periodic spline coefficients of one fitted design",
+    )
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument(
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument(
+        "--gpu-flow",
+        action="store_true",
+        help="Solve the three pressure gradients together on CUDA",
+    )
+    backend.add_argument(
         "--pardiso", action="store_true", help="Use the optional CPU dependency group"
     )
     args = parser.parse_args()
     if args.steps < 0 or (args.steps and len(args.designs) < ENDPOINTS):
         parser.error("Use two endpoints for a positive number of search steps")
+    if args.shape_steps < 0 or (args.shape_steps and len(args.designs) != 1):
+        parser.error("Use one starting design for a positive number of shape steps")
+    return args
+
+
+def _study(args: argparse.Namespace) -> Study:
     fd.ModelingSpace("3D")
     reference = ml.remesh(pt.initial(), args.cells, 0.39, ml.WITH_SHEAR)
     study = Study(reference, args.cells, args.fluid_cells)
@@ -176,6 +202,20 @@ def main() -> None:
         from pypardiso import spsolve as pardiso  # ruff: ignore[import-outside-top-level]
 
         study.solve = pardiso
+    if args.gpu_flow:
+        # Import CUDA kernels only when the device solver is requested.
+        from examples.pore_gpu import RepeatedPores, WarpMinres  # ruff: ignore[import-outside-top-level]
+
+        study.solve = WarpMinres()
+        study.pore_model = RepeatedPores
+    return study
+
+
+def main() -> None:
+    """Compare fitted candidates or optimize the connected pore geometry."""
+    args = _arguments()
+    study = _study(args)
+    reference = study.reference
     args.output.mkdir(parents=True, exist_ok=True)
     trials = []
 
@@ -197,8 +237,12 @@ def main() -> None:
             sheet = pt.mesh_field(data["field"], args.cells)
         measured = study.measure(sheet)
         if measured is None:
-            parser.error(f"{path} failed the design constraints")
+            msg = f"{path} failed the design constraints"
+            raise ValueError(msg)
         record(measured)
+        if args.shape_steps:
+            for improved in improve(study, measured, args.shape_steps):
+                record(improved)
     if args.steps:
 
         def evaluate(field: np.ndarray) -> Trial | None:

@@ -558,3 +558,28 @@ trials = load_trials(measurement_paths)
 best = strongest_retention(trials, minimum=gyroid_stress)
 print(best.flow.worst, best.flow.capacity)
 ```
+
+### Permeability gradients
+
+```sh
+uv run --no-project python -m examples.loaded_design "$sheet" --output "$results" --shape-steps 1 --gpu-flow
+```
+
+Start from one fitted, connected field such as the reshaped gyroid.
+For each flow direction, the example differentiates the loading state
+with the lowest permeability. It also differentiates the unloaded value
+in the retention ratio. The gradients include the Stokes velocity bubbles,
+wall interpolation, pore mesh motion and the EPICP plastic history.
+
+The local derivatives assume fixed mesh connectivity and an unchanged
+closest wall feature. They apply to the current branch at a tie. The
+optimizer moves the periodic spline coefficients within a box bound,
+refits the volume and solves all 27 combinations on fresh meshes. It
+accepts a step only if both minimum permeability and worst retention
+increase, the weighted stress holds and all existing limits pass.
+Use a finer solid and pore mesh to check small gains.
+
+`--gpu-flow` runs three independent FP64 MINRES recurrences together
+on CUDA. The CPU assembles the moving Stokes matrices, reusing their
+sparsity pattern. The solver checks the residual in the original units
+and checks permeability reciprocity before scoring the design.

@@ -30,8 +30,24 @@ TRANSVERSE = (0, 1)
 WITH_SHEAR = (*TRANSVERSE, 3, 4, 5)
 
 
+def labels_for(mesh: fd.Mesh) -> np.ndarray:
+    """Map physical nodes to their periodic variables."""
+    ids, _ = periodic_mapping(mesh)
+    labels = np.full(mesh.n_nodes, -1, dtype=int)
+    labels[mesh.elements] = ids
+    if np.any(labels < 0):
+        msg = "Unused solid node"
+        raise ValueError(msg)
+    return labels
+
+
 def load_path(
-    mesh: fd.Mesh, axis: int, *, sensitivity: bool = False, record: bool = False
+    mesh: fd.Mesh,
+    axis: int,
+    *,
+    sensitivity: bool = False,
+    record: bool = False,
+    seed: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Start from virgin material and constrain both transverse macro strains."""
     history = np.zeros((len(DEPTHS), 3, 3))
@@ -45,6 +61,7 @@ def load_path(
         axial_sensitivity=sensitivity,
         sensitivity_axis=axis,
         record_fluctuations=record,
+        fluctuation_seed=seed,
     )
 
 

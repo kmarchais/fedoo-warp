@@ -1,0 +1,251 @@
+"""Shape derivatives of permeability along a periodic EPICP load path."""
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+from scipy.optimize import linprog
+from scipy.sparse.linalg import spsolve
+
+from examples import multiload as ml
+from examples import periodic_topology as pt
+from examples.design import Transport, Trial
+from examples.level_set import Sheet
+from examples.pore_fem import Solve, TetGrid
+from examples.pore_gradient import hydraulic_gradient, motion_gradient
+from examples.pore_motion import Motion
+
+if TYPE_CHECKING:
+    from examples import loaded_design as ld
+
+
+@dataclass
+class Surface:
+    """Linearize the periodic zero level set on the active wall vertices."""
+
+    field: np.ndarray
+    grid: TetGrid
+
+    def __post_init__(self) -> None:
+        self.skin = np.unique(self.grid.interface())
+        points = self.grid.nodes[self.skin]
+        self.matrix = pt.transfer(points, len(self.field))
+        self.velocity = pt.surface_velocity(self.field, points)
+
+    def push(self, change: np.ndarray) -> np.ndarray:
+        """Map coefficient changes to nodal shifts for a directional check."""
+        shift = np.zeros_like(self.grid.nodes)
+        shift[self.skin] = self.velocity * (self.matrix @ change.ravel())[:, None]
+        return shift
+
+    def pull(self, gradient: np.ndarray) -> np.ndarray:
+        """Accumulate the physical shape derivative into periodic coefficients."""
+        normal_work = np.sum(self.velocity * gradient[self.skin], axis=1)
+        return (self.matrix.T @ normal_work).reshape(self.field.shape)
+
+
+@dataclass(frozen=True)
+class Case:
+    """One pressure gradient at one accepted compression state."""
+
+    load: int
+    step: int
+    flow: int
+
+    @property
+    def scale(self) -> np.ndarray:
+        """Diagonal of the prescribed deformation gradient."""
+        factors = np.ones(3)
+        factors[self.load] -= ml.DEPTHS[self.step]
+        return factors
+
+
+@dataclass
+class Response:
+    """Log sensitivities separate the loaded value from its denominator."""
+
+    unloaded: float
+    loaded: float
+    initial_gradient: np.ndarray
+    loaded_gradient: np.ndarray
+
+    @property
+    def retention_gradient(self) -> np.ndarray:
+        """Differentiate the log of the fractional permeability retained."""
+        return self.loaded_gradient - self.initial_gradient
+
+
+@dataclass
+class Coupled:
+    """Differentiate the discrete response before remeshing a proposed shape."""
+
+    sheet: Sheet
+    motion: Motion
+    solve: Solve = spsolve
+
+    def __post_init__(self) -> None:
+        self.solid = Surface(self.sheet.design, self.motion.solid)
+        self.pore = Surface(self.sheet.design, self.motion.fluid.grid)
+        self.labels = ml.labels_for(self.sheet.mesh)
+
+    def hydraulic(
+        self, nodes: np.ndarray, volume: float, axis: int
+    ) -> tuple[float, np.ndarray]:
+        """Compute axial K and its log derivative on the current grid."""
+        fluid = self.motion.fluid
+        tensor, x = fluid.response(nodes, volume, self.solve)
+        value = tensor[axis, axis]
+        if value <= 0:
+            msg = "Expected positive axial permeability"
+            raise ValueError(msg)
+        return value, hydraulic_gradient(fluid, nodes, volume, x, axis) / value
+
+    def differentiate(self, case: Case, fluctuation: np.ndarray) -> Response:
+        """Reverse Stokes, mesh motion, plastic history and the implicit surface."""
+        points = self.motion.fluid.grid.nodes
+        initial, initial_bar = self.hydraulic(points, 1.0, case.flow)
+        lifted = self.motion.lift(fluctuation)
+        moved = points * case.scale + lifted
+        value, bar = self.hydraulic(moved, float(np.prod(case.scale)), case.flow)
+        back = motion_gradient(self.motion, fluctuation, lifted, case.scale, bar)
+        # Shared face copies contribute to the same fluctuation unknown.
+        seed = np.zeros((len(ml.DEPTHS), int(self.labels.max() + 1), 3))
+        np.add.at(seed[case.step], self.labels, back.fluctuation)
+        result = ml.load_path(
+            self.sheet.mesh, case.load, seed=seed.transpose(0, 2, 1), record=True
+        )
+        replay = result["fluctuation_history"][case.step].T[self.labels]
+        np.testing.assert_allclose(replay, fluctuation, rtol=1.0e-7, atol=1.0e-11)
+        solid = back.solid + result["fluctuation_coordinates"]
+        return Response(
+            initial,
+            value,
+            self.pore.pull(initial_bar),
+            self.solid.pull(solid) + self.pore.pull(back.pore),
+        )
+
+    def critical(self, flow: Transport, fluctuation: np.ndarray) -> list[Response]:
+        """Differentiate the lowest loaded K for each flow direction."""
+        responses = []
+        for axis in range(3):
+            load, step = np.unravel_index(
+                np.argmin(flow.axial[:, :, axis]), flow.axial.shape[:2]
+            )
+            case = Case(int(load), int(step), axis)
+            result = self.differentiate(case, fluctuation[load, step])
+            np.testing.assert_allclose(
+                [result.unloaded, result.loaded],
+                [flow.unloaded[axis, axis], flow.capacity[axis]],
+                rtol=1.0e-7,
+                atol=1.0e-11,
+            )
+            responses.append(result)
+        return responses
+
+
+def maximin(
+    loads: np.ndarray,
+    steps: np.ndarray,
+    slack: np.ndarray,
+    rate: np.ndarray,
+    limit: float,
+) -> np.ndarray:
+    """Maximize joint predicted gain in a basis of smooth volume-neutral steps.
+
+    Each row requires slack + gradient @ change >= rate * gain.
+    The box bound applies to each of the spline coefficients, independently.
+    """
+    if not limit > 0 or not np.any(rate > 0):
+        msg = "Expected a positive move limit and at least one objective"
+        raise ValueError(msg)
+    basis = steps.reshape(len(steps), -1)
+    # Orthonormalize the smooth search span before applying the trust region.
+    _, singular, modes = np.linalg.svd(basis, full_matrices=False)
+    directions = modes[singular > 1.0e-12 * singular.max()].T
+    slopes = loads.reshape(len(loads), -1) @ directions
+    lower = np.column_stack((-slopes, rate))
+    box = np.column_stack((directions, np.zeros(len(directions))))
+    result = linprog(
+        np.r_[np.zeros(directions.shape[1]), -1.0],
+        A_ub=np.vstack((lower, box, -box)),
+        b_ub=np.r_[slack, np.full(2 * len(directions), limit)],
+        bounds=(None, None),
+    )
+    if not result.success or result.x[-1] <= 0:
+        msg = "No joint ascent step"
+        raise ValueError(msg)
+    return (directions @ result.x[:-1]).reshape(loads.shape[1:])
+
+
+def propose(
+    current: ml.Design, reference: ml.Design, responses: list[Response], limit: float
+) -> np.ndarray:
+    """Seek higher minimum K and smaller peak fractional loss at fixed stress.
+
+    Keep half the modulus surplus in reserve for the independent remesh.
+    Equal relative gains in minimum K and reductions in worst loss have the
+    same priority. No acceptance decision uses these linear predictions.
+    """
+    if current.protected != ml.WITH_SHEAR or len(responses) != len(ml.WEIGHTS):
+        msg = "Expected five stiffness floors and three directional flow responses"
+        raise ValueError(msg)
+    selected = list(ml.WITH_SHEAR)
+    scale = np.r_[current.objective, current.moduli[selected]]
+    hydraulic = np.stack(
+        [r.loaded_gradient for r in responses]
+        + [r.retention_gradient for r in responses]
+    )
+    loads, steps = pt.project_gradients(
+        current.sheet,
+        current.gradients / scale[:, None, None],
+        spline_gradients=hydraulic,
+    )
+    capacity = np.array([r.loaded for r in responses])
+    retained = capacity / np.array([r.unloaded for r in responses])
+    stiffness = np.log(current.moduli[selected] / reference.moduli[selected])
+    slack = np.r_[
+        0.0,
+        stiffness / 2,
+        np.log(capacity / capacity.min()),
+        np.log(retained / retained.min()),
+    ]
+    rate = np.r_[
+        np.zeros(len(scale)), np.ones(3), np.full(3, max(0.0, 1 / retained.min() - 1))
+    ]
+    return maximin(loads, steps, slack, rate, limit)
+
+
+def better(a: Trial, b: Trial) -> bool:
+    """Require a joint improvement over the last accepted geometry."""
+    return bool(
+        a.stress >= b.stress
+        and a.flow.worst > b.flow.worst
+        and a.flow.capacity.min() > b.flow.capacity.min()
+    )
+
+
+def improve(
+    study: "ld.Study", start: "ld.Measurement", iterations: int
+) -> Iterator["ld.Measurement"]:
+    """Propose coefficient updates and check every state on new meshes.
+
+    Yields:
+        Designs that improve minimum K and retention while keeping the
+        weighted compressive stress and all geometric and elastic limits.
+
+    """
+    current = start
+    for _ in range(iterations):
+        coupled = Coupled(current.sheet, current.motion, study.solve)
+        gradients = coupled.critical(current.flow, current.fluctuation)
+        mechanics = ml.evaluate(current.sheet, ml.WITH_SHEAR)
+        for limit in (0.075, 0.035, 0.015):
+            change = propose(mechanics, study.reference, gradients, limit)
+            proposal = study.evaluate(current.sheet.design + change)
+            if proposal is not None and better(proposal.trial, current.trial):
+                current = proposal
+                yield current
+                break
+        else:
+            return
