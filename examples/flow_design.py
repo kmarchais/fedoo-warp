@@ -76,6 +76,16 @@ class Response:
         return self.loaded_gradient - self.initial_gradient
 
 
+@dataclass(frozen=True)
+class HydraulicReplay:
+    """Keep the reference solve and one limiting state per flow direction."""
+
+    motion: Motion
+    system: Harmonic
+    unloaded: np.ndarray
+    limiting: tuple[np.ndarray, ...]
+
+
 @dataclass
 class Coupled:
     """Differentiate the discrete response before remeshing a proposed shape."""
@@ -112,7 +122,7 @@ class Coupled:
             case, fluctuation, self.motion.fluid.harmonic(), None
         )
 
-    def _differentiate(
+    def _differentiate(  # ruff: ignore[too-many-parameters] - The solid history and Stokes solution can be replayed independently.
         self,
         case: Case,
         fluctuation: np.ndarray,
@@ -120,6 +130,7 @@ class Coupled:
         reference: tuple[np.ndarray, np.ndarray] | None,
         *,
         history: np.ndarray | None = None,
+        solution: np.ndarray | None = None,
     ) -> Response:
         points = self.motion.fluid.grid.nodes
         initial, initial_bar = self.hydraulic(
@@ -127,7 +138,11 @@ class Coupled:
         )
         lifted = self.motion.lift(fluctuation, system)
         moved = points * case.scale + lifted
-        value, bar = self.hydraulic(moved, float(np.prod(case.scale)), case.flow)
+        volume = float(np.prod(case.scale))
+        response = self.motion.fluid.response(
+            moved, volume, self.solve, replay=solution
+        )
+        value, bar = self.hydraulic(moved, volume, case.flow, response=response)
         back = motion_gradient(
             self.motion, fluctuation, lifted, case.scale, bar, system=system
         )
@@ -151,14 +166,26 @@ class Coupled:
             self.solid.pull(solid) + self.pore.pull(back.pore),
         )
 
-    def critical(self, flow: Transport, fluctuation: np.ndarray) -> list[Response]:
+    def critical(
+        self,
+        flow: Transport,
+        fluctuation: np.ndarray,
+        *,
+        replay: HydraulicReplay | None = None,
+    ) -> list[Response]:
         """Differentiate the lowest loaded K for each flow direction."""
         paths = ml.reduced_history(self.labels, fluctuation)
-        # Both solves depend only on this reference grid. Release the factors
-        # after these three directions, before evaluating another geometry.
+        if replay is not None and replay.motion is not self.motion:
+            msg = "Hydraulic replay requires the original mesh pair"
+            raise ValueError(msg)
         fluid = self.motion.fluid
-        system = fluid.harmonic()
-        reference = fluid.response(fluid.grid.nodes, 1.0, self.solve)
+        system = fluid.harmonic() if replay is None else replay.system
+        reference = fluid.response(
+            fluid.grid.nodes,
+            1.0,
+            self.solve,
+            replay=None if replay is None else replay.unloaded,
+        )
         responses = []
         for axis in range(3):
             load, step = np.unravel_index(
@@ -166,7 +193,12 @@ class Coupled:
             )
             case = Case(int(load), int(step), axis)
             result = self._differentiate(
-                case, fluctuation[load, step], system, reference, history=paths[load]
+                case,
+                fluctuation[load, step],
+                system,
+                reference,
+                history=paths[load],
+                solution=None if replay is None else replay.limiting[axis],
             )
             np.testing.assert_allclose(
                 [result.unloaded, result.loaded],
@@ -272,7 +304,9 @@ def improve(
     current = start
     for _ in range(iterations):
         coupled = Coupled(current.sheet, current.motion, study.solve)
-        gradients = coupled.critical(current.flow, current.fluctuation)
+        gradients = coupled.critical(
+            current.flow, current.fluctuation, replay=current.replay
+        )
         mechanics = ml.evaluate(
             current.sheet, ml.WITH_SHEAR, fluctuation=current.fluctuation
         )

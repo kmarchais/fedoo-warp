@@ -207,14 +207,22 @@ class Pores:
         return self.response(nodes, volume, solve)[0]
 
     def response(
-        self, nodes: np.ndarray, volume: float, solve: Solve = spsolve
+        self,
+        nodes: np.ndarray,
+        volume: float,
+        solve: Solve = spsolve,
+        *,
+        replay: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return the tensor and stationary velocity-pressure variables."""
+        """Check solved or replayed fields against the current physical system."""
         if not np.isfinite(volume) or volume <= 0:
             msg = "Expected positive cell volume"
             raise ValueError(msg)
         matrix, rhs, bubble = self.assemble_at(nodes)
-        x = solve(matrix, rhs)
+        x = solve(matrix, rhs) if replay is None else replay
+        if x.shape != rhs.shape or not np.isfinite(x).all():
+            msg = "Expected finite Stokes fields for all three pressure gradients"
+            raise ValueError(msg)
         residual = np.linalg.norm(matrix @ x - rhs, axis=0) / np.linalg.norm(
             rhs, axis=0
         )

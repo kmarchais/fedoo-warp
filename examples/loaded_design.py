@@ -13,7 +13,7 @@ from scipy.sparse.linalg import spsolve
 from examples import multiload as ml
 from examples import periodic_topology as pt
 from examples.design import Limits, Transport, Trial, search, strongest_retention
-from examples.flow_design import improve
+from examples.flow_design import HydraulicReplay, improve
 from examples.level_set import Sheet
 from examples.nucleation import DIAMETER, screen, stiffness
 from examples.pore_fem import AXES, Pores, Solve, TetGrid
@@ -46,9 +46,37 @@ def track(
     motion: Motion, fluctuation: np.ndarray, solve: Solve = spsolve
 ) -> tuple[Transport, np.ndarray]:
     """Solve Stokes at equilibrium after each independent J2 increment."""
+    transport, defects, _ = track_with_replay(motion, fluctuation, solve)
+    return transport, defects
+
+
+def _keep_minima(
+    minima: np.ndarray,
+    limiting: list[np.ndarray],
+    tensor: np.ndarray,
+    fields: np.ndarray,
+) -> None:
+    """Keep only the first minimizing solution for each pressure direction."""
+    improved = np.flatnonzero(tensor.diagonal() < minima)
+    if improved.size:
+        saved = fields.copy()
+        for direction in improved:
+            minima[direction] = tensor[direction, direction]
+            limiting[direction] = saved
+
+
+def track_with_replay(
+    motion: Motion, fluctuation: np.ndarray, solve: Solve = spsolve
+) -> tuple[Transport, np.ndarray, HydraulicReplay]:
+    """Retain the first minimum per axis, matching argmin in the gradient pass."""
     fluid = motion.fluid
-    extended = motion.lift(fluctuation)
-    baseline = fluid.permeability(fluid.grid.nodes, 1.0, solve)
+    system = fluid.harmonic()
+    extended = motion.lift(fluctuation, system)
+    baseline, unloaded = fluid.response(fluid.grid.nodes, 1.0, solve)
+    # A solver can overwrite its output buffer on the next call.
+    unloaded = unloaded.copy()
+    minima = np.full(3, np.inf)
+    limiting = [unloaded] * 3
     loaded = np.empty((3, len(ml.DEPTHS), 3, 3))
     defects = np.empty(loaded.shape[:2])
     for axis in AXES:
@@ -58,8 +86,11 @@ def track(
             nodes = fluid.grid.nodes * scale + extended[axis, index]
             solid = motion.solid.nodes * scale + fluctuation[axis, index]
             defects[axis, index] = motion.closure(solid, nodes, 1 - depth)
-            loaded[axis, index] = fluid.permeability(nodes, 1 - depth, solve)
-    return Transport(baseline, loaded), defects
+            tensor, fields = fluid.response(nodes, 1 - depth, solve)
+            loaded[axis, index] = tensor
+            _keep_minima(minima, limiting, tensor, fields)
+    replay = HydraulicReplay(motion, system, unloaded, tuple(limiting))
+    return Transport(baseline, loaded), defects, replay
 
 
 @dataclass
@@ -75,6 +106,7 @@ class Measurement:
     fluid_cells: int
     motion: Motion
     fluctuation: np.ndarray
+    replay: HydraulicReplay | None = None
 
     @property
     def trial(self) -> Trial:
@@ -123,6 +155,7 @@ class Study:
     solve: Solve = spsolve
     pore_model: type[Pores] = Pores
     verify_cells: int | None = None
+    retain_fields: bool = True
 
     def __post_init__(self) -> None:
         if self.reference.protected != ml.WITH_SHEAR:
@@ -158,7 +191,7 @@ class Study:
         grid = TetGrid(sheet.mesh.nodes, np.asarray(sheet.mesh.elements))
         stress, path = mechanics(sheet.mesh)
         motion = Motion(grid, fluid)
-        flow, defects = track(motion, path, self.solve)
+        flow, defects, replay = track_with_replay(motion, path, self.solve)
         return Measurement(
             sheet,
             tensor,
@@ -169,6 +202,7 @@ class Study:
             self.fluid_cells,
             motion,
             path,
+            replay if self.retain_fields else None,
         )
 
     def evaluate(self, field: np.ndarray) -> Measurement | None:
@@ -229,7 +263,11 @@ def _study(args: argparse.Namespace) -> Study:
     fd.ModelingSpace("3D")
     reference = ml.remesh(pt.initial(), args.cells, 0.39, ml.WITH_SHEAR)
     study = Study(
-        reference, args.cells, args.fluid_cells, verify_cells=args.verify_cells
+        reference,
+        args.cells,
+        args.fluid_cells,
+        verify_cells=args.verify_cells,
+        retain_fields=bool(args.shape_steps),
     )
     if args.pardiso:
         # Keep the optional x86 solver out of the default SciPy path.

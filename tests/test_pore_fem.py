@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import warp as wp
 
+from examples import loaded_design
 from examples.pore_assembly import WarpPores
 from examples.pore_fem import Pores, TetGrid
 from examples.pore_gpu import RepeatedPores, WarpMinres
@@ -40,6 +41,28 @@ def test_poiseuille_and_compression() -> None:
         scaled = fluid.permeability(0.994 * grid.nodes, 0.994**3)
         np.testing.assert_allclose(scaled, k * 0.994**2, atol=1.0e-12)
     assert errors[1] < errors[0] / 3
+
+
+def test_replay_validates_fields_and_keeps_first_minimum() -> None:
+    grid = slit(4)
+    fluid = Pores(grid)
+    tensor, fields = fluid.response(grid.nodes, 1.0)
+    verified, _ = fluid.response(grid.nodes, 1.0, replay=fields)
+    np.testing.assert_array_equal(verified, tensor)
+    with pytest.raises(ValueError, match="Stokes fields"):
+        fluid.response(grid.nodes, 1.0, replay=fields[:-1])
+    with pytest.raises(RuntimeError, match="Stokes residual"):
+        fluid.response(grid.nodes * [1.0, 0.99, 1.0], 0.99, replay=fields)
+
+    minima = np.full(3, np.inf)
+    selected = [fields] * 3
+    before = fields.copy()
+    loaded_design._keep_minima(minima, selected, np.diag([1, 2, 3]), fields)
+    fields.fill(0)
+    loaded_design._keep_minima(minima, selected, np.diag([2, 2, 1]), fields)
+    assert selected[0] is selected[1]
+    np.testing.assert_array_equal(selected[1], before)
+    np.testing.assert_array_equal(selected[2], fields)
 
 
 def test_wall_transfer_across_seams() -> None:
