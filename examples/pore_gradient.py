@@ -1,6 +1,7 @@
 """Discrete shape derivatives of moving-pore MINI Stokes permeability."""
 
 from dataclasses import dataclass
+from functools import singledispatch
 
 import numpy as np
 
@@ -24,13 +25,14 @@ def _scatter(
     return result
 
 
-def _nodal_fields(fluid: Pores, coeff: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def nodal_fields(fluid: Pores, coeff: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Restore zero wall velocities and pressure gauges in periodic node order."""
     count = int(fluid.free.sum()) * 3
     velocity = np.zeros((fluid.count, 3))
     pressure = np.zeros(fluid.count)
     velocity[fluid.free] = coeff[:count].reshape(3, -1).T
     pressure[fluid.pressure] = coeff[count:]
-    return velocity[fluid.cells], pressure[fluid.cells]
+    return velocity, pressure
 
 
 def hydraulic_gradient(
@@ -47,12 +49,28 @@ def hydraulic_gradient(
     Here v is the linear velocity, the bar denotes its element average,
     and the last term includes the eliminated velocity bubbles.
     """
-    if axis not in AXES or volume <= 0:
+    if axis not in AXES or not np.isfinite(volume) or volume <= 0:
         msg = "Expected a Cartesian direction and positive cell volume"
         raise ValueError(msg)
+    if nodes.shape != fluid.grid.nodes.shape:
+        msg = "Expected one position per pore node"
+        raise ValueError(msg)
+    velocity, pressure = nodal_fields(fluid, solution[:, axis])
+    return stokes_gradient(fluid, nodes, velocity, pressure, axis) / volume
+
+
+@singledispatch
+def stokes_gradient(
+    fluid: Pores,
+    nodes: np.ndarray,
+    velocity: np.ndarray,
+    pressure: np.ndarray,
+    axis: int,
+) -> np.ndarray:
+    """Differentiate the stationary MINI energy before cell normalization."""
     element = fluid.elements(nodes)
     grad = element.gradients
-    local, potential = _nodal_fields(fluid, solution[:, axis])
+    local, potential = velocity[fluid.cells], pressure[fluid.cells]
     mean = local.mean(axis=1)
     jacobian = local.transpose(0, 2, 1) @ grad
     force = np.eye(3)[axis] - np.einsum("ni,nij->nj", potential, grad)
@@ -67,7 +85,7 @@ def hydraulic_gradient(
         + potential[:, :, None] * (mean + tau[:, None] * force)[:, None, :]
         + (bubble / gram)[:, None, None] * grad
     )
-    return _scatter(fluid, element, energy, gradient_bar) / volume
+    return _scatter(fluid, element, energy, gradient_bar)
 
 
 def _extension(
@@ -75,19 +93,26 @@ def _extension(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reverse the reference harmonic extension with a zero-wall adjoint."""
     fluid = motion.fluid
-    element = system.elements
     rhs = np.zeros((fluid.count, 3))
     np.add.at(rhs, fluid.ids, seed)
     adjoint = np.zeros_like(rhs)
     free = fluid.free
     adjoint[free] = system.interior.solve(rhs[free], trans="T")
     wall = (rhs - system.matrix.T @ adjoint)[~free]
+    return wall, extension_gradient(fluid, system.elements, lifted, adjoint)
+
+
+@singledispatch
+def extension_gradient(
+    fluid: Pores, element: Elements, lifted: np.ndarray, adjoint: np.ndarray
+) -> np.ndarray:
+    """Differentiate the harmonic bilinear form at fixed primal and dual fields."""
     local = lifted[fluid.grid.cells]
     dual = adjoint[fluid.cells]
     grad = local.transpose(0, 2, 1) @ element.gradients
     adj = dual.transpose(0, 2, 1) @ element.gradients
     density = -np.sum(grad * adj, axis=(1, 2))
-    return wall, _scatter(fluid, element, density, -(local @ adj + dual @ grad))
+    return _scatter(fluid, element, density, -(local @ adj + dual @ grad))
 
 
 def _face_derivative(

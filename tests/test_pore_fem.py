@@ -163,12 +163,34 @@ def test_condensed_assembly_and_motion() -> None:
         expected, fields = reference.response(nodes, 1)
         result, solution = cuda.response(nodes, 1, WarpMinres())
         np.testing.assert_allclose(result, expected, atol=1.0e-11, rtol=1.0e-8)
-        np.testing.assert_allclose(
-            hydraulic_gradient(cuda, nodes, 1, solution, 0),
-            hydraulic_gradient(reference, nodes, 1, fields, 0),
-            atol=1.0e-10,
-        )
+        for axis in range(3):
+            np.testing.assert_allclose(
+                hydraulic_gradient(cuda, nodes, 1, solution, axis),
+                hydraulic_gradient(reference, nodes, 1, fields, axis),
+                atol=1.0e-10,
+            )
+    with pytest.raises(ValueError, match="inverted"):
+        hydraulic_gradient(cuda, -grid.nodes, 1, solution, 0)
     with pytest.raises(ValueError, match="inverted"):
         cuda.assemble_at(-grid.nodes)
     with pytest.raises(ValueError, match="position"):
         cuda.assemble_at(grid.nodes[:-1])
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_motion_energy_matches_cpu_coordinate_derivative() -> None:
+    grid = slit(6)
+    solid = slit(4)
+    nodes = solid.nodes
+    displacement = np.cos(2 * np.pi * nodes[:, [1, 2, 0]])
+    seed = np.random.default_rng(42).normal(size=grid.nodes.shape)
+    scale = np.array([1.0, 0.994, 1.0])
+
+    def pullback(fluid: Pores) -> np.ndarray:
+        motion = Motion(solid, fluid)
+        lifted = motion.lift(displacement)
+        return motion_gradient(motion, displacement, lifted, scale, seed).pore
+
+    np.testing.assert_allclose(
+        pullback(WarpPores(grid)), pullback(Pores(grid)), rtol=1.0e-11, atol=1.0e-12
+    )
