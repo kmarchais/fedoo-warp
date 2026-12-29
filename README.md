@@ -571,6 +571,16 @@ with the lowest permeability. It also differentiates the unloaded value
 in the retention ratio. The gradients include the Stokes velocity bubbles,
 wall interpolation, pore mesh motion and the EPICP plastic history.
 
+The compression and flow adjoints reuse the displacements from the
+accepted load paths. At each step the solver rebuilds the plastic state
+and checks force balance before advancing. A new mesh needs a fresh solve.
+
+For a separate EPICP adjoint, save the forward result with
+`record_fluctuations=True` and pass its `fluctuation_history` as
+`replay_fluctuations` to `periodic_rve_solve`. Keep the mesh, material
+and load history identical. The returned `cg_iterations` counts forward
+iterations only. Replay still solves the adjoint at every load step.
+
 The local derivatives assume fixed mesh connectivity and an unchanged
 closest wall feature. They apply to the current branch at a tie. The
 optimizer moves the periodic spline coefficients within a box bound,

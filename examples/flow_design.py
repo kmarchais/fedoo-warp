@@ -118,6 +118,8 @@ class Coupled:
         fluctuation: np.ndarray,
         system: Harmonic,
         reference: tuple[np.ndarray, np.ndarray] | None,
+        *,
+        history: np.ndarray | None = None,
     ) -> Response:
         points = self.motion.fluid.grid.nodes
         initial, initial_bar = self.hydraulic(
@@ -133,7 +135,11 @@ class Coupled:
         seed = np.zeros((len(ml.DEPTHS), int(self.labels.max() + 1), 3))
         np.add.at(seed[case.step], self.labels, back.fluctuation)
         result = ml.load_path(
-            self.sheet.mesh, case.load, seed=seed.transpose(0, 2, 1), record=True
+            self.sheet.mesh,
+            case.load,
+            seed=seed.transpose(0, 2, 1),
+            record=True,
+            replay=history,
         )
         replay = result["fluctuation_history"][case.step].T[self.labels]
         np.testing.assert_allclose(replay, fluctuation, rtol=1.0e-7, atol=1.0e-11)
@@ -147,6 +153,7 @@ class Coupled:
 
     def critical(self, flow: Transport, fluctuation: np.ndarray) -> list[Response]:
         """Differentiate the lowest loaded K for each flow direction."""
+        paths = ml.reduced_history(self.labels, fluctuation)
         # Both solves depend only on this reference grid. Release the factors
         # after these three directions, before evaluating another geometry.
         fluid = self.motion.fluid
@@ -159,7 +166,7 @@ class Coupled:
             )
             case = Case(int(load), int(step), axis)
             result = self._differentiate(
-                case, fluctuation[load, step], system, reference
+                case, fluctuation[load, step], system, reference, history=paths[load]
             )
             np.testing.assert_allclose(
                 [result.unloaded, result.loaded],
@@ -266,7 +273,9 @@ def improve(
     for _ in range(iterations):
         coupled = Coupled(current.sheet, current.motion, study.solve)
         gradients = coupled.critical(current.flow, current.fluctuation)
-        mechanics = ml.evaluate(current.sheet, ml.WITH_SHEAR)
+        mechanics = ml.evaluate(
+            current.sheet, ml.WITH_SHEAR, fluctuation=current.fluctuation
+        )
         for limit in (0.075, 0.035, 0.015):
             change = propose(mechanics, study.reference, gradients, limit)
             proposal = study.evaluate(current.sheet.design + change)

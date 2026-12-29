@@ -41,13 +41,27 @@ def labels_for(mesh: fd.Mesh) -> np.ndarray:
     return labels
 
 
-def load_path(
+def reduced_history(labels: np.ndarray, fluctuation: np.ndarray) -> np.ndarray:
+    """Pack physical displacements in periodic order for the three adjoints."""
+    if fluctuation.shape != (len(AXES), len(DEPTHS), len(labels), 3):
+        msg = "Expected fluctuations per load, step, physical node and component"
+        raise ValueError(msg)
+    _, first = np.unique(labels, return_index=True)
+    reduced = fluctuation[:, :, first, :]
+    if not np.array_equal(reduced[:, :, labels, :], fluctuation):
+        msg = "Fluctuations disagree across periodic copies"
+        raise ValueError(msg)
+    return reduced.transpose(0, 1, 3, 2)
+
+
+def load_path(  # ruff: ignore[too-many-parameters] - Mirror the solver's keyword-only history and adjoint options.
     mesh: fd.Mesh,
     axis: int,
     *,
     sensitivity: bool = False,
     record: bool = False,
     seed: np.ndarray | None = None,
+    replay: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Start from virgin material and constrain both transverse macro strains."""
     history = np.zeros((len(DEPTHS), 3, 3))
@@ -62,12 +76,15 @@ def load_path(
         sensitivity_axis=axis,
         record_fluctuations=record,
         fluctuation_seed=seed,
+        replay_fluctuations=replay,
     )
 
 
-def compression(mesh: fd.Mesh, axis: int) -> tuple[np.ndarray, np.ndarray]:
+def compression(
+    mesh: fd.Mesh, axis: int, *, replay: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """Return normal stresses and the final shape derivative."""
-    result = load_path(mesh, axis, sensitivity=True)
+    result = load_path(mesh, axis, sensitivity=True, replay=replay)
     return -result["macro_stress"][:, axis], result["axial_coordinates"]
 
 
@@ -137,12 +154,20 @@ class Design:
         return reference.limits.accepts(self.sheet.volume, self.tensor)
 
 
-def evaluate(sheet: Sheet, protected: tuple[int, ...] = TRANSVERSE) -> Design:
+def evaluate(
+    sheet: Sheet,
+    protected: tuple[int, ...] = TRANSVERSE,
+    *,
+    fluctuation: np.ndarray | None = None,
+) -> Design:
     """Compute three load paths and derivatives for the selected modulus floors."""
     mesh = sheet.mesh
     if mesh.elm_type != "tet4":
         msg = "Shape sensitivities require Tet4 elements"
         raise ValueError(msg)
+    paths = (
+        None if fluctuation is None else reduced_history(labels_for(mesh), fluctuation)
+    )
     tensor, fields = periodic_elastic_fields(
         mesh, np.tile([BULK, SHEAR], (mesh.n_elements, 1))
     )
@@ -153,7 +178,13 @@ def evaluate(sheet: Sheet, protected: tuple[int, ...] = TRANSVERSE) -> Design:
         modulus_gradient(mesh, fields, compliance[:, i] / compliance[i, i])
         for i in protected
     ]
-    loads, derivatives = zip(*(compression(mesh, axis) for axis in AXES), strict=True)
+    loads, derivatives = zip(
+        *(
+            compression(mesh, axis, replay=None if paths is None else paths[axis])
+            for axis in AXES
+        ),
+        strict=True,
+    )
     objective = np.einsum("i,ijk->jk", WEIGHTS, np.stack(derivatives))
     return Design(
         sheet, np.stack(loads), tensor, np.stack([objective, *constraints]), protected

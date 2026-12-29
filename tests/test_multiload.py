@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import warp as wp
 
-from examples import multiload
+from examples import loaded_design, multiload
 from examples.level_set import Sheet
 from examples.multiload import WITH_SHEAR, Design, evaluate
 from examples.nonlinear_adjoint import YOUNG
@@ -59,6 +59,18 @@ def test_separate_modulus_floors() -> None:
 def test_multiload_derivatives() -> None:
     sheet = porous_cube()
     design = evaluate(sheet, WITH_SHEAR)
+    _, path = loaded_design.mechanics(sheet.mesh)
+    replay = evaluate(sheet, WITH_SHEAR, fluctuation=path)
+    np.testing.assert_allclose(replay.stress, design.stress, rtol=1.0e-9)
+    np.testing.assert_allclose(
+        replay.gradients, design.gradients, rtol=1.0e-6, atol=1.0e-8
+    )
+    # A translated face copy cannot disagree with its periodic partner.
+    labels = multiload.labels_for(sheet.mesh)
+    duplicates = np.flatnonzero(labels == labels[0])
+    path[0, 0, duplicates[-1], 0] += 1.0e-4
+    with pytest.raises(ValueError, match="periodic copies"):
+        evaluate(sheet, WITH_SHEAR, fluctuation=path)
     np.testing.assert_allclose(
         design.stress, np.tile(design.stress[0], (3, 1)), rtol=1.0e-6
     )
