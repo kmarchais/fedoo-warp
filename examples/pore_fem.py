@@ -1,0 +1,192 @@
+"""Periodic Stokes on moving tetrahedra with condensed MINI velocity bubbles."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.sparse import bmat, csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import splu, spsolve
+
+COORD_TOL = 1.0e-10
+MAX_INCIDENT = 2
+RESIDUAL_LIMIT = 1.0e-7
+AXES = (0, 1, 2)
+FACES = np.array([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]])
+Solve = Callable[[csr_matrix, np.ndarray], np.ndarray]
+
+
+@dataclass
+class TetGrid:
+    """Reference unit cube, with paired faces and a physical no-slip interface."""
+
+    nodes: np.ndarray
+    cells: np.ndarray
+
+    def pairing(self) -> np.ndarray:
+        """Map translated copies to one degree of freedom."""
+        xyz = self.nodes
+        if (
+            not np.isfinite(xyz).all()
+            or xyz.min() < -COORD_TOL
+            or xyz.max() > 1 + COORD_TOL
+        ):
+            msg = "Expected a unit periodic cell"
+            raise ValueError(msg)
+        folded = np.mod(xyz.round(10), 1)
+        unique, ids, count = np.unique(
+            folded, axis=0, return_inverse=True, return_counts=True
+        )
+        if not np.array_equal(count, 2 ** np.sum(unique == 0, axis=1)):
+            msg = "Unpaired periodic vertices"
+            raise ValueError(msg)
+        return ids.ravel()
+
+    def interface(self) -> np.ndarray:
+        """Remove internal faces and paired cuts, leaving only the pore wall."""
+        faces = self.cells[:, FACES].reshape(-1, 3)
+        labels = self.pairing()[faces]
+        _, indices, count = np.unique(
+            np.sort(labels, axis=1), axis=0, return_index=True, return_counts=True
+        )
+        if np.any(count > MAX_INCIDENT):
+            msg = "Nonmanifold periodic mesh"
+            raise ValueError(msg)
+        single = faces[indices[count == 1]]
+        xyz = self.nodes[single]
+        if np.any(
+            np.all(np.isclose(xyz, 0, rtol=0), axis=1)
+            | np.all(np.isclose(xyz, 1, rtol=0), axis=1)
+        ):
+            msg = "Unpaired periodic triangles"
+            raise ValueError(msg)
+        return single
+
+
+@dataclass
+class Elements:
+    """Physical P1 shape gradients and element volumes."""
+
+    volume: np.ndarray
+    gradients: np.ndarray
+
+    @property
+    def gram(self) -> np.ndarray:
+        """Scalar Laplace matrices."""
+        return self.volume[:, None, None] * (
+            self.gradients @ self.gradients.transpose(0, 2, 1)
+        )
+
+
+def edges(nodes: np.ndarray, cells: np.ndarray) -> np.ndarray:
+    """Map the reference tetrahedron to each physical element."""
+    corners = nodes[cells]
+    return corners[:, 1:] - corners[:, :1]
+
+
+class Pores:
+    """Keep pressure gauges and no-slip constraints fixed across mesh motion."""
+
+    def __init__(self, grid: TetGrid) -> None:
+        self.grid = grid
+        self.ids = grid.pairing()
+        self.cells = self.ids[grid.cells]
+        self.count = int(self.ids.max() + 1)
+        self.free = np.ones(self.count, bool)
+        self.free[self.ids[grid.interface()]] = False
+        self.orientation = np.sign(np.linalg.det(edges(grid.nodes, grid.cells)))
+        graph = self.assemble(np.ones((len(self.cells), 4, 4)))
+        self.networks, labels = connected_components(graph, directed=False)
+        _, gauge = np.unique(labels, return_index=True)
+        self.pressure = np.ones(self.count, bool)
+        self.pressure[gauge] = False
+
+    def elements(self, nodes: np.ndarray) -> Elements:
+        """Reject a folded mesh before any flow calculation."""
+        jacobian = edges(nodes, self.grid.cells)
+        volume = self.orientation * np.linalg.det(jacobian) / 6
+        if not np.all(np.isfinite(volume) & (volume > 0)):
+            msg = "Collapsed or inverted pore element"
+            raise ValueError(msg)
+        grads = np.linalg.inv(jacobian).transpose(0, 2, 1)
+        return Elements(
+            volume, np.concatenate((-grads.sum(axis=1, keepdims=True), grads), axis=1)
+        )
+
+    def assemble(self, local: np.ndarray) -> csr_matrix:
+        """Sum scalar contributions in periodic node order."""
+        i, j = np.broadcast_arrays(self.cells[:, :, None], self.cells[:, None, :])
+        return csr_matrix(
+            (np.broadcast_to(local, i.shape).ravel(), (i.ravel(), j.ravel())),
+            shape=(self.count, self.count),
+        )
+
+    def extend(self, trace: np.ndarray) -> np.ndarray:
+        """Harmonically extend periodic wall displacements to the fluid interior."""
+        laplace = self.assemble(self.elements(self.grid.nodes).gram)
+        wall = ~self.free
+        values = np.zeros((self.count, *trace.shape[1:]))
+        values[wall] = trace
+        flat = values.reshape(self.count, -1)
+        interior = laplace[self.free][:, self.free].tocsc()
+        flat[self.free] = splu(interior).solve(-(laplace[self.free] @ flat))
+        return values[self.ids]
+
+    def system(self, element: Elements) -> tuple[csr_matrix, np.ndarray, float]:
+        r"""Condense the three interior bubbles in each tetrahedron.
+
+        For b = Π λᵢ, the averages of b and |∇b|² are 1/840 and
+        Σ|∇λᵢ|²/15120. Elimination changes the pressure block, the forcing
+        and the integrated velocity. Each pressure gauge pins one network.
+        """
+        vol = element.volume
+        grad = element.gradients
+        tau = (3 / 140) / np.sum(grad**2, axis=(1, 2))
+        gram = element.gram
+        laplace = self.assemble(gram)[self.free][:, self.free]
+        stabilization = self.assemble(-tau[:, None, None] * gram)[self.pressure][
+            :, self.pressure
+        ]
+        coupling = [
+            self.assemble(vol[:, None, None] * grad[:, :, i, None] / 4)[self.pressure][
+                :, self.free
+            ]
+            for i in AXES
+        ]
+        blocks = [
+            [laplace if i == j else None for j in AXES] + [coupling[i].T] for i in AXES
+        ]
+        matrix = bmat([*blocks, [*coupling, stabilization]], format="csr")
+        rhs = np.zeros((matrix.shape[0], 3))
+        mass = np.bincount(self.cells.ravel(), np.repeat(vol / 4, 4))[self.free]
+        rhs[: 3 * len(mass)] = (
+            np.repeat(np.eye(3), len(mass), axis=0) * np.tile(mass, 3)[:, None]
+        )
+        np.add.at(
+            pressure_load := np.zeros((self.count, 3)),
+            self.cells,
+            -(vol * tau)[:, None, None] * grad,
+        )
+        rhs[3 * len(mass) :] = pressure_load[self.pressure]
+        return matrix, rhs, float(vol @ tau)
+
+    def permeability(
+        self, nodes: np.ndarray, volume: float, solve: Solve = spsolve
+    ) -> np.ndarray:
+        """Apply three unit gradients, averaging over the current total volume."""
+        if not np.isfinite(volume) or volume <= 0:
+            msg = "Expected positive cell volume"
+            raise ValueError(msg)
+        matrix, rhs, bubble = self.system(self.elements(nodes))
+        x = solve(matrix, rhs)
+        residual = np.linalg.norm(matrix @ x - rhs, axis=0) / np.linalg.norm(
+            rhs, axis=0
+        )
+        if not np.all(residual < RESIDUAL_LIMIT):
+            msg = f"Stokes residual {residual}"
+            raise RuntimeError(msg)
+        tensor = (rhs.T @ x + bubble * np.eye(3)) / volume
+        if not np.allclose(tensor, tensor.T, atol=1.0e-11, rtol=1.0e-6):
+            msg = "Stokes reciprocity failed"
+            raise RuntimeError(msg)
+        return tensor

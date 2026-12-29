@@ -1,0 +1,114 @@
+"""Move a periodic fluid mesh with the trace of a solid displacement field."""
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.spatial import KDTree
+
+from examples.pore_fem import AXES, Pores, TetGrid, edges
+
+NODES_PER_FACE = 3
+SPACE = 3
+
+
+def closest(triangles: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Closest point to the origin in each triangle, in barycentric coordinates."""
+    # The closest point is the orthogonal projection or lies on an edge.
+    basis = triangles[:, 1:] - triangles[:, :1]
+    normal = basis @ basis.transpose(0, 2, 1)
+    pair = np.linalg.solve(normal, -basis @ triangles[:, 0, :, None])[:, :, 0]
+    weights = np.column_stack((1 - pair.sum(axis=1), pair))
+    dist = np.linalg.norm((weights[:, None] @ triangles)[:, 0], axis=1)
+    dist[weights.min(axis=1) < 0] = np.inf
+    for i in AXES:
+        j = (i + 1) % NODES_PER_FACE
+        direction = triangles[:, j] - triangles[:, i]
+        t = np.clip(
+            -(triangles[:, i] * direction).sum(axis=1) / (direction**2).sum(axis=1),
+            0,
+            1,
+        )
+        gap = np.linalg.norm(triangles[:, i] + direction * t[:, None], axis=1)
+        use = gap < dist
+        dist[use] = gap[use]
+        weights[use] = 0
+        weights[use, i] = 1 - t[use]
+        weights[use, j] = t[use]
+    return weights, dist
+
+
+def projection(solid: TetGrid, targets: np.ndarray) -> tuple[csr_matrix, float]:
+    """Project wall samples onto the nearest periodic copy of the solid."""
+    faces = solid.interface()
+    triangles = solid.nodes[faces]
+    centers = triangles.mean(axis=1)
+    radius = np.linalg.norm(triangles - centers[:, None], axis=2).max()
+    tree = KDTree(centers % 1, boxsize=1.0)
+    # A centroid supplies an upper bound on the distance to the surface.
+    reach = tree.query(targets)[0] + radius
+    near = tree.query_ball_point(targets, reach)
+    rows = np.repeat(np.arange(len(targets)), [len(group) for group in near])
+    ids = np.concatenate(near).astype(int)
+    offsets = triangles[ids] - targets[rows, None]
+    offsets -= np.rint(centers[ids] - targets[rows])[:, None]
+    weights, distance = closest(offsets)
+    first = np.lexsort((distance, rows))[np.r_[0, np.cumsum(np.bincount(rows))[:-1]]]
+    trace = csr_matrix(
+        (
+            weights[first].ravel(),
+            (
+                np.repeat(np.arange(len(targets)), NODES_PER_FACE),
+                faces[ids[first]].ravel(),
+            ),
+        ),
+        shape=(len(targets), len(solid.nodes)),
+    )
+    return trace, float(distance[first].max())
+
+
+@dataclass
+class Motion:
+    """Map all periodic solid fluctuations to the fluid wall once per mesh pair."""
+
+    solid: TetGrid
+    fluid: Pores
+
+    def __post_init__(self) -> None:
+        _, first = np.unique(self.fluid.ids, return_index=True)
+        self.trace, self.gap = projection(
+            self.solid, self.fluid.grid.nodes[first[~self.fluid.free]]
+        )
+
+    def lift(self, fluctuation: np.ndarray) -> np.ndarray:
+        """Extend the periodic part only. Affine motion acts on both meshes."""
+        if (
+            fluctuation.shape[-2:] != self.solid.nodes.shape
+            or not np.isfinite(fluctuation).all()
+        ):
+            msg = "Expected finite solid nodal vectors"
+            raise ValueError(msg)
+        ids = self.solid.pairing()
+        _, first = np.unique(ids, return_index=True)
+        flat = np.moveaxis(fluctuation, -2, 0).reshape(len(ids), -1)
+        if not np.allclose(flat, flat[first[ids]], atol=1.0e-11, rtol=0.0):
+            msg = "Nonperiodic fluctuation"
+            raise ValueError(msg)
+        extended = self.fluid.extend(self.trace @ flat)
+        return np.moveaxis(
+            extended.reshape(len(extended), *fluctuation.shape[:-2], SPACE), 0, -2
+        )
+
+    def closure(
+        self, solid_nodes: np.ndarray, fluid_nodes: np.ndarray, volume: float
+    ) -> float:
+        """Relative change in solid plus pore volume error from the unloaded pair."""
+        delta = 0.0
+        for grid, nodes in ((self.solid, solid_nodes), (self.fluid.grid, fluid_nodes)):
+            old = np.linalg.det(edges(grid.nodes, grid.cells))
+            new = np.linalg.det(edges(nodes, grid.cells))
+            if not np.all(old * new > 0):
+                msg = "Inverted or collapsed mesh"
+                raise ValueError(msg)
+            delta += np.abs(new).sum() / volume - np.abs(old).sum()
+        return float(delta / 6)
