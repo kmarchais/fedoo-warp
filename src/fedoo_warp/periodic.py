@@ -606,6 +606,25 @@ def periodic_effective_stiffness(
     return columns
 
 
+def periodic_elastic_fields(
+    mesh: Mesh,
+    material: np.ndarray,
+    *,
+    device: str = "cuda:0",
+    multigrid: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return stiffness and six nodal fluctuation fields in periodic node order.
+
+    Each field corresponds to a unit engineering strain, ordered xx, yy,
+    zz, xy, xz, yz. The fields have shape (6, periodic nodes, 3).
+    """
+    fields: list[np.ndarray] = []
+    columns, _ = _elastic_response(
+        mesh, material, device=device, multigrid=multigrid, fields=fields
+    )
+    return columns, np.stack(fields)
+
+
 def periodic_axial_sensitivity(
     mesh: Mesh, material: np.ndarray, *, device: str = "cuda:0"
 ) -> tuple[float, np.ndarray]:
@@ -627,6 +646,7 @@ def _elastic_response(
     device: str,
     multigrid: bool,
     axial: bool = False,
+    fields: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     c_per, n_per = periodic_mapping(mesh)
     moduli = np.ascontiguousarray(material, dtype=np.float64)
@@ -716,6 +736,8 @@ def _elastic_response(
             else:
                 msg = f"unbalanced periodic linear forces {imbalance}"
                 raise RuntimeError(msg)
+            if fields is not None:
+                fields.append(solution.numpy().copy())
             stresses = point_stress.numpy()
             if axial:
                 weighted = stresses.reshape(element_count, quadrature_count, 3, 3)
@@ -743,6 +765,7 @@ def periodic_rve_solve(
     multigrid: bool = False,
     device: str = "cuda:0",
     axial_sensitivity: bool = False,
+    sensitivity_axis: int = 2,
 ) -> dict[str, Any]:
     r"""Solve a nonlinear periodic cell for a history of macroscopic gradients.
 
@@ -784,17 +807,23 @@ def periodic_rve_solve(
         Macroscopic displacement gradient ``H_bar(t)`` at each step.
     axial_sensitivity : bool
         For EPICP, return ``axial_sensitivity``, the derivative of final
-        :math:`-\bar\sigma_{zz}` with respect to the log material scale of
+        :math:`-\bar\sigma_{ii}` with respect to the log material scale of
         each element. Scale Young's modulus, yield and hardening together
         at every step. This leaves local plastic evolution at fixed strain
         unchanged, so the scale enters only via the quadrature weights.
         Also return ``axial_coordinates``, derivatives with respect to the
         original node positions at fixed periodic pairing. Boundary
         movements must preserve the unit cell and paired faces.
+    sensitivity_axis : int
+        Select the normal stress component for the adjoint, x (0), y (1)
+        or z (2, default). The prescribed load history is independent.
 
     """
     if law_name not in {"NEOHC", "EPCHA", "EPICP", "ZENER_closed", "PRONK_closed"}:
         msg = f"unsupported periodic law {law_name!r}"
+        raise ValueError(msg)
+    if sensitivity_axis not in {0, 1, 2}:
+        msg = "Expected sensitivity_axis 0, 1 or 2"
         raise ValueError(msg)
     if axial_sensitivity and law_name != "EPICP":
         msg = "Periodic axial sensitivities require EPICP"
@@ -1162,6 +1191,7 @@ def periodic_rve_solve(
 
         if axial_sensitivity:
             result["axial_sensitivity"], result["axial_coordinates"] = _reverse_epicp(
+                sensitivity_axis,
                 physical_cells,
                 mesh.n_nodes,
                 checkpoints,
@@ -1181,6 +1211,7 @@ def periodic_rve_solve(
 
 
 def _reverse_epicp(
+    axis: int,
     physical_cells: IndexField,
     node_count: int,
     checkpoints: list[tuple[Tensor3D, VectorArray, ScalarField]],
@@ -1209,7 +1240,7 @@ def _reverse_epicp(
     strain = wp.empty_like(previous)
     carry = wp.zeros_like(checkpoints[0][2], requires_grad=False)
     direct = wp.zeros_like(previous)
-    direct[2:3].fill_(-1.0)
+    direct[axis : axis + 1].fill_(-1.0)
     for macro, displacement, history in reversed(checkpoints):
         residual = wp.zeros(nodes, dtype=Vector3D, requires_grad=True)
         stress = wp.empty_like(previous, requires_grad=True)
