@@ -3,6 +3,7 @@
 import argparse
 import logging
 from pathlib import Path
+from typing import Protocol
 
 import fedoo as fd
 import meshers
@@ -95,18 +96,35 @@ def response(
     return float(reactions[-1]), derivative
 
 
-def check(direction: Direction, law: str = "EPICP") -> None:
+class Evaluation(Protocol):
+    """Reaction and optional gradient on the selected discretization."""
+
+    def __call__(
+        self, mesh: fd.Mesh, law: str, *, gradient: bool = True
+    ) -> tuple[float, np.ndarray]:
+        """Evaluate the current trial geometry."""
+        ...
+
+
+def check(
+    direction: Direction, law: str = "EPICP", *, evaluate: Evaluation = response
+) -> None:
     """Perturb the complete constrained shape path on both sides."""
     delta = 1.0e-4
-    plus, _ = response(direction.trial(delta), law, gradient=False)
-    minus, _ = response(direction.trial(-delta), law, gradient=False)
+    plus, _ = evaluate(direction.trial(delta), law, gradient=False)
+    minus, _ = evaluate(direction.trial(-delta), law, gradient=False)
     slope = (plus - minus) / (2 * delta)
     LOGGER.info("Adjoint %.9g, finite difference %.9g", direction.slope, slope)
     np.testing.assert_allclose(slope, direction.slope, rtol=1.0e-4)
 
 
 def improve(
-    direction: Direction, original: np.ndarray, force: float, law: str = "EPICP"
+    direction: Direction,
+    original: np.ndarray,
+    force: float,
+    law: str = "EPICP",
+    *,
+    evaluate: Evaluation = response,
 ) -> tuple[fd.Mesh, float, np.ndarray]:
     """Reject inverted, excessively distorted and non-improving steps."""
     for power in range(10):
@@ -119,7 +137,7 @@ def improve(
             or np.linalg.norm(change, axis=(1, 2)).max() > MAX_DISTORTION
         ):
             continue
-        value, gradient = response(trial, law)
+        value, gradient = evaluate(trial, law)
         if value > force:
             return trial, value, gradient
     msg = "No improving feasible step"

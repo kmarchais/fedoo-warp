@@ -322,3 +322,23 @@ transpose system. A failed return or transpose iteration stops the example.
 For `law="NEOHC"`, the third argument is the shear modulus. The bulk modulus
 stays fixed. This example uses a compressible neo-Hookean solid. Both examples
 return the coordinate gradient for fixed connectivity and boundary sets.
+
+## Adaptive Tet4 refinement
+
+```sh
+uv run --no-project python -m examples.adaptive_shape --law EPCHA --cells 16 --iterations 3
+```
+
+[Adaptive shape optimization](examples/adaptive_shape.py) refines the gyroid
+before each design step. An edge is eligible if every tetrahedron that shares
+it selects it as its longest edge. The example splits the quarter of eligible
+edges with the largest differences in endpoint reaction gradients.
+
+Each trial restarts the full load history. During a line search the selected
+edges stay fixed. Each new midpoint sends half its coordinate gradient to
+each endpoint. A centered finite difference checks this derivative at every
+step. The final comparison applies the same cuts to the original geometry.
+
+This changes mesh connectivity between design steps. It keeps the solid's
+topology and does not differentiate the discrete edge ranking or transfer
+plastic history between meshes during loading.
