@@ -441,3 +441,25 @@ Six separate elastic solves give the effective stiffness matrix in MPa.
 C33 measures constrained axial stiffness. The axial Young modulus is the
 reciprocal of entry 33 of the compliance matrix. The fine-grid check
 refits the level threshold to the reference volume budget.
+
+## Three compression loads with transverse stiffness limits
+
+```sh
+uv run --no-project python -m examples.multiload --cells 16 --iterations 3 --verify-cells 24
+```
+
+Each axis starts with a fresh J2 material history. At 0.6% compression,
+the objective weights the magnitudes of the mean normal stresses by
+20% in x, 20% in y and 60% in z. All other mean strains stay zero during
+each test.
+
+The optimizer uses the three plastic adjoints and two elastic energy
+gradients to move the periodic surface. It remeshes each trial and checks
+the solid volume and both transverse Young’s moduli against the original
+gyroid. Each modulus must retain at least 100% of its reference value.
+These limits allow the plastic stresses in x and y to decrease.
+
+Use `--start channel` or `--start perforated` to try a different initial
+topology under the same limits. With `--verify-cells`, the example checks
+the final design against a freshly meshed gyroid and saves the refined
+spline coefficients if you specify `--output`.

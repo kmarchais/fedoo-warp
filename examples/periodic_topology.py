@@ -139,8 +139,10 @@ def surface_velocity(field: np.ndarray, points: np.ndarray) -> np.ndarray:
     return -normal / np.maximum(np.sum(normal**2, axis=1, keepdims=True), 1.0e-12)
 
 
-def direction(sheet: Sheet, gradient: np.ndarray) -> np.ndarray:
-    """Project the reaction gradient onto constant volume in coefficient space."""
+def project_gradients(
+    sheet: Sheet, gradients: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return spline gradients and their smoothed constant-volume directions."""
     nodes = sheet.mesh.nodes
     cells = np.asarray(sheet.mesh.elements)
     shape = edges(nodes, cells)
@@ -158,12 +160,21 @@ def direction(sheet: Sheet, gradient: np.ndarray) -> np.ndarray:
             sheet.design.shape
         )
 
-    load = project(gradient)
+    loads = np.stack([project(gradient) for gradient in gradients])
     constraint = project(volume)
     smooth = gaussian_filter(constraint, 0.65, mode="wrap")
-    step = gaussian_filter(load, 0.65, mode="wrap") - smooth * np.sum(
-        load * smooth
-    ) / np.sum(constraint * smooth)
+    multiplier = np.sum(loads * smooth, axis=(1, 2, 3), keepdims=True) / np.sum(
+        constraint * smooth
+    )
+    return loads, gaussian_filter(
+        loads, (0, 0.65, 0.65, 0.65), mode="wrap"
+    ) - smooth * multiplier
+
+
+def direction(sheet: Sheet, gradient: np.ndarray) -> np.ndarray:
+    """Project the reaction gradient onto constant volume in coefficient space."""
+    _, steps = project_gradients(sheet, gradient[None])
+    step = steps[0]
     scale = np.max(abs(step))
     if not np.isfinite(scale) or scale <= 0:
         msg = "No feasible topology update"
