@@ -709,6 +709,7 @@ def _elastic_response(
         solution = wp.zeros(n_per, dtype=Vector3D)
         zero = wp.zeros(n_per, dtype=Vector3D)
         point_stress = wp.zeros(element_count * quadrature_count, dtype=Tensor3D)
+        total_stress = wp.empty(1, dtype=Tensor3D)
         cols_out = []
         derivative = np.empty(0)
         for i, j in ((2, 2),) if axial else _IJ:
@@ -768,8 +769,8 @@ def _elastic_response(
                 raise RuntimeError(msg)
             if fields is not None:
                 fields.append(solution.numpy().copy())
-            stresses = point_stress.numpy()
             if axial:
+                stresses = point_stress.numpy()
                 weighted = stresses.reshape(element_count, quadrature_count, 3, 3)
                 trace = np.trace(weighted, axis1=2, axis2=3)
                 norm = np.sum(weighted**2, axis=(2, 3))
@@ -777,7 +778,11 @@ def _elastic_response(
                     2 * moduli[:, 1:]
                 )
                 derivative = np.sum(energy / weight.numpy(), axis=1)
-            average_stress = stresses.sum(axis=0)
+                average_stress = stresses.sum(axis=0)
+            else:
+                # Only the sensitivity needs per-point stresses on the host.
+                wp.utils.array_sum(point_stress, out=total_stress)
+                average_stress = total_stress.numpy()[0]
             cols_out.append([average_stress[r, k] for r, k in _IJ])
         return np.array(cols_out, dtype=np.float64).T, derivative
 
