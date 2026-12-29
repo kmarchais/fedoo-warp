@@ -342,3 +342,27 @@ step. The final comparison applies the same cuts to the original geometry.
 This changes mesh connectivity between design steps. It keeps the solid's
 topology and does not differentiate the discrete edge ranking or transfer
 plastic history between meshes during loading.
+
+## Implicit gyroid design
+
+```sh
+uv run --no-project python -m examples.level_set --law EPICP --cells 16 --iterations 3 --verify-cells 28 --output design.npy
+```
+
+[Level-set optimization](examples/level_set.py) changes the width of the
+gyroid band with one grading term and eight Fourier coefficients. A tenth
+coefficient shifts the whole band width to keep the measured solid volume
+at or below the starting volume. Band width is a field threshold, so its
+physical thickness varies with the local gradient.
+
+The Warp adjoint supplies nodal reaction gradients. The example projects
+them onto the implicit surface normals to propose a design. Meshers then
+generates a fresh Tet4 mesh and the solver repeats the load history. Only
+a measured reaction increase within the material budget passes. The
+derivative is local to the current mesh and omits discrete meshing decisions.
+
+The verification run measures the original and saved designs on a finer
+grid, then adjusts only the uniform offset to respect that grid's volume
+budget. The saved NumPy array contains the design-grid coefficients, with
+the offset first. Use it with `Sheet.build(n, design)` after initializing
+a 3D Fedoo modeling space.
