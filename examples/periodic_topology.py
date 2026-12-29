@@ -15,6 +15,7 @@ from examples.graded_gyroid import surface
 from examples.level_set import Sheet, boundary
 from examples.nonlinear_adjoint import edges, scatter
 from examples.resident_shape import PARAMETERS, response
+from examples.spline_mesh import PeriodicSpline
 
 LOGGER = logging.getLogger(__name__)
 AXES = (0, 1, 2)
@@ -69,12 +70,8 @@ def mesh_field(
     field: np.ndarray, n: int, *, expected_components: int | None = 1
 ) -> Sheet:
     """Generate a fresh conforming cell with paired boundary meshes."""
-
-    def implicit(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
-        return sample(field, np.column_stack((x, y, z)))
-
     grid = meshers.generate(
-        implicit,
+        PeriodicSpline(field),
         bounds=(0, 1, 0, 1, 0, 1),
         cells=(n, n, n),
         compile_expression=False,
