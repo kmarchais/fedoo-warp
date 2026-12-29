@@ -17,7 +17,7 @@ from scipy.ndimage import (
 from scipy.sparse import csr_matrix
 
 from examples.graded_gyroid import surface
-from examples.level_set import Sheet, boundary
+from examples.level_set import FACES, Sheet, boundary
 from examples.nonlinear_adjoint import edges, scatter
 from examples.resident_shape import PARAMETERS, response
 from examples.spline_mesh import PeriodicSpline
@@ -364,28 +364,69 @@ def entity_keys(entities: np.ndarray) -> np.ndarray:
     return (np.minimum(low, third) * size + middle) * size + np.maximum(high, third)
 
 
+class PeriodicCell:
+    """Fold a single mesh once for wall connectivity and Euler checks."""
+
+    def __init__(self, mesh: fd.Mesh) -> None:
+        if mesh.elm_type != "tet4":
+            msg = "Expected periodic tetrahedra"
+            raise ValueError(msg)
+        self.mesh = mesh
+        high = np.isclose(mesh.nodes, 1.0, atol=1.0e-10, rtol=0.0)
+        self.copies = high.astype(int)
+        nodes = np.where(high, 0.0, mesh.nodes).round(9)
+        order = np.lexsort(nodes.T[::-1])
+        ordered = nodes[order]
+        first = np.empty(len(order), dtype=bool)
+        first[:1] = True
+        first[1:] = np.any(ordered[1:] != ordered[:-1], axis=1)
+        self.vertices = int(first.sum())
+        self.labels = np.empty(len(order), dtype=np.intp)
+        self.labels[order] = np.cumsum(first) - 1
+        self._face_count: int | None = None
+
+    def skin(self) -> tuple[np.ndarray, np.ndarray]:
+        """Cancel interior and paired faces and count the distinct triangles."""
+        faces = np.asarray(self.mesh.elements)[:, FACES].reshape(-1, 3)
+        folded = self.labels[faces]
+        keys = entity_keys(folded)
+        order = np.argsort(keys)
+        ordered = keys[order]
+        shared = ordered[1:] == ordered[:-1]
+        self._face_count = len(keys) - int(shared.sum())
+        internal = np.zeros(len(keys), dtype=bool)
+        internal[:-1] |= shared
+        internal[1:] |= shared
+        boundary = order[~internal]
+        return folded[boundary], self.copies[faces[boundary]]
+
+    def euler(self) -> int:
+        """Check matched seams and count vertices, edges, faces and cells."""
+        nodes = self.mesh.nodes
+        for axis in AXES:
+            low = nodes[np.isclose(nodes[:, axis], 0.0, atol=1.0e-10, rtol=0.0)]
+            high = nodes[np.isclose(nodes[:, axis], 1.0, atol=1.0e-10, rtol=0.0)]
+
+            def keys(face: np.ndarray, axis: int = axis) -> np.ndarray:
+                return np.unique(np.delete(face, axis, axis=1).round(9), axis=0)
+
+            np.testing.assert_array_equal(keys(low), keys(high))
+        cells = self.labels[np.asarray(self.mesh.elements)]
+
+        def count(size: int) -> int:
+            entities = cells[:, list(combinations(range(4), size))].reshape(-1, size)
+            keys = entity_keys(entities)
+            keys.sort()
+            return int(keys.size > 0) + int(np.count_nonzero(keys[1:] != keys[:-1]))
+
+        if self._face_count is None:
+            self._face_count = count(3)
+        return self.vertices - count(2) + self._face_count - len(cells)
+
+
 def mesh_euler(mesh: fd.Mesh) -> int:
-    """Check opposite face nodes and identify periodic vertices before counting."""
-    nodes = mesh.nodes.copy()
-    for axis in AXES:
-        low = nodes[np.isclose(nodes[:, axis], 0.0, atol=1.0e-10, rtol=0.0)]
-        high = nodes[np.isclose(nodes[:, axis], 1.0, atol=1.0e-10, rtol=0.0)]
-
-        def keys(face: np.ndarray, axis: int = axis) -> np.ndarray:
-            return np.unique(np.delete(face, axis, axis=1).round(9), axis=0)
-
-        np.testing.assert_array_equal(keys(low), keys(high))
-    nodes[np.isclose(nodes, 1.0, atol=1.0e-10, rtol=0.0)] = 0.0
-    vertices, index = np.unique(nodes.round(9), axis=0, return_inverse=True)
-    cells = index.reshape(-1)[np.asarray(mesh.elements)]
-
-    def count(size: int) -> int:
-        entities = cells[:, list(combinations(range(4), size))].reshape(-1, size)
-        keys = entity_keys(entities)
-        keys.sort()
-        return int(keys.size > 0) + int(np.count_nonzero(keys[1:] != keys[:-1]))
-
-    return len(vertices) - count(2) + count(3) - len(cells)
+    """Compute the Euler characteristic of one periodic tetrahedral mesh."""
+    return PeriodicCell(mesh).euler()
 
 
 def verify(field: np.ndarray, n: int, law: str, diameter: float) -> None:

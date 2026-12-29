@@ -11,8 +11,8 @@ from scipy.ndimage import label
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
-from examples.level_set import FACES, Sheet
-from examples.periodic_topology import AXES, entity_keys, phase_samples
+from examples.level_set import Sheet
+from examples.periodic_topology import AXES, PeriodicCell, entity_keys, phase_samples
 
 INCIDENT_FACES = 2
 
@@ -76,23 +76,7 @@ def open_pores(void: np.ndarray) -> bool:
 
 def skin(mesh: fd.Mesh) -> tuple[np.ndarray, np.ndarray]:
     """Cancel internal and paired outer faces of a unit periodic Tet4 mesh."""
-    if mesh.elm_type != "tet4":
-        msg = "Expected periodic tetrahedra"
-        raise ValueError(msg)
-    copies = np.isclose(mesh.nodes, 1.0, atol=1.0e-10, rtol=0.0).astype(int)
-    _, labels = np.unique((mesh.nodes - copies).round(9), axis=0, return_inverse=True)
-    faces = np.asarray(mesh.elements)[:, FACES].reshape(-1, 3)
-    folded = labels.reshape(-1)[faces]
-    keys = entity_keys(folded)
-    order = np.argsort(keys)
-    ordered = keys[order]
-    # Only singleton faces survive, so no stable ordering of ties is needed.
-    shared = ordered[1:] == ordered[:-1]
-    internal = np.zeros(len(keys), dtype=bool)
-    internal[:-1] |= shared
-    internal[1:] |= shared
-    boundary = order[~internal]
-    return folded[boundary], copies[faces[boundary]]
+    return PeriodicCell(mesh).skin()
 
 
 def neighbors(
@@ -101,22 +85,30 @@ def neighbors(
     """Pair the two triangles incident on each periodic edge and track translations."""
     pairs = [[0, 1], [1, 2], [2, 0]]
     keys = entity_keys(faces[:, pairs].reshape(-1, 2))
-    _, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
-    if np.any(counts != INCIDENT_FACES):
+    order = np.argsort(keys)
+    if len(order) % INCIDENT_FACES:
         return None
-    left, right = np.argsort(inverse.ravel()).reshape(-1, 2).T
+    left, right = order.reshape(-1, INCIDENT_FACES).T
+    # Every edge must form exactly one adjacent pair, including at the seam.
+    if np.any(keys[left] != keys[right]) or np.any(keys[right[:-1]] == keys[left[1:]]):
+        return None
     shifts = offsets[:, pairs].min(axis=2).reshape(-1, 3)
     return left // 3, right // 3, shifts[left] - shifts[right]
 
 
 def open_surface(mesh: fd.Mesh) -> bool:
+    """Check the interface of a standalone mesh."""
+    return connected_surface(PeriodicCell(mesh))
+
+
+def connected_surface(cell: PeriodicCell) -> bool:
     """Trace the solid-void interface across matched edges on the actual mesh.
 
     A single closed manifold interface in the tiling rules out a separate
     void, since every void component must touch the interface. A common
     vertex alone never joins two patches.
     """
-    faces, offsets = skin(mesh)
+    faces, offsets = cell.skin()
     adjacent = neighbors(faces, offsets)
     if adjacent is None:
         return False
@@ -137,6 +129,12 @@ def open_surface(mesh: fd.Mesh) -> bool:
 
 def connected_porosity(sheet: Sheet) -> bool:
     """Check connectivity on two spline lattices and the fitted solid surface."""
-    return all(
-        open_pores(phase_samples(sheet.design, n) > 0) for n in (96, 128)
-    ) and open_surface(sheet.mesh)
+    return connected_samples(sheet.design) is not None and open_surface(sheet.mesh)
+
+
+def connected_samples(field: np.ndarray) -> np.ndarray | None:
+    """Keep the finer spline samples only if both pore networks are open."""
+    if not open_pores(phase_samples(field, 96) > 0):
+        return None
+    samples = phase_samples(field, 128)
+    return samples if open_pores(samples > 0) else None

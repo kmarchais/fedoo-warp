@@ -8,7 +8,7 @@ from examples import multiload as ml
 from examples import open_design as od
 from examples import porosity as ps
 from examples.level_set import Sheet
-from examples.periodic_topology import initial, raster
+from examples.periodic_topology import PeriodicCell, initial, raster
 
 
 def test_periodic_cycles() -> None:
@@ -58,13 +58,24 @@ def test_interface_tracks_void_connectivity() -> None:
         cells = kept[
             :, [[i, j, 0, 6] for i, j in zip(ring, np.roll(ring, -1), strict=True)]
         ].reshape(-1, 4)
-        return ps.open_surface(fd.Mesh(grid.nodes, cells, "tet4"))
+        mesh = fd.Mesh(grid.nodes, cells, "tet4")
+        cell = PeriodicCell(mesh)
+        connected = ps.connected_surface(cell)
+        # Compare the reused face count against a separate enumeration.
+        assert cell.euler() == PeriodicCell(mesh).euler()
+        return connected
 
     assert not connected(middle.all(axis=1))
     assert not connected(middle[:, :2].all(axis=1))
     channels = middle.sum(axis=1) >= 2
     assert connected(channels)
     assert not connected(channels | np.isclose(centers, 1.5 / 7).all(axis=1))
+
+
+@pytest.mark.parametrize("copies", [1, 4])
+def test_nonmanifold_edge_rejected(copies: int) -> None:
+    faces = np.tile([0, 1, 2], (copies, 1))
+    assert ps.neighbors(faces, np.zeros((copies, 3, 3), dtype=int)) is None
 
 
 def test_no_disconnected_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

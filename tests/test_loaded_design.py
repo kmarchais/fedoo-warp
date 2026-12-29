@@ -9,6 +9,7 @@ import warp as wp
 
 from examples import loaded_design as ld
 from examples import multiload as ml
+from examples.gyroid.compare import DATA
 from examples.mesh_jobs import mesh_pool, schedule
 from fedoo_warp.periodic import periodic_rve_solve
 
@@ -19,7 +20,7 @@ def test_finer_mesh_checks_the_fitted_solid_again(
     veto: str,
 ) -> None:
     fd.ModelingSpace("3D")
-    mesh = fd.mesh.box_mesh(nx=3, ny=3, nz=3, elm_type="hex8")
+    mesh = fd.Mesh(np.vstack((np.zeros(3), np.eye(3))), np.arange(4)[None, :], "tet4")
     field = np.zeros((4, 4, 4))
     sheet = ld.Sheet(field, mesh, 0.39)
     ref = ml.Design(sheet, np.zeros((3, 3)), np.eye(6), np.empty(0), ml.WITH_SHEAR)
@@ -36,16 +37,17 @@ def test_finer_mesh_checks_the_fitted_solid_again(
     # Fine reference, search candidate, fine candidate. Only Gyz fails.
     tensors = iter(np.diag([1, 1, 1, 1, 1, g]) for g in (1.01, 1.0004, 1.0099))
     monkeypatch.setattr(ld.pt, "mesh_field", remesh)
-    monkeypatch.setattr(ld, "connected_porosity", lambda _: True)
     screens = []
-    monkeypatch.setattr(ld, "screen", lambda sheet: screens.append(sheet) or 0)
-    monkeypatch.setattr(ld, "open_surface", lambda _: veto != "surface")
-    monkeypatch.setattr(ld.pt, "mesh_euler", lambda _: int(veto == "topology"))
+    monkeypatch.setattr(ld, "_lattice_euler", lambda field: screens.append(field) or 0)
+    surfaces = iter([True, veto != "surface"])
+    topology = iter([0, int(veto == "topology")])
+    monkeypatch.setattr(ld, "connected_surface", lambda _: next(surfaces))
+    monkeypatch.setattr(ld.pt.PeriodicCell, "euler", lambda _: next(topology))
     monkeypatch.setattr(ld, "stiffness", lambda _: next(tensors))
     study = ld.Study(ref, 24, 16, verify_cells=28, retain_fields=False)
     assert study.measure(candidate) is None
     np.testing.assert_array_equal(fields, [sheet.design, candidate.design])
-    assert screens == [candidate]
+    np.testing.assert_array_equal(screens, [candidate.design])
     assert len(list(tensors)) == int(veto != "shear")
 
 
@@ -153,6 +155,13 @@ def test_plastic_history_pullback() -> None:
             periodic_rve_solve(
                 mesh, *args, fluctuation_seed=seed, replay_fluctuations=invalid
             )
+
+
+def test_lattice_check_distinguishes_the_connected_design() -> None:
+    with np.load(DATA / "start.npz") as data:
+        field = data["field"]
+    assert ld._lattice_euler(ld.pt.initial()) is None
+    assert ld._lattice_euler(field) == -9
 
 
 def test_parallel_mesh_uses_exact_fitted_field() -> None:

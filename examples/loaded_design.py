@@ -19,10 +19,10 @@ from examples.design import Limits, Transport, Trial, search, strongest_retentio
 from examples.flow_design import HydraulicReplay, improve
 from examples.level_set import Sheet
 from examples.mesh_jobs import schedule
-from examples.nucleation import DIAMETER, screen, stiffness
+from examples.nucleation import DIAMETER, stiffness
 from examples.pore_fem import AXES, Harmonic, Pores, Solve, TetGrid
 from examples.pore_motion import Motion
-from examples.porosity import connected_porosity, open_surface
+from examples.porosity import connected_samples, connected_surface
 
 LOGGER = logging.getLogger(__name__)
 ENDPOINTS = 2
@@ -197,19 +197,26 @@ def screened_tensor(sheet: Sheet, limits: Limits) -> np.ndarray | None:
     return tensor
 
 
+def _lattice_euler(field: np.ndarray) -> int | None:
+    """Check the spline independently of either fitted mesh."""
+    samples = connected_samples(field)
+    if samples is None:
+        return None
+    solid = samples < 0
+    return pt.euler(solid) if pt.wall_fits(solid, DIAMETER) else None
+
+
 def _screened_fields(
     sheet: Sheet, limits: Limits, *, retain: bool, expected_euler: int | None = None
 ) -> tuple[np.ndarray | None, ml.ElasticFields | None, int | None]:
     if sheet.volume > limits.volume:
         return None, None, None
     if expected_euler is None:
-        if not connected_porosity(sheet):
-            return None, None, None
-        try:
-            expected_euler = screen(sheet)
-        except ValueError:
-            return None, None, None
-    elif not open_surface(sheet.mesh) or pt.mesh_euler(sheet.mesh) != expected_euler:
+        expected_euler = _lattice_euler(sheet.design)
+    if expected_euler is None:
+        return None, None, None
+    cell = pt.PeriodicCell(sheet.mesh)
+    if not connected_surface(cell) or cell.euler() != expected_euler:
         return None, None, None
     elastic = ml.ElasticFields(sheet.mesh) if retain else None
     tensor = stiffness(sheet.mesh) if elastic is None else elastic.tensor
@@ -252,15 +259,27 @@ class Study:
             if self.verify_cells is not None:
                 fine = schedule(self.mesh_pool, tasks, field, self.verify_cells, 1)
             fluid = schedule(self.mesh_pool, tasks, -field, self.fluid_cells, None)
+            # The first idle mesh worker can check both lattices while the
+            # parent finishes meshing. Only a scalar crosses the process boundary.
+            lattice = None
+            if self.mesh_pool is not None and not isinstance(sheet, Sheet):
+                lattice = self.mesh_pool.submit(_lattice_euler, field.copy())
+                tasks.callback(lattice.cancel)
             if not isinstance(sheet, Sheet):
                 sheet = pt.mesh_field(field, self.cells)
-            return self._measure(sheet, fine, fluid)
+            expected = None
+            if lattice is not None:
+                expected = lattice.result()
+                if expected is None:
+                    return None
+            return self._measure(sheet, fine, fluid, expected)
 
     def _measure(
         self,
         sheet: Sheet,
         verification: Callable[[], Sheet] | None,
         pore_mesh: Callable[[], Sheet],
+        expected: int | None,
     ) -> Measurement | None:
         # On large meshes reuse the unit-strain solves even for a forward
         # trial. Only an adjoint needs the fields after the plastic paths.
@@ -268,6 +287,7 @@ class Study:
             sheet,
             self.reference.limits,
             retain=self.retain_fields or bool(ml.grid_for(sheet.mesh)),
+            expected_euler=expected,
         )
         if tensor is None:
             return None
