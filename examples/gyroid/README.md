@@ -24,6 +24,7 @@ uv run --isolated --no-project --python 3.12 --with-requirements examples/gyroid
 
 The [driver](__main__.py) reads only the 16³ spline coefficients from the connected starting design. It builds new periodic tetrahedral meshes, solves the reference and the initial cell and attempts two updates. The first run compiles the kernels. The optional CPU sparse solver warning from Fedoo is harmless for this workflow.
 
+- Append `--parallel-mesh` to generate the verification and pore meshes on two extra CPU processes. This uses more memory and can do extra work on rejected shapes. The quality checks run in the same order.
 - Append `--full-space` to search all 4,096 spline controls instead of the span of 12 gradients. The trial step uses periodic smoothing, targets a compression gain and reserves part of the predicted stiffness margin. All acceptance checks stay the same.
 - Append `--steps 0` to measure the connected start only.
 - Append `--output second-run` to use a new directory. Each run writes the starting point and each accepted step. The search stops if no move passes.

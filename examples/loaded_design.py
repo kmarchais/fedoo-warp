@@ -2,6 +2,9 @@
 
 import argparse
 import logging
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +18,7 @@ from examples import periodic_topology as pt
 from examples.design import Limits, Transport, Trial, search, strongest_retention
 from examples.flow_design import HydraulicReplay, improve
 from examples.level_set import Sheet
+from examples.mesh_jobs import schedule
 from examples.nucleation import DIAMETER, screen, stiffness
 from examples.pore_fem import AXES, Pores, Solve, TetGrid
 from examples.pore_motion import Motion
@@ -182,6 +186,7 @@ class Study:
     pore_model: type[Pores] = Pores
     verify_cells: int | None = None
     retain_fields: bool = True
+    mesh_pool: ProcessPoolExecutor | None = None
 
     def __post_init__(self) -> None:
         if self.reference.protected != ml.WITH_SHEAR:
@@ -196,23 +201,40 @@ class Study:
             ref = pt.mesh_field(self.reference.sheet.design, self.verify_cells)
             self.verification = Limits(ref.volume, stiffness(ref.mesh), ml.WITH_SHEAR)
 
-    def measure(self, sheet: Sheet) -> Measurement | None:
-        """Apply every original constraint before scoring deformed transport."""
+    def measure(self, sheet: Sheet | np.ndarray) -> Measurement | None:
+        """Measure a fitted field or reuse the coarse mesh from volume fitting."""
+        field = sheet.design if isinstance(sheet, Sheet) else sheet
+        with ExitStack() as tasks:
+            fine = None
+            if self.verify_cells is not None:
+                fine = schedule(self.mesh_pool, tasks, field, self.verify_cells, 1)
+            fluid = schedule(self.mesh_pool, tasks, -field, self.fluid_cells, None)
+            if not isinstance(sheet, Sheet):
+                sheet = pt.mesh_field(field, self.cells)
+            return self._measure(sheet, fine, fluid)
+
+    def _measure(
+        self,
+        sheet: Sheet,
+        verification: Callable[[], Sheet] | None,
+        pore_mesh: Callable[[], Sheet],
+    ) -> Measurement | None:
         tensor, elastic = _screened_fields(
             sheet, self.reference.limits, retain=self.retain_fields
         )
         if tensor is None:
             return None
-        if self.verify_cells is not None:
+        if verification is not None:
             try:
-                fine = pt.mesh_field(sheet.design, self.verify_cells)
+                fine = verification()
             except meshers.MeshingError as error:
                 LOGGER.info("Rejected verification mesh %s", error)
                 return None
             if screened_tensor(fine, self.verification) is None:
                 LOGGER.info("Rejected at solid resolution %d", self.verify_cells)
                 return None
-        fluid = pores(sheet.design, self.fluid_cells, self.pore_model)
+        mesh = pore_mesh().mesh
+        fluid = self.pore_model(TetGrid(mesh.nodes, np.asarray(mesh.elements)))
         if fluid.networks != 1:
             msg = "Pore discretization does not resolve the connected network"
             raise ValueError(msg)

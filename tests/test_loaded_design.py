@@ -1,5 +1,7 @@
 """Check the checkpoint seam by comparing independent solver invocations."""
 
+from contextlib import ExitStack
+
 import fedoo as fd
 import numpy as np
 import pytest
@@ -7,6 +9,7 @@ import warp as wp
 
 from examples import loaded_design as ld
 from examples import multiload as ml
+from examples.mesh_jobs import mesh_pool, schedule
 from fedoo_warp.periodic import periodic_rve_solve
 
 
@@ -126,3 +129,18 @@ def test_plastic_history_pullback() -> None:
             periodic_rve_solve(
                 mesh, *args, fluctuation_seed=seed, replay_fluctuations=invalid
             )
+
+
+def test_parallel_mesh_uses_exact_fitted_field() -> None:
+    fd.ModelingSpace("3D")
+    original = ld.pt.initial()
+    field = original.copy()
+    with mesh_pool() as pool, ExitStack() as tasks:
+        collect = schedule(pool, tasks, field, 8, None)
+        field.fill(0.0)
+        serial = ld.pt.mesh_field(original, 8, expected_components=None)
+        parallel = collect()
+    np.testing.assert_array_equal(parallel.design, original)
+    np.testing.assert_array_equal(parallel.mesh.nodes, serial.mesh.nodes)
+    np.testing.assert_array_equal(parallel.mesh.elements, serial.mesh.elements)
+    assert parallel.volume == serial.volume
