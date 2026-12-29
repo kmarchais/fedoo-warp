@@ -366,3 +366,25 @@ grid, then adjusts only the uniform offset to respect that grid's volume
 budget. The saved NumPy array contains the design-grid coefficients, with
 the offset first. Use it with `Sheet.build(n, design)` after initializing
 a 3D Fedoo modeling space.
+
+### Spatial wall-width controls
+
+```sh
+uv run --no-project python -m examples.level_set --controls 16 --cells 16 --iterations 3 --verify-cells 28 --law EPICP --output spatial.npy
+```
+
+`--controls 16` places 4,096 width offsets on a 16 × 16 × 16 grid over the
+unit cube. The mesh resolution can change independently. Each surface
+point distributes its sensitivity to eight grid corners using the same
+trilinear weights as the width field. One adjoint per load history gives
+all nodal sensitivities. The updated field still needs fresh trial solves.
+
+The optimizer smooths the force and volume sensitivities with a Gaussian
+of one grid spacing. It removes the first-order volume change and corrects
+the measured volume after remeshing by shifting all offsets equally.
+The saved array uses axis order x, y, z. It contains the design-grid result
+before the verification correction.
+
+Meshers samples this field through a NumPy callback. The controls can vary
+independently on opposite faces, so the resulting cell need not tile
+periodically. The sheet still follows the gyroid centre surface.

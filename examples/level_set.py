@@ -10,6 +10,7 @@ import fedoo as fd
 import meshers
 import numpy as np
 
+from examples import spatial_field
 from examples.graded_gyroid import surface
 from examples.nonlinear_adjoint import edges, scatter
 from examples.resident_shape import PARAMETERS, response
@@ -43,6 +44,16 @@ def basis(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
     return np.stack((np.ones_like(z), *modes(x, y, z)), axis=-1)
 
 
+def valid_width(design: np.ndarray) -> bool:
+    """Bound the sheet width everywhere, including between grid points."""
+    if design.ndim == spatial_field.DIMENSION:
+        if design.shape != (len(design),) * 3 or len(design) < spatial_field.MIN_SIZE:
+            msg = "Expected a cubic grid of controls"
+            raise ValueError(msg)
+        return bool(np.isfinite(design).all() and np.min(design) > -MIN_WIDTH)
+    return bool(np.sum(abs(design)) < MIN_WIDTH)
+
+
 @dataclass
 class Sheet:
     """A design and its independently generated discretization."""
@@ -54,12 +65,18 @@ class Sheet:
     @classmethod
     def build(cls, n: int, design: np.ndarray) -> "Sheet":
         """Mesh a connected gyroid and measure its actual solid volume."""
-        if np.sum(abs(design)) >= MIN_WIDTH:
+        if not valid_width(design):
             msg = "Cannot guarantee a positive level-set width"
             raise ValueError(msg)
 
         def implicit(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
             width = 0.8 - 0.4 * z
+            if design.ndim == spatial_field.DIMENSION:
+                return (
+                    surface(x, y, z)
+                    * width
+                    / (width + spatial_field.interpolate(design, x, y, z))
+                )
             local = width + float(design[0])
             for term, weight in zip(modes(x, y, z), design[1:], strict=True):
                 local += term * float(weight)
@@ -67,6 +84,7 @@ class Sheet:
 
         grid = meshers.generate(
             implicit,
+            compile_expression=design.ndim == 1,
             bounds=(0, 1, 0, 1, 0, 1),
             cells=(n, n, n),
             band=(-1.0, 1.0),
@@ -89,6 +107,13 @@ class Sheet:
         skin = boundary(nodes, cells)
         points = nodes[skin]
         velocity = motion(points, self.design)
+        if self.design.ndim == spatial_field.DIMENSION:
+            return spatial_field.direction(
+                points,
+                len(self.design),
+                np.sum(velocity * gradient[skin], axis=1),
+                np.sum(velocity * normal[skin], axis=1),
+            )
         modes = basis(*points.T)
         force = modes.T @ np.sum(velocity * gradient[skin], axis=1)
         volume = modes.T @ np.sum(velocity * normal[skin], axis=1)
@@ -123,7 +148,12 @@ def motion(points: np.ndarray, design: np.ndarray) -> np.ndarray:
 
     def distance(coords: np.ndarray) -> np.ndarray:
         x, y, z = coords.T
-        return (abs(surface(x, y, z)) - 1) * (0.8 - 0.4 * z) - basis(x, y, z) @ design
+        offset = (
+            spatial_field.interpolate(design, x, y, z)
+            if design.ndim == spatial_field.DIMENSION
+            else basis(x, y, z) @ design
+        )
+        return (abs(surface(x, y, z)) - 1) * (0.8 - 0.4 * z) - offset
 
     delta = 1.0e-6
     normal = np.column_stack([
@@ -143,7 +173,7 @@ def fit(n: int, design: np.ndarray, budget: float) -> Sheet | None:
     best = None
     slope = 0.7
     for _ in range(7):
-        if np.sum(abs(candidate)) >= MIN_WIDTH:
+        if not valid_width(candidate):
             break
         trial = Sheet.build(n, candidate)
         error = trial.volume - budget
@@ -151,13 +181,19 @@ def fit(n: int, design: np.ndarray, budget: float) -> Sheet | None:
             best = trial
             if abs(error) < 1.0e-4 * budget:
                 break
-        candidate[0] -= (error + 2.0e-5 * budget) / slope
+        correction = (error + 2.0e-5 * budget) / slope
+        if candidate.ndim == 1:
+            candidate[0] -= correction
+        else:
+            candidate -= correction
     return best
 
 
-def optimize(n: int, iterations: int, law: str) -> Sheet:
+def optimize(
+    n: int, iterations: int, law: str, *, controls: int | None = None
+) -> Sheet:
     """Accept only measured force gains within the initial material budget."""
-    current = Sheet.build(n, np.zeros(MODES))
+    current = Sheet.build(n, np.zeros(MODES if controls is None else (controls,) * 3))
     budget = current.volume
     value, gradient = response(current.mesh, law)
     LOGGER.info(
@@ -202,12 +238,12 @@ def verify(n: int, design: np.ndarray, law: str) -> None:
     ):
         force, _ = response(sheet.mesh, law, gradient=False)
         LOGGER.info(
-            "%s: %d Tet4 %.9g N volume %.9g offset %.9g",
+            "%s: %d Tet4 %.9g N volume %.9g mean control or offset %.9g",
             label,
             len(np.asarray(sheet.mesh.elements)),
             force,
             sheet.volume,
-            sheet.design[0],
+            sheet.design[0] if design.ndim == 1 else np.mean(sheet.design),
         )
 
 
@@ -219,10 +255,16 @@ if __name__ == "__main__":
     parser.add_argument("--law", choices=tuple(PARAMETERS), default="EPICP")
     parser.add_argument("--verify-cells", type=int)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--controls", type=int, help="Spatial controls per axis")
     args = parser.parse_args()
     fd.ModelingSpace("3D")
-    result = optimize(args.cells, args.iterations, args.law)
-    LOGGER.info("Coefficients %s", result.design)
+    result = optimize(args.cells, args.iterations, args.law, controls=args.controls)
+    LOGGER.info(
+        "%d controls, range %.6g to %.6g",
+        result.design.size,
+        result.design.min(),
+        result.design.max(),
+    )
     if args.output is not None:
         np.save(args.output, result.design)
     if args.verify_cells is not None:
