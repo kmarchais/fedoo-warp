@@ -766,6 +766,7 @@ def periodic_rve_solve(
     device: str = "cuda:0",
     axial_sensitivity: bool = False,
     sensitivity_axis: int = 2,
+    record_fluctuations: bool = False,
 ) -> dict[str, Any]:
     r"""Solve a nonlinear periodic cell for a history of macroscopic gradients.
 
@@ -817,6 +818,9 @@ def periodic_rve_solve(
     sensitivity_axis : int
         Select the normal stress component for the adjoint, x (0), y (1)
         or z (2, default). The prescribed load history is independent.
+    record_fluctuations : bool
+        Save each accepted fluctuation in ``fluctuation_history``, with shape
+        (steps, 3, periodic nodes). The affine part is excluded.
 
     """
     if law_name not in {"NEOHC", "EPCHA", "EPICP", "ZENER_closed", "PRONK_closed"}:
@@ -883,7 +887,18 @@ def periodic_rve_solve(
         rhs = wp.zeros(n_per, dtype=Vector3D)
         avg_s = wp.zeros((6, n_gp), dtype=Float64)
         stress_history: list[np.ndarray] = []
+        fluctuations: list[np.ndarray] = []
         cg_iters_total = 0
+
+        def accepted_history() -> dict[str, Any]:
+            history = {
+                "macro_stress": np.stack(stress_history),
+                "fluctuation": displacement.numpy().T,
+                "cg_iterations": cg_iters_total,
+            }
+            if record_fluctuations:
+                history["fluctuation_history"] = np.stack(fluctuations)
+            return history
 
         if law_name in {"ZENER_closed", "PRONK_closed"}:
             zener = 1 if law_name == "ZENER_closed" else 0
@@ -1014,11 +1029,9 @@ def periodic_rve_solve(
                 wp.copy(prev_s, trial_s)
                 wp.copy(w_old, w_new)
                 stress_history.append(avg_s.numpy().sum(axis=1))
-            return {
-                "macro_stress": np.stack(stress_history),
-                "fluctuation": displacement.numpy().T,
-                "cg_iterations": cg_iters_total,
-            }
+                if record_fluctuations:
+                    fluctuations.append(displacement.numpy().T.copy())
+            return accepted_history()
 
         checkpoints = []
         # Nonlinear periodic Newton (NEOHC, EPCHA, EPICP)
@@ -1182,12 +1195,10 @@ def periodic_rve_solve(
                 wp.copy(old_strain, trial_strain)
                 wp.copy(old_state, trial_state)
             stress_history.append(avg_s.numpy().sum(axis=1))
+            if record_fluctuations:
+                fluctuations.append(displacement.numpy().T.copy())
 
-        result: dict[str, Any] = {
-            "macro_stress": np.stack(stress_history),
-            "fluctuation": displacement.numpy().T,
-            "cg_iterations": cg_iters_total,
-        }
+        result = accepted_history()
 
         if axial_sensitivity:
             result["axial_sensitivity"], result["axial_coordinates"] = _reverse_epicp(
