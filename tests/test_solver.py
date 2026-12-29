@@ -14,7 +14,7 @@ def test_plate(device: str) -> None:
     problem.solve()
     reference = problem.get_disp().copy()
     problem = plate(11)
-    problem.set_solver(fw.solve, device=device)  # ty: ignore[invalid-argument-type]  # Fedoo documents callable solvers but annotates only str.
+    problem.set_solver(fw.solve, device=device)
     problem.solve()
     np.testing.assert_allclose(problem.get_disp(), reference, rtol=1e-9, atol=1e-15)
 

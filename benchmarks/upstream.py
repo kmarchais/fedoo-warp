@@ -24,7 +24,7 @@ def upstream(
     )
     a = fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1)
     p = fd.problem.NonLinear(a)
-    p.set_solver(solver)  # ty: ignore[invalid-argument-type]  # Fedoo accepts callable solvers despite its str annotation.
+    p.set_solver(solver)
     p.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0)
     load = np.full(n, 275.0 / (n - 1))
     load[[0, -1]] *= 0.5
