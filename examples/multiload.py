@@ -6,15 +6,16 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import fedoo as fd
 import numpy as np
+import warp as wp
 
 from examples import design as rules
 from examples.gyroid_shape import DEPTHS
 from examples.level_set import Sheet
-from examples.nonlinear_adjoint import BULK, SHEAR, edges, scatter
+from examples.nonlinear_adjoint import BULK, SHEAR, Real
 from examples.nucleation import DIAMETER, PROPERTIES, screen
 from examples.periodic_topology import AXES, SIZE, fit, initial, project_gradients
 from fedoo_warp.periodic import (
@@ -88,35 +89,75 @@ def compression(
     return -result["macro_stress"][:, axis], result["axial_coordinates"]
 
 
+if TYPE_CHECKING:
+    VectorFields = TetCells = ScalarFields = Any
+else:
+    VectorFields = wp.array2d[wp.vec3d]
+    TetCells = wp.array2d[wp.int32]
+    ScalarFields = wp.array2d[wp.float64]
+
+
+@wp.kernel  # ty: ignore[dynamic-function-decorator-return]  # Warp JIT returns a kernel.
+def _elastic_energy(
+    points: VectorFields,
+    cells: TetCells,
+    motion: VectorFields,
+    macro: wp.array[wp.mat33d],
+    energy: ScalarFields,
+) -> None:
+    """Twice the elastic energy for one modulus constraint and tetrahedron."""
+    mode, tet = wp.tid()  # ty: ignore[invalid-assignment,not-iterable]  # Two-dimensional launch.
+    a, b, c, d = cells[tet, 0], cells[tet, 1], cells[tet, 2], cells[tet, 3]
+    x = points[mode, a]
+    u = motion[mode, a]
+    shape = wp.matrix_from_cols(
+        points[mode, b] - x, points[mode, c] - x, points[mode, d] - x
+    )
+    delta = wp.matrix_from_cols(
+        motion[mode, b] - u, motion[mode, c] - u, motion[mode, d] - u
+    )
+    gradient = delta * wp.inverse(shape)
+    strain = macro[mode] + Real(0.5) * (gradient + wp.transpose(gradient))
+    trace = wp.trace(strain)
+    twice_shear = Real(2.0) * Real(SHEAR)
+    lame = Real(BULK) - twice_shear / Real(3.0)
+    density = twice_shear * wp.ddot(strain, strain) + lame * trace * trace
+    energy[mode, tet] = wp.abs(wp.determinant(shape)) * density / Real(6.0)
+
+
+def _modulus_gradients(
+    mesh: fd.Mesh, fields: np.ndarray, modes: np.ndarray, labels: np.ndarray
+) -> np.ndarray:
+    """Differentiate all stationary energies with separate node adjoints."""
+    count = len(modes)
+    if not count:
+        return np.empty((0, mesh.n_nodes, 3))
+    macro = np.zeros((count, 3, 3))
+    macro[:, (0, 1, 2), (0, 1, 2)] = modes[:, :3]
+    macro[:, (0, 0, 1), (1, 2, 2)] = modes[:, 3:] / 2
+    macro[:, (1, 2, 2), (0, 0, 1)] = modes[:, 3:] / 2
+    motion = np.einsum("ni,ijk->njk", modes, fields)
+    points = wp.array(
+        np.tile(mesh.nodes, (count, 1, 1)), dtype=wp.vec3d, requires_grad=True
+    )
+    energy = wp.empty((count, mesh.n_elements), dtype=Real, requires_grad=True)
+    inputs = [
+        points,
+        wp.array(mesh.elements, dtype=wp.int32),
+        wp.array(motion[:, labels], dtype=wp.vec3d),
+        wp.array(macro, dtype=wp.mat33d),
+    ]
+    with wp.Tape() as tape:
+        wp.launch(_elastic_energy, energy.shape, inputs=inputs, outputs=[energy])
+    tape.backward(grads={energy: wp.ones_like(energy, requires_grad=False)})
+    return points.grad.numpy()
+
+
 def modulus_gradient(
     mesh: fd.Mesh, fields: np.ndarray, macro: np.ndarray
 ) -> np.ndarray:
-    r"""Differentiate elastic energy at unit normal or engineering shear strain.
-
-    The strain vector is the normalized compliance column S[:, i] / S[i, i].
-    Its other components and the periodic fluctuation are stationary in
-    the energy, leaving the volume and inverse-Jacobian terms.
-    """
-    cells = np.asarray(mesh.elements)
-    shape = edges(mesh.nodes, cells)
-    inverse = np.linalg.inv(shape)
-    mapped, _ = periodic_mapping(mesh)
-    fluctuation = np.einsum("i,ijk->jk", macro, fields)
-    gradient = edges(fluctuation, mapped) @ inverse
-    total = gradient + np.diag(macro[:3])
-    total[:, (0, 0, 1), (1, 2, 2)] += macro[3:]
-    strain = 0.5 * (total + total.transpose(0, 2, 1))
-    trace = np.trace(strain, axis1=1, axis2=2)
-    stress = 2 * SHEAR * strain + (BULK - 2 * SHEAR / 3) * trace[
-        :, None, None
-    ] * np.eye(3)
-    energy = np.sum(strain * stress, axis=(1, 2))
-    pullback = (
-        energy[:, None, None] * np.eye(3) - 2 * gradient.transpose(0, 2, 1) @ stress
-    )
-    volume = np.abs(np.linalg.det(shape)) / 6
-    terms = volume[:, None, None] * (pullback @ inverse.transpose(0, 2, 1))
-    return scatter(terms, cells, mesh.n_nodes).reshape(-1, 3)
+    """Differentiate a modulus under one normalized compliance column."""
+    return _modulus_gradients(mesh, fields, macro[None, :], labels_for(mesh))[0]
 
 
 @dataclass
@@ -165,19 +206,17 @@ def evaluate(
     if mesh.elm_type != "tet4":
         msg = "Shape sensitivities require Tet4 elements"
         raise ValueError(msg)
-    paths = (
-        None if fluctuation is None else reduced_history(labels_for(mesh), fluctuation)
-    )
+    labels = labels_for(mesh)
+    paths = None if fluctuation is None else reduced_history(labels, fluctuation)
     tensor, fields = periodic_elastic_fields(
         mesh, np.tile([BULK, SHEAR], (mesh.n_elements, 1))
     )
     np.testing.assert_allclose(tensor, tensor.T, atol=1.0e-5, rtol=1.0e-8)
     np.linalg.cholesky(tensor)
     compliance = np.linalg.inv(tensor)
-    constraints = [
-        modulus_gradient(mesh, fields, compliance[:, i] / compliance[i, i])
-        for i in protected
-    ]
+    # Unit normal or engineering shear with all other stresses relaxed.
+    modes = (compliance / compliance.diagonal()).T[list(protected)]
+    constraints = _modulus_gradients(mesh, fields, modes, labels)
     loads, derivatives = zip(
         *(
             compression(mesh, axis, replay=None if paths is None else paths[axis])
