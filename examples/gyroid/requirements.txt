@@ -1,0 +1,7 @@
+fedoo @ https://github.com/kmarchais/fedoo/archive/278eb52f1aec0c4769d96122be43f0b083da28b7.zip
+simcoon-warp @ https://github.com/kmarchais/simcoon-warp/archive/ede9c9647858005596c89e1c609da647dbe1bfbd.zip
+meshers==0.4.1
+numpy==2.5.5
+scipy==1.18.1
+simcoon==2.7.1
+warp-lang==1.20.1
