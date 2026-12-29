@@ -61,6 +61,10 @@ def test_multiload_derivatives() -> None:
     design = evaluate(sheet, WITH_SHEAR)
     _, path = loaded_design.mechanics(sheet.mesh)
     elastic = multiload.ElasticFields(sheet.mesh)
+    predicted = loaded_design.mechanics(sheet.mesh, elastic)
+    np.testing.assert_allclose(predicted[0], design.stress, rtol=1.0e-9)
+    np.testing.assert_allclose(predicted[1], path, rtol=1.0e-7, atol=1.0e-11)
+    path = predicted[1]
     replay = evaluate(sheet, WITH_SHEAR, fluctuation=path, elastic=elastic)
     np.testing.assert_allclose(replay.stress, design.stress, rtol=1.0e-9)
     np.testing.assert_allclose(

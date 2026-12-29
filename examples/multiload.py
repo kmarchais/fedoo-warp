@@ -63,6 +63,7 @@ def load_path(  # ruff: ignore[too-many-parameters] - Mirror the solver's keywor
     record: bool = False,
     seed: np.ndarray | None = None,
     replay: np.ndarray | None = None,
+    predictor: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Start from virgin material and constrain both transverse macro strains."""
     history = np.zeros((len(DEPTHS), 3, 3))
@@ -79,6 +80,7 @@ def load_path(  # ruff: ignore[too-many-parameters] - Mirror the solver's keywor
         record_fluctuations=record,
         fluctuation_seed=seed,
         replay_fluctuations=replay,
+        ramp_predictor=predictor,
     )
 
 

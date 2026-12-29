@@ -3,7 +3,7 @@
 import argparse
 import logging
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +20,7 @@ from examples.flow_design import HydraulicReplay, improve
 from examples.level_set import Sheet
 from examples.mesh_jobs import schedule
 from examples.nucleation import DIAMETER, screen, stiffness
-from examples.pore_fem import AXES, Pores, Solve, TetGrid
+from examples.pore_fem import AXES, Harmonic, Pores, Solve, TetGrid
 from examples.pore_motion import Motion
 from examples.porosity import connected_porosity, open_surface
 
@@ -28,16 +28,40 @@ LOGGER = logging.getLogger(__name__)
 ENDPOINTS = 2
 
 
-def mechanics(mesh: fd.Mesh) -> tuple[np.ndarray, np.ndarray]:
+def mechanics(
+    mesh: fd.Mesh, elastic: ml.ElasticFields | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """Measure stresses and accepted periodic fluctuations in physical node order."""
     labels = ml.labels_for(mesh)
     paths = []
     stress = []
     for i in AXES:
-        result = ml.load_path(mesh, i, record=True)
+        predictor = None if elastic is None else -ml.DEPTHS[0] * elastic.fields[i]
+        result = ml.load_path(mesh, i, record=True, predictor=predictor)
         stress.append(-result["macro_stress"][:, i])
         paths.append(result["fluctuation_history"].transpose(0, 2, 1)[:, labels])
     return np.stack(stress), np.stack(paths)
+
+
+def _coupled_fields(
+    sheet: Sheet, fluid: Pores, elastic: ml.ElasticFields | None, *, parallel: bool
+) -> tuple[np.ndarray, np.ndarray, Motion, Harmonic]:
+    """Prepare the reference pore mesh independently of the solid GPU solve."""
+
+    def prepare() -> tuple[Motion, Harmonic]:
+        return Motion(_tet_grid(sheet), fluid), fluid.harmonic()
+
+    # Only the lift needs the accepted displacements. The reference wall
+    # projection and Laplacian are CPU work independent of all three loads.
+    if not parallel:
+        stress, path = mechanics(sheet.mesh, elastic)
+        motion, system = prepare()
+    else:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(prepare)
+            stress, path = mechanics(sheet.mesh, elastic)
+            motion, system = pending.result()
+    return stress, path, motion, system
 
 
 def pores(field: np.ndarray, n: int, model: type[Pores] = Pores) -> Pores:
@@ -47,10 +71,14 @@ def pores(field: np.ndarray, n: int, model: type[Pores] = Pores) -> Pores:
 
 
 def track(
-    motion: Motion, fluctuation: np.ndarray, solve: Solve = spsolve
+    motion: Motion,
+    fluctuation: np.ndarray,
+    solve: Solve = spsolve,
+    *,
+    system: Harmonic | None = None,
 ) -> tuple[Transport, np.ndarray]:
     """Solve Stokes at equilibrium after each independent J2 increment."""
-    extended = motion.lift(fluctuation)
+    extended = motion.lift(fluctuation, system)
     fluid = motion.fluid
     baseline = fluid.permeability(fluid.grid.nodes, 1.0, solve)
     loaded, defects = _track_loaded(motion, fluctuation, extended, solve)
@@ -73,11 +101,15 @@ def _keep_minima(
 
 
 def track_with_replay(
-    motion: Motion, fluctuation: np.ndarray, solve: Solve = spsolve
+    motion: Motion,
+    fluctuation: np.ndarray,
+    solve: Solve = spsolve,
+    *,
+    system: Harmonic | None = None,
 ) -> tuple[Transport, np.ndarray, HydraulicReplay]:
     """Retain the first minimum per axis, matching argmin in the gradient pass."""
     fluid = motion.fluid
-    system = fluid.harmonic()
+    system = system or fluid.harmonic()
     extended = motion.lift(fluctuation, system)
     baseline, unloaded = fluid.response(fluid.grid.nodes, 1.0, solve)
     # A solver can overwrite its output buffer on the next call.
@@ -230,8 +262,12 @@ class Study:
         verification: Callable[[], Sheet] | None,
         pore_mesh: Callable[[], Sheet],
     ) -> Measurement | None:
+        # On large meshes reuse the unit-strain solves even for a forward
+        # trial. Only an adjoint needs the fields after the plastic paths.
         tensor, elastic, characteristic = _screened_fields(
-            sheet, self.reference.limits, retain=self.retain_fields
+            sheet,
+            self.reference.limits,
+            retain=self.retain_fields or bool(ml.grid_for(sheet.mesh)),
         )
         if tensor is None:
             return None
@@ -256,12 +292,16 @@ class Study:
         if fluid.networks != 1:
             msg = "Pore discretization does not resolve the connected network"
             raise ValueError(msg)
-        stress, path = mechanics(sheet.mesh)
-        motion = Motion(_tet_grid(sheet), fluid)
+
+        stress, path, motion, system = _coupled_fields(
+            sheet, fluid, elastic, parallel=self.mesh_pool is not None
+        )
         if self.retain_fields:
-            flow, defects, replay = track_with_replay(motion, path, self.solve)
+            flow, defects, replay = track_with_replay(
+                motion, path, self.solve, system=system
+            )
         else:
-            flow, defects = track(motion, path, self.solve)
+            flow, defects = track(motion, path, self.solve, system=system)
             replay = None
         return Measurement(
             sheet,
@@ -274,7 +314,7 @@ class Study:
             motion,
             path,
             replay,
-            elastic,
+            elastic if self.retain_fields else None,
         )
 
     def evaluate(self, field: np.ndarray) -> Measurement | None:
