@@ -10,7 +10,7 @@ from examples.pore_assembly import WarpPores
 from examples.pore_fem import Pores, TetGrid
 from examples.pore_gpu import RepeatedPores, WarpMinres
 from examples.pore_gradient import hydraulic_gradient, motion_gradient
-from examples.pore_motion import Motion, closest
+from examples.pore_motion import Motion, closest, projection
 
 
 def slit(n: int) -> TetGrid:
@@ -65,6 +65,25 @@ def test_closest_point_face_edge_vertex() -> None:
     weights, gap = closest(tri - samples[:, None, :])
     np.testing.assert_allclose(weights, [[0.5, 0.25, 0.25], [0.5, 0.5, 0], [1, 0, 0]])
     np.testing.assert_allclose(gap, 1.0)
+
+
+def test_periodic_projection_matches_all_faces() -> None:
+    grid = slit(4)
+    # Distort the wall so the nearest centroid need not own the closest point.
+    grid.nodes[:, 1] += 0.08 * np.sin(2 * np.pi * grid.nodes[:, 0])
+    targets = np.random.default_rng(42).random((64, 3))
+    triangles = grid.nodes[grid.interface()]
+    centers = triangles.mean(axis=1)
+    projection_matrix, gap = projection(grid, targets)
+    delta = projection_matrix @ grid.nodes - targets
+    expected = []
+    for point in targets:
+        offsets = triangles - point - np.rint(centers - point)[:, None]
+        expected.append(closest(offsets)[1].min())
+    np.testing.assert_allclose(
+        np.linalg.norm(delta - np.rint(delta), axis=1), expected, atol=1.0e-14
+    )
+    np.testing.assert_allclose(gap, max(expected), atol=1.0e-14)
 
 
 def test_stokes_shape_gradient_on_deformed_slit() -> None:

@@ -46,9 +46,16 @@ class TetGrid:
         """Remove internal faces and paired cuts, leaving only the pore wall."""
         faces = self.cells[:, FACES].reshape(-1, 3)
         labels = self.pairing()[faces]
-        _, indices, count = np.unique(
-            np.sort(labels, axis=1), axis=0, return_index=True, return_counts=True
-        )
+        # Encode sorted triples without changing lexicographic face order.
+        size = int(labels.max()) + 1
+        triples = np.sort(labels, axis=1)
+        if size**3 <= np.iinfo(np.intp).max:
+            keys = np.ravel_multi_index(triples.T, (size,) * 3)
+            _, indices, count = np.unique(keys, return_index=True, return_counts=True)
+        else:
+            _, indices, count = np.unique(
+                triples, axis=0, return_index=True, return_counts=True
+            )
         if np.any(count > MAX_INCIDENT):
             msg = "Nonmanifold periodic mesh"
             raise ValueError(msg)

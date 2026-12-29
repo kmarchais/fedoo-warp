@@ -38,20 +38,41 @@ def closest(triangles: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return weights, dist
 
 
+def _candidates(
+    triangles: np.ndarray, targets: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cull triangles using the periodic distance to a known point on the wall."""
+    centers = triangles.mean(axis=1)
+    radius = np.linalg.norm(triangles - centers[:, None], axis=2).max()
+    tree = KDTree(centers % 1, boxsize=1.0)
+    # The nearest centroid's triangle gives an upper bound on the true gap.
+    nearest = tree.query(targets)[1]
+    seed = triangles[nearest] - targets[:, None]
+    seed -= np.rint(centers[nearest] - targets)[:, None]
+    _, bound = closest(seed)
+    bound += 16 * np.finfo(float).eps
+    near = tree.query_ball_point(targets, bound + radius)
+    rows = np.repeat(np.arange(len(targets)), [len(group) for group in near])
+    ids = np.concatenate(near).astype(int)
+    # A periodic triangle whose bounding box misses the ball cannot win.
+    shift = np.rint(centers[ids] - targets[rows])
+    local = targets[rows] + shift
+    keep = np.all(
+        (triangles.min(axis=1)[ids] - local <= bound[rows, None])
+        & (local - triangles.max(axis=1)[ids] <= bound[rows, None]),
+        axis=1,
+    )
+    rows, ids = rows[keep], ids[keep]
+    offsets = triangles[ids] - targets[rows, None]
+    offsets -= shift[keep, None]
+    return rows, ids, offsets
+
+
 def projection(solid: TetGrid, targets: np.ndarray) -> tuple[csr_matrix, float]:
     """Project wall samples onto the nearest periodic copy of the solid."""
     faces = solid.interface()
     triangles = solid.nodes[faces]
-    centers = triangles.mean(axis=1)
-    radius = np.linalg.norm(triangles - centers[:, None], axis=2).max()
-    tree = KDTree(centers % 1, boxsize=1.0)
-    # A centroid supplies an upper bound on the distance to the surface.
-    reach = tree.query(targets)[0] + radius
-    near = tree.query_ball_point(targets, reach)
-    rows = np.repeat(np.arange(len(targets)), [len(group) for group in near])
-    ids = np.concatenate(near).astype(int)
-    offsets = triangles[ids] - targets[rows, None]
-    offsets -= np.rint(centers[ids] - targets[rows])[:, None]
+    rows, ids, offsets = _candidates(triangles, targets)
     weights, distance = closest(offsets)
     first = np.lexsort((distance, rows))[np.r_[0, np.cumsum(np.bincount(rows))[:-1]]]
     trace = csr_matrix(
