@@ -4,6 +4,7 @@ import argparse
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import combinations
 from pathlib import Path
 
 import fedoo as fd
@@ -23,6 +24,8 @@ from fedoo_warp.periodic import (
 LOGGER = logging.getLogger(__name__)
 WEIGHTS = np.array([0.2, 0.2, 0.6])
 MAX_STEP = 0.14
+TRANSVERSE = (0, 1)
+WITH_SHEAR = (*TRANSVERSE, 3, 4, 5)
 
 
 def compression(mesh: fd.Mesh, axis: int) -> tuple[np.ndarray, np.ndarray]:
@@ -44,7 +47,7 @@ def compression(mesh: fd.Mesh, axis: int) -> tuple[np.ndarray, np.ndarray]:
 def modulus_gradient(
     mesh: fd.Mesh, fields: np.ndarray, macro: np.ndarray
 ) -> np.ndarray:
-    r"""Differentiate elastic energy at unit extension and zero lateral stress.
+    r"""Differentiate elastic energy at unit normal or engineering shear strain.
 
     The strain vector is the normalized compliance column S[:, i] / S[i, i].
     Its other components and the periodic fluctuation are stationary in
@@ -80,6 +83,7 @@ class Design:
     stress: np.ndarray
     tensor: np.ndarray
     gradients: np.ndarray
+    protected: tuple[int, ...] = TRANSVERSE
 
     @property
     def objective(self) -> float:
@@ -89,18 +93,24 @@ class Design:
     @property
     def young(self) -> np.ndarray:
         """Young's moduli under uniaxial stress in MPa."""
-        return 1 / np.diag(np.linalg.inv(self.tensor))[:3]
+        return self.moduli[:3]
+
+    @property
+    def moduli(self) -> np.ndarray:
+        """Young's and shear moduli in xx, yy, zz, xy, xz, yz order, in MPa."""
+        return 1 / np.diag(np.linalg.inv(self.tensor))
 
     def feasible(self, reference: "Design") -> bool:
-        """Check each transverse modulus separately against the original gyroid."""
+        """Check the volume cap and every modulus floor set by the reference."""
+        indices = list(reference.protected)
         return bool(
             self.sheet.volume <= reference.sheet.volume
-            and np.all(self.young[:2] >= reference.young[:2])
+            and np.all(self.moduli[indices] >= reference.moduli[indices])
         )
 
 
-def evaluate(sheet: Sheet) -> Design:
-    """Compute the weighted objective, both constraints and their shape gradients."""
+def evaluate(sheet: Sheet, protected: tuple[int, ...] = TRANSVERSE) -> Design:
+    """Compute three load paths and derivatives for the selected modulus floors."""
     mesh = sheet.mesh
     if mesh.elm_type != "tet4":
         msg = "Shape sensitivities require Tet4 elements"
@@ -111,53 +121,69 @@ def evaluate(sheet: Sheet) -> Design:
     np.testing.assert_allclose(tensor, tensor.T, atol=1.0e-5, rtol=1.0e-8)
     np.linalg.cholesky(tensor)
     compliance = np.linalg.inv(tensor)
-    transverse = [
+    constraints = [
         modulus_gradient(mesh, fields, compliance[:, i] / compliance[i, i])
-        for i in (0, 1)
+        for i in protected
     ]
     loads, derivatives = zip(*(compression(mesh, axis) for axis in AXES), strict=True)
     objective = np.einsum("i,ijk->jk", WEIGHTS, np.stack(derivatives))
-    return Design(sheet, np.stack(loads), tensor, np.stack([objective, *transverse]))
+    return Design(
+        sheet, np.stack(loads), tensor, np.stack([objective, *constraints]), protected
+    )
 
 
 def projected(design: Design) -> tuple[np.ndarray, np.ndarray]:
     """Relative derivatives and smooth volume-preserving steps on the spline grid."""
-    scale = np.r_[design.objective, design.young[:2]]
+    scale = np.r_[design.objective, design.moduli[list(design.protected)]]
     return project_gradients(design.sheet, design.gradients / scale[:, None, None])
 
 
+def multipliers(block: np.ndarray, rhs: np.ndarray) -> np.ndarray:
+    """Solve the small dual problem by enumerating active stiffness limits."""
+    count = len(rhs)
+    for k in range(count + 1):
+        for subset in combinations(range(count), k):
+            active = list(subset)
+            dual = np.zeros(count)
+            if active:
+                dual[active] = np.linalg.lstsq(
+                    block[np.ix_(active, active)], rhs[active], rcond=None
+                )[0]
+            if np.all(dual >= 0) and np.all(block @ dual >= rhs - 1.0e-12):
+                return dual
+    msg = "No feasible active set"
+    raise ValueError(msg)
+
+
 def constrained_direction(current: Design, reference: Design) -> np.ndarray:
-    """Project the weighted gradient against the two stiffness constraints.
+    """Project the weighted gradient against the stiffness constraints.
 
     Reserve headroom for remeshing when a modulus is close to its floor.
-    Enumerate the four possible active sets of the linearized inequalities.
-    Actual acceptance always uses both measured moduli.
+    Enumerate the active sets of the linearized inequalities. Acceptance
+    always uses the measured moduli after remeshing.
     """
+    if current.protected != reference.protected:
+        msg = "Expected gradients for every protected modulus"
+        raise ValueError(msg)
     loads, steps = projected(current)
-    slack = (current.young[:2] - reference.young[:2]) / current.young[:2]
+    indices = list(reference.protected)
+    slack = 1 - reference.moduli[indices] / current.moduli[indices]
     # At the floor, target a fractional stiffness gain proportional to
     # the predicted score gain. A stiffer design can spend its surplus.
     margin = 1.5
-    basis = np.eye(3)
+    size = 1 + len(indices)
+    basis = np.eye(size)
     basis[1:, 0] = -margin
-    metric = loads.reshape(3, -1) @ steps.reshape(3, -1).T
+    metric = loads.reshape(size, -1) @ steps.reshape(size, -1).T
     reduced = basis @ metric @ basis.T
     slack = slack * np.max(abs(steps[0])) / MAX_STEP
-    for active in ([], [0], [1], [0, 1]):
-        dual = np.zeros(2)
-        block = reduced[1:, 1:]
-        rhs = -slack - reduced[1:, 0]
-        if active:
-            dual[active] = np.linalg.lstsq(
-                block[np.ix_(active, active)], rhs[active], rcond=None
-            )[0]
-        if np.all(dual >= 0) and np.all(block @ dual >= rhs - 1.0e-12):
-            change = np.einsum("i,ijkl->jkl", np.r_[1, dual] @ basis, steps)
-            scale = np.max(abs(change))
-            if scale > 0:
-                return change / scale
-    msg = "No feasible ascent direction"
-    raise ValueError(msg)
+    dual = multipliers(reduced[1:, 1:], -slack - reduced[1:, 0])
+    change = np.einsum("i,ijkl->jkl", np.r_[1, dual] @ basis, steps)
+    scale = np.max(abs(change))
+    if not scale > 0:
+        msg = "No feasible ascent direction"
+        raise ValueError(msg)
+    return change / scale
 
 
 def perforated() -> np.ndarray:
@@ -207,7 +233,7 @@ def iterate(
                 screen(sheet)
             except ValueError:
                 continue
-            candidate = evaluate(sheet)
+            candidate = evaluate(sheet, reference.protected)
             LOGGER.info(
                 "Score %.6f MPa, E %s MPa", candidate.objective, candidate.young
             )
@@ -222,27 +248,28 @@ def iterate(
             return
 
 
-def remesh(field: np.ndarray, n: int, budget: float) -> Design:
+def remesh(
+    field: np.ndarray, n: int, budget: float, protected: tuple[int, ...] = TRANSVERSE
+) -> Design:
     """Evaluate the actual solid after adjusting the threshold on the selected mesh."""
     sheet = fit(field, n, budget, DIAMETER)
     if sheet is None:
         msg = "Could not fit a connected cell within the volume and wall limits"
         raise ValueError(msg)
     screen(sheet)
-    return evaluate(sheet)
+    return evaluate(sheet, protected)
 
 
 def report(label: str, design: Design) -> None:
-    """Show normal responses in x, y, z order and the unconstrained xy shear modulus."""
-    shear_xy = 1 / np.linalg.inv(design.tensor)[3, 3]
+    """Show normal responses in x, y, z order and shear in xy, xz, yz order."""
     LOGGER.info(
-        "%s: solid %.6f, stress %s MPa, score %.6f MPa, E %s MPa, Gxy %.6f MPa",
+        "%s: solid %.6f, stress %s MPa, score %.6f MPa, E %s MPa, G %s MPa",
         label,
         design.sheet.volume,
         design.stress[:, -1],
         design.objective,
         design.young,
-        shear_xy,
+        design.moduli[3:],
     )
 
 

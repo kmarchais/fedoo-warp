@@ -1,4 +1,4 @@
-"""Exercise both stiffness floors and independent plastic paths on a porous cube."""
+"""Exercise stiffness floors and independent plastic paths on a porous cube."""
 
 import fedoo as fd
 import numpy as np
@@ -7,7 +7,7 @@ import warp as wp
 
 from examples import multiload
 from examples.level_set import Sheet
-from examples.multiload import Design, evaluate
+from examples.multiload import WITH_SHEAR, Design, evaluate
 from examples.nonlinear_adjoint import YOUNG
 from examples.periodic_topology import initial
 
@@ -37,12 +37,12 @@ def test_straight_channel_modulus() -> None:
 def test_separate_modulus_floors() -> None:
     sheet = porous_cube()
     loads = np.array([[10.0], [20.0], [30.0]])
-    ref = Design(sheet, loads, np.eye(6), np.zeros(0))
+    ref = Design(sheet, loads, np.eye(6), np.zeros(0), WITH_SHEAR)
     assert ref.objective == 24.0
     assert ref.feasible(ref)
     larger = Sheet(sheet.design, sheet.mesh, sheet.volume + 0.001)
     assert not Design(larger, loads, 2 * np.eye(6), np.zeros(0)).feasible(ref)
-    for weak in (0, 1):
+    for weak in (0, 1, 3, 4, 5):
         tensor = 2 * np.eye(6)
         tensor[weak, weak] = 0.99
         assert not Design(sheet, loads, tensor, np.zeros(0)).feasible(ref)
@@ -50,12 +50,15 @@ def test_separate_modulus_floors() -> None:
     tensor = 2 * np.eye(6)
     tensor[0, 1] = tensor[1, 0] = 1.5
     assert not Design(sheet, loads, tensor, np.zeros(0)).feasible(ref)
+    tensor = 2 * np.eye(6)
+    tensor[3, 5] = tensor[5, 3] = 1.5
+    assert not Design(sheet, loads, tensor, np.zeros(0)).feasible(ref)
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
 def test_multiload_derivatives() -> None:
     sheet = porous_cube()
-    design = evaluate(sheet)
+    design = evaluate(sheet, WITH_SHEAR)
     np.testing.assert_allclose(
         design.stress, np.tile(design.stress[0], (3, 1)), rtol=1.0e-6
     )
@@ -65,12 +68,20 @@ def test_multiload_derivatives() -> None:
     def values(delta: float) -> np.ndarray:
         other = fd.Mesh(mesh.nodes + delta * motion, np.asarray(mesh.elements), "tet4")
         trial = evaluate(Sheet(sheet.design, other, sheet.volume))
-        return np.r_[trial.objective, trial.young[:2]]
+        return np.r_[trial.objective, trial.moduli[list(WITH_SHEAR)]]
 
     h = 1.0e-5
     direct = (values(h) - values(-h)) / (2 * h)
     gradient = (design.gradients * motion).sum(axis=(1, 2))
     np.testing.assert_allclose(gradient, direct, rtol=1.0e-4)
+
+
+def test_five_active_limits() -> None:
+    matrix = np.eye(5) + np.ones((5, 5))
+    expected = np.arange(1, 6)
+    np.testing.assert_allclose(
+        multiload.multipliers(matrix, matrix @ expected), expected
+    )
 
 
 def test_active_stiffness_constraints(monkeypatch: pytest.MonkeyPatch) -> None:
