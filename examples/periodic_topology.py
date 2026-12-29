@@ -1,0 +1,313 @@
+"""Periodic level sets for compression with a sampled wall constraint."""
+
+import argparse
+import logging
+from itertools import combinations, product
+from pathlib import Path
+
+import fedoo as fd
+import meshers
+import numpy as np
+from scipy.ndimage import distance_transform_edt, gaussian_filter, map_coordinates
+from scipy.sparse import csr_matrix
+
+from examples.graded_gyroid import surface
+from examples.level_set import Sheet, boundary
+from examples.nonlinear_adjoint import edges, scatter
+from examples.resident_shape import PARAMETERS, response
+
+LOGGER = logging.getLogger(__name__)
+AXES = (0, 1, 2)
+SIZE = 16
+MIN_SAMPLES = 4
+
+
+def initial() -> np.ndarray:
+    """Initialize a periodic sheet. Subsequent fields need no gyroid parameters."""
+    x, y, z = np.indices((SIZE,) * 3) / SIZE
+    raw = surface(x, y, z) * (0.8 - 0.4 * z)
+    values = raw**2
+    return values - np.quantile(values, 0.39)
+
+
+def sample(field: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Evaluate periodic cubic B-spline coefficients at unit-cell coordinates."""
+    return map_coordinates(
+        field, points.T * len(field), order=3, mode="grid-wrap", prefilter=False
+    )
+
+
+def transfer(points: np.ndarray, size: int) -> csr_matrix:
+    """Map controls to surface values. Transpose scatters the shape derivatives."""
+    grid = points * size
+    base = np.floor(grid).astype(np.int64)
+    t = grid - base
+    factors = (
+        np.stack(
+            (
+                (1 - t) ** 3,
+                4 - 6 * t * t + 3 * t**3,
+                1 + 3 * t + 3 * t * t - 3 * t**3,
+                t**3,
+            ),
+            axis=2,
+        )
+        / 6
+    )
+    offsets = np.array(list(product(range(4), repeat=3)))
+    weights = np.prod([factors[:, i, offsets[:, i]] for i in AXES], axis=0)
+    indices = np.ravel_multi_index(
+        (base[:, None, :] + offsets - 1).transpose(2, 0, 1), (size,) * 3, mode="wrap"
+    )
+    return csr_matrix(
+        (weights.ravel(), indices.ravel(), np.arange(len(points) + 1) * len(offsets)),
+        shape=(len(points), size**3),
+    )
+
+
+def mesh_field(field: np.ndarray, n: int) -> Sheet:
+    """Generate a fresh conforming cell with paired boundary meshes."""
+
+    def implicit(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return sample(field, np.column_stack((x, y, z)))
+
+    grid = meshers.generate(
+        implicit,
+        bounds=(0, 1, 0, 1, 0, 1),
+        cells=(n, n, n),
+        compile_expression=False,
+        periodic=(True, True, True),
+        expected_components=1,
+        geometry_tolerance=0.02,
+    )
+    volume = abs(np.linalg.det(edges(grid.points, grid.tetrahedra))).sum() / 6
+    return Sheet(field, fd.Mesh(grid.points, grid.tetrahedra, "tet4"), float(volume))
+
+
+def raster(field: np.ndarray, n: int) -> np.ndarray:
+    """Sample the solid on a periodic lattice without duplicating faces."""
+    return map_coordinates(
+        field,
+        np.indices((n,) * 3) * (len(field) / n),
+        order=3,
+        mode="grid-wrap",
+        prefilter=False,
+    )
+
+
+def wall(mask: np.ndarray, diameter: float) -> float:
+    """Return maximum uncovered radial depth in voxels after periodic opening."""
+    radius = diameter * len(mask) / 2
+    pad = int(np.ceil(radius)) + 2
+
+    def distance(values: np.ndarray) -> np.ndarray:
+        return distance_transform_edt(np.pad(values, pad, mode="wrap"))[
+            pad:-pad, pad:-pad, pad:-pad
+        ]
+
+    core = distance(mask) > radius
+    if not core.any():
+        return float("inf")
+    return max(0.0, float(distance(~core)[mask].max() - radius))
+
+
+def euler(mask: np.ndarray) -> int:
+    """Count vertices minus edges plus faces minus cubes on the periodic lattice."""
+
+    def extend(values: np.ndarray, axis: int) -> np.ndarray:
+        return values | np.roll(values, 1, axis)
+
+    faces = [extend(mask, i) for i in AXES]
+    lines = [extend(faces[i], (i + 1) % 3) for i in AXES]
+    return int(
+        extend(lines[0], 2).sum()
+        - sum(line.sum() for line in lines)
+        + sum(face.sum() for face in faces)
+        - mask.sum()
+    )
+
+
+def surface_velocity(field: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Map level changes to normal motion with the box planes held fixed."""
+    delta = 1.0e-6
+    normal = np.column_stack([
+        (sample(field, points + h) - sample(field, points - h)) / (2 * delta)
+        for h in delta * np.eye(3)
+    ])
+    # Fold all boundary copies into the same periodic degrees of freedom.
+    normal[np.isclose(points, 0.0) | np.isclose(points, 1.0)] = 0.0
+    return -normal / np.maximum(np.sum(normal**2, axis=1, keepdims=True), 1.0e-12)
+
+
+def direction(sheet: Sheet, gradient: np.ndarray) -> np.ndarray:
+    """Project the reaction gradient onto constant volume in coefficient space."""
+    nodes = sheet.mesh.nodes
+    cells = np.asarray(sheet.mesh.elements)
+    shape = edges(nodes, cells)
+    cofactor = (abs(np.linalg.det(shape)) / 6)[:, None, None] * np.linalg.inv(
+        shape
+    ).transpose(0, 2, 1)
+    volume = scatter(cofactor, cells, len(nodes)).reshape(-1, 3)
+    skin = boundary(nodes, cells)
+    points = nodes[skin]
+    velocity = surface_velocity(sheet.design, points)
+    matrix = transfer(points, len(sheet.design))
+
+    def project(values: np.ndarray) -> np.ndarray:
+        return (matrix.T @ np.sum(velocity * values[skin], axis=1)).reshape(
+            sheet.design.shape
+        )
+
+    load = project(gradient)
+    constraint = project(volume)
+    smooth = gaussian_filter(constraint, 0.65, mode="wrap")
+    step = gaussian_filter(load, 0.65, mode="wrap") - smooth * np.sum(
+        load * smooth
+    ) / np.sum(constraint * smooth)
+    scale = np.max(abs(step))
+    if not np.isfinite(scale) or scale <= 0:
+        msg = "No feasible topology update"
+        raise ValueError(msg)
+    return step / scale
+
+
+def fit(field: np.ndarray, n: int, budget: float, diameter: float) -> Sheet | None:
+    """Fit the threshold and reject thickness violations before the solve."""
+    if not 0 < diameter < 1 or diameter * 96 < MIN_SAMPLES:
+        msg = "Wall diameter must span at least four samples and be less than one cell"
+        raise ValueError(msg)
+    samples = raster(field, 96)
+    offset = float(np.quantile(samples, budget))
+    window = 0.01
+    slope = np.mean(abs(samples - offset) < window) / (2 * window)
+    if not slope > 0:
+        return None
+    best = None
+    for _ in range(5):
+        if wall(samples < offset, diameter) > 1.0:
+            return best
+        try:
+            trial = mesh_field(field - offset, n)
+        except meshers.MeshingError as error_info:
+            LOGGER.info("Rejected mesh %s", error_info)
+            return best
+        error = trial.volume - budget
+        if error <= 0:
+            best = trial
+            if abs(error) < budget * 1.0e-3:
+                break
+        offset -= (error + budget * 0.0003) / slope
+    return best
+
+
+def seed(field: np.ndarray) -> np.ndarray:
+    """Propose a new axial load path through a pore at a fixed location."""
+    x, y, _ = np.indices(field.shape) / len(field)
+    distance = (x - 0.125 - np.round(x - 0.125)) ** 2 + (
+        y - 0.125 - np.round(y - 0.125)
+    ) ** 2
+    return np.minimum(field, 30 * (distance - 0.105**2))
+
+
+def report(sheet: Sheet, force: float) -> None:
+    """Log measured quantities on the current cell."""
+    mask = raster(sheet.design, 96) < 0
+    LOGGER.info(
+        "%d Tet4, %.8g N, volume %.8g, Euler %d",
+        len(np.asarray(sheet.mesh.elements)),
+        force,
+        sheet.volume,
+        euler(mask),
+    )
+
+
+def optimize(n: int, iterations: int, law: str, diameter: float) -> Sheet:
+    """Try a topology seed, then use local ascent with independent trial solves."""
+    current = fit(initial(), n, 0.39, diameter)
+    if current is None:
+        msg = "Starting sheet violates the sampled wall or volume constraint"
+        raise ValueError(msg)
+    value, gradient = response(current.mesh, law)
+    budget = current.volume
+    report(current, value)
+    for index in range(iterations + 1):
+        field = current.design
+        step = (
+            seed(field) - field if index == 0 else 0.18 * direction(current, gradient)
+        )
+        for power in range(1 if index == 0 else 4):
+            candidate = fit(field + step * 0.5**power, n, budget, diameter)
+            if candidate is None:
+                continue
+            force, change = response(candidate.mesh, law)
+            report(candidate, force)
+            if force > value:
+                current, value, gradient = candidate, force, change
+                break
+        else:
+            if index:
+                break
+    return current
+
+
+def mesh_euler(mesh: fd.Mesh) -> int:
+    """Check opposite face nodes and identify periodic vertices before counting."""
+    nodes = mesh.nodes.copy()
+    for axis in AXES:
+        low = nodes[np.isclose(nodes[:, axis], 0.0, atol=1.0e-10, rtol=0.0)]
+        high = nodes[np.isclose(nodes[:, axis], 1.0, atol=1.0e-10, rtol=0.0)]
+
+        def keys(face: np.ndarray, axis: int = axis) -> np.ndarray:
+            return np.unique(np.delete(face, axis, axis=1).round(9), axis=0)
+
+        np.testing.assert_array_equal(keys(low), keys(high))
+    nodes[np.isclose(nodes, 1.0, atol=1.0e-10, rtol=0.0)] = 0.0
+    vertices, index = np.unique(nodes.round(9), axis=0, return_inverse=True)
+    cells = index.reshape(-1)[np.asarray(mesh.elements)]
+
+    def count(size: int) -> int:
+        entities = cells[:, list(combinations(range(4), size))].reshape(-1, size)
+        return len(np.unique(np.sort(entities), axis=0))
+
+    return len(vertices) - count(2) + count(3) - len(cells)
+
+
+def verify(field: np.ndarray, n: int, law: str, diameter: float) -> None:
+    """Check the transferred field on a finer mesh and a second wall lattice."""
+    budget = 0.39
+    for design in (initial(), field):
+        sheet = fit(design, n, budget, diameter)
+        if sheet is None:
+            msg = "No feasible verification mesh"
+            raise ValueError(msg)
+        budget = sheet.volume
+        mask = raster(sheet.design, 128) < 0
+        gap = wall(mask, diameter)
+        if gap > 1.0:
+            msg = f"Uncovered depth {gap} exceeds one verification voxel"
+            raise ValueError(msg)
+        LOGGER.info(
+            "Mesh Euler %d, raster Euler %d, wall gap %.6g voxels",
+            mesh_euler(sheet.mesh),
+            euler(mask),
+            gap,
+        )
+        report(sheet, response(sheet.mesh, law, gradient=False)[0])
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cells", type=int, default=16)
+    parser.add_argument("--iterations", type=int, default=3)
+    parser.add_argument("--law", choices=tuple(PARAMETERS), default="EPICP")
+    parser.add_argument("--diameter", type=float, default=0.06)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--verify-cells", type=int)
+    args = parser.parse_args()
+    fd.ModelingSpace("3D")
+    result = optimize(args.cells, args.iterations, args.law, args.diameter)
+    if args.output is not None:
+        np.save(args.output, result.design)
+    if args.verify_cells is not None:
+        verify(result.design, args.verify_cells, args.law, args.diameter)

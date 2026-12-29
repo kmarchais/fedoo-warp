@@ -388,3 +388,33 @@ before the verification correction.
 Meshers samples this field through a NumPy callback. The controls can vary
 independently on opposite faces, so the resulting cell need not tile
 periodically. The sheet still follows the gyroid centre surface.
+
+## Periodic topology changes
+
+```sh
+uv run --no-project python -m examples.periodic_topology --cells 16 --iterations 3 --diameter 0.06 --verify-cells 24 --output periodic.npy
+```
+
+[Periodic design](examples/periodic_topology.py) starts from a uniform
+gyroid sheet. The solid is the negative region of a periodic cubic spline
+with 4,096 coefficients. The surface can move away from the gyroid, merge
+or open. The example first proposes one axial bridge at a prescribed
+location. The adjoint then updates the field. Each trial gets a new mesh
+and a fresh load history. Only a higher final reaction within the starting
+material budget qualifies.
+
+Meshers pairs opposite faces in all three directions. The mechanical test
+still compresses the cell between prescribed end faces. It measures the
+reaction of that specimen, not a homogenized modulus.
+
+The diameter is a fraction of the cell side. On a periodic 96³ lattice,
+the wall screen erodes the solid by half that diameter and checks how
+far the original solid extends beyond balls swept over the surviving core.
+It allows one voxel of uncovered depth. Verification repeats this check
+at 128³ and compares the periodic Euler characteristic of the sampled
+solid and the tetrahedral mesh. This screen can miss subvoxel features
+and thin junctions. It cannot certify a manufacturing limit.
+
+The saved coefficients reproduce the design before verification.
+Verification refits the uniform threshold on the finer mesh to keep the
+material budget.
