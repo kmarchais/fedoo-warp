@@ -124,6 +124,7 @@ class Measurement:
     motion: Motion
     fluctuation: np.ndarray
     replay: HydraulicReplay | None = None
+    elastic: ml.ElasticFields | None = None
 
     @property
     def trial(self) -> Trial:
@@ -152,14 +153,22 @@ class Measurement:
 
 def screened_tensor(sheet: Sheet, limits: Limits) -> np.ndarray | None:
     """Test the volume, network, wall and elastic floors on the same solid mesh."""
+    tensor, _ = _screened_fields(sheet, limits, retain=False)
+    return tensor
+
+
+def _screened_fields(
+    sheet: Sheet, limits: Limits, *, retain: bool
+) -> tuple[np.ndarray | None, ml.ElasticFields | None]:
     if sheet.volume > limits.volume or not connected_porosity(sheet):
-        return None
+        return None, None
     try:
         screen(sheet)
     except ValueError:
-        return None
-    tensor = stiffness(sheet.mesh)
-    return tensor if limits.accepts(sheet.volume, tensor) else None
+        return None, None
+    elastic = ml.ElasticFields(sheet.mesh) if retain else None
+    tensor = stiffness(sheet.mesh) if elastic is None else elastic.tensor
+    return (tensor, elastic) if limits.accepts(sheet.volume, tensor) else (None, None)
 
 
 @dataclass
@@ -189,7 +198,9 @@ class Study:
 
     def measure(self, sheet: Sheet) -> Measurement | None:
         """Apply every original constraint before scoring deformed transport."""
-        tensor = screened_tensor(sheet, self.reference.limits)
+        tensor, elastic = _screened_fields(
+            sheet, self.reference.limits, retain=self.retain_fields
+        )
         if tensor is None:
             return None
         if self.verify_cells is not None:
@@ -224,6 +235,7 @@ class Study:
             motion,
             path,
             replay,
+            elastic,
         )
 
     def evaluate(self, field: np.ndarray) -> Measurement | None:

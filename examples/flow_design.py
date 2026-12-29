@@ -310,7 +310,10 @@ def improve(
             current.flow, current.fluctuation, replay=current.replay
         )
         mechanics = ml.evaluate(
-            current.sheet, ml.WITH_SHEAR, fluctuation=current.fluctuation
+            current.sheet,
+            ml.WITH_SHEAR,
+            fluctuation=current.fluctuation,
+            elastic=current.elastic,
         )
         for limit in (0.075, 0.035, 0.015):
             change = propose(mechanics, study.reference, gradients, limit)

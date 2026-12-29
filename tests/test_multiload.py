@@ -60,7 +60,8 @@ def test_multiload_derivatives() -> None:
     sheet = porous_cube()
     design = evaluate(sheet, WITH_SHEAR)
     _, path = loaded_design.mechanics(sheet.mesh)
-    replay = evaluate(sheet, WITH_SHEAR, fluctuation=path)
+    elastic = multiload.ElasticFields(sheet.mesh)
+    replay = evaluate(sheet, WITH_SHEAR, fluctuation=path, elastic=elastic)
     np.testing.assert_allclose(replay.stress, design.stress, rtol=1.0e-9)
     np.testing.assert_allclose(
         replay.gradients, design.gradients, rtol=1.0e-6, atol=1.0e-8
@@ -76,6 +77,9 @@ def test_multiload_derivatives() -> None:
     )
     mesh = sheet.mesh
     motion = np.sin(2 * np.pi * mesh.nodes) * np.array([0.5, 1.0, -0.3])
+    moved = fd.Mesh(mesh.nodes + 1.0e-5 * motion, np.asarray(mesh.elements), "tet4")
+    with pytest.raises(ValueError, match="original coordinates"):
+        evaluate(Sheet(sheet.design, moved, sheet.volume), elastic=elastic)
 
     def values(delta: float) -> np.ndarray:
         other = fd.Mesh(mesh.nodes + delta * motion, np.asarray(mesh.elements), "tet4")

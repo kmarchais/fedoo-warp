@@ -34,7 +34,7 @@ def test_finer_mesh_vetoes_a_marginal_shear_gain(
     monkeypatch.setattr(ld, "connected_porosity", lambda _: True)
     monkeypatch.setattr(ld, "screen", lambda _: 0)
     monkeypatch.setattr(ld, "stiffness", lambda _: next(tensors))
-    study = ld.Study(ref, 24, 16, verify_cells=28)
+    study = ld.Study(ref, 24, 16, verify_cells=28, retain_fields=False)
     assert study.measure(candidate) is None
     np.testing.assert_array_equal(fields, [sheet.design, candidate.design])
 

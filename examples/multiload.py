@@ -118,10 +118,12 @@ def _elastic_energy(
     )
     gradient = delta * wp.inverse(shape)
     strain = macro[mode] + Real(0.5) * (gradient + wp.transpose(gradient))
-    trace = wp.trace(strain)
     twice_shear = Real(2.0) * Real(SHEAR)
-    lame = Real(BULK) - twice_shear / Real(3.0)
-    density = twice_shear * wp.ddot(strain, strain) + lame * trace * trace
+    trace = wp.trace(strain)
+    density = (
+        twice_shear * wp.ddot(strain, strain)
+        + (Real(BULK) - twice_shear / Real(3.0)) * trace * trace
+    )
     energy[mode, tet] = wp.abs(wp.determinant(shape)) * density / Real(6.0)
 
 
@@ -195,11 +197,38 @@ class Design:
         return reference.limits.accepts(self.sheet.volume, self.tensor)
 
 
+class ElasticFields:
+    """Keep the six unit-strain solves from screening on an unchanged mesh."""
+
+    def __init__(self, mesh: fd.Mesh) -> None:
+        self.tensor, self.fields = periodic_elastic_fields(
+            mesh, np.tile([BULK, SHEAR], (mesh.n_elements, 1))
+        )
+        np.testing.assert_allclose(self.tensor, self.tensor.T, atol=1.0e-5, rtol=1.0e-8)
+        np.linalg.cholesky(self.tensor)
+        self._nodes = mesh.nodes.copy()
+        self._cells = np.asarray(mesh.elements).copy()
+
+    def gradients(
+        self, mesh: fd.Mesh, protected: tuple[int, ...], labels: np.ndarray
+    ) -> np.ndarray:
+        """Apply unit normal or engineering shear with other stresses relaxed."""
+        if not np.array_equal(self._nodes, mesh.nodes) or not np.array_equal(
+            self._cells, mesh.elements
+        ):
+            msg = "Elastic fields require the original coordinates and connectivity"
+            raise ValueError(msg)
+        compliance = np.linalg.inv(self.tensor)
+        modes = (compliance / compliance.diagonal()).T[list(protected)]
+        return _modulus_gradients(mesh, self.fields, modes, labels)
+
+
 def evaluate(
     sheet: Sheet,
     protected: tuple[int, ...] = TRANSVERSE,
     *,
     fluctuation: np.ndarray | None = None,
+    elastic: ElasticFields | None = None,
 ) -> Design:
     """Compute three load paths and derivatives for the selected modulus floors."""
     mesh = sheet.mesh
@@ -208,15 +237,8 @@ def evaluate(
         raise ValueError(msg)
     labels = labels_for(mesh)
     paths = None if fluctuation is None else reduced_history(labels, fluctuation)
-    tensor, fields = periodic_elastic_fields(
-        mesh, np.tile([BULK, SHEAR], (mesh.n_elements, 1))
-    )
-    np.testing.assert_allclose(tensor, tensor.T, atol=1.0e-5, rtol=1.0e-8)
-    np.linalg.cholesky(tensor)
-    compliance = np.linalg.inv(tensor)
-    # Unit normal or engineering shear with all other stresses relaxed.
-    modes = (compliance / compliance.diagonal()).T[list(protected)]
-    constraints = _modulus_gradients(mesh, fields, modes, labels)
+    elastic = elastic or ElasticFields(mesh)
+    constraints = elastic.gradients(mesh, protected, labels)
     loads, derivatives = zip(
         *(
             compression(mesh, axis, replay=None if paths is None else paths[axis])
@@ -226,7 +248,11 @@ def evaluate(
     )
     objective = np.einsum("i,ijk->jk", WEIGHTS, np.stack(derivatives))
     return Design(
-        sheet, np.stack(loads), tensor, np.stack([objective, *constraints]), protected
+        sheet,
+        np.stack(loads),
+        elastic.tensor,
+        np.stack([objective, *constraints]),
+        protected,
     )
 
 
