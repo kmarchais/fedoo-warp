@@ -463,3 +463,27 @@ Use `--start channel` or `--start perforated` to try a different initial
 topology under the same limits. With `--verify-cells`, the example checks
 the final design against a freshly meshed gyroid and saves the refined
 spline coefficients if you specify `--output`.
+
+## Automatic nucleation with shear limits
+
+```sh
+uv run --no-project python -m examples.shear_design --cells 16 --iterations 2 --verify-cells 24
+```
+
+The same three compression tests drive the search. Five moduli must each
+match or exceed the original gyroid’s value. They are Ex, Ey, Gxy, Gxz
+and Gyz, computed from the diagonal of the inverse homogenized stiffness
+matrix using engineering shear strains.
+
+The search compares the gyroid with two periodic Voronoi wall layouts.
+The layouts grow from body-centered and face-centered pore nuclei and
+can enclose sealed cavities. Use `--local` to skip this comparison and
+begin with bore and bridge proposals on the gyroid.
+
+For each feature type, the optimizer ranks 768 positions and directions
+by their alignment with the constrained shape update. It tries the first
+topology change by default. Increase `--attempts` to try more. Each trial
+must change the periodic Euler characteristic, pass the sampled wall check
+and improve the weighted stress within the volume and stiffness limits.
+The final shape updates can preserve topology. The optional finer mesh
+checks the selected design against a gyroid at that resolution.
