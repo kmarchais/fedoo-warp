@@ -418,3 +418,26 @@ and thin junctions. It cannot certify a manufacturing limit.
 The saved coefficients reproduce the design before verification.
 Verification refits the uniform threshold on the finer mesh to keep the
 material budget.
+
+## Automatic nucleation under periodic loading
+
+```sh
+uv run --no-project python -m examples.nucleation --cells 16 --verify-cells 24 --output cell.npy
+```
+
+[Automatic search](examples/nucleation.py) prescribes axial compression of
+0.2%, 0.4% and 0.6% with all other average strains zero. Paired nodes have
+equal displacement fluctuations. The objective is the magnitude of the
+last volume-averaged axial J2 stress.
+
+The search ranks axial bridges near high-strain material and bores in
+low-strain regions. It screens up to three candidate locations per feature,
+evaluates the first feasible topology change and retains it only if the
+objective improves. The location comes from the current solution. The
+cylinder axis and radius are prescribed. This heuristic does not compute
+a topological derivative.
+
+Six separate elastic solves give the effective stiffness matrix in MPa.
+C33 measures constrained axial stiffness. The axial Young modulus is the
+reciprocal of entry 33 of the compliance matrix. The fine-grid check
+refits the level threshold to the reference volume budget.
