@@ -772,6 +772,7 @@ def periodic_rve_solve(
     sensitivity_axis: int = 2,
     record_fluctuations: bool = False,
     fluctuation_seed: np.ndarray | None = None,
+    replay_fluctuations: np.ndarray | None = None,
 ) -> dict[str, Any]:
     r"""Solve a nonlinear periodic cell for a history of macroscopic gradients.
 
@@ -831,6 +832,10 @@ def periodic_rve_solve(
         fluctuation history, in the same layout. For EPICP, return its
         pullback to physical nodes in ``fluctuation_coordinates``. Treat
         the prescribed gradients and mesh pairing as fixed.
+    replay_fluctuations : ndarray, optional
+        Reuse ``fluctuation_history`` from the same EPICP problem for an
+        adjoint. Rebuild the plastic state in load order and check equilibrium
+        at every step. A failed check invalidates the history.
 
     """
     if law_name not in {"NEOHC", "EPCHA", "EPICP", "ZENER_closed", "PRONK_closed"}:
@@ -845,6 +850,9 @@ def periodic_rve_solve(
     differentiate = axial_sensitivity or fluctuation_seed is not None
     if differentiate and law_name != "EPICP":
         msg = "Periodic sensitivities require EPICP"
+        raise ValueError(msg)
+    if replay_fluctuations is not None and not differentiate:
+        msg = "A replay requires a periodic sensitivity objective"
         raise ValueError(msg)
     c_per, n_per = periodic_mapping(mesh)
     phase_ids = np.ascontiguousarray(phases, dtype=np.int32)
@@ -874,6 +882,13 @@ def periodic_rve_solve(
         or not np.isfinite(fluctuation_seed).all()
     ):
         msg = "Expected finite fluctuation seeds with shape (steps, 3, periodic nodes)"
+        raise ValueError(msg)
+    if replay_fluctuations is not None and (
+        replay_fluctuations.shape != (len(strain_history), 3, n_per)
+        or not np.isfinite(replay_fluctuations).all()
+        or np.any(replay_fluctuations[:, :, 0] != 0)
+    ):
+        msg = "Expected finite replay data (steps, 3, periodic nodes) pinned at node 0"
         raise ValueError(msg)
     if differentiate and (
         phase_ids.shape != (len(c_per),)
@@ -1069,8 +1084,12 @@ def periodic_rve_solve(
             else None
         )
 
-        for h_bar in strain_history:
+        for step, h_bar in enumerate(strain_history):
             macro = Tensor3D(*h_bar.ravel())
+            if replay_fluctuations is not None:
+                displacement.assign(
+                    np.ascontiguousarray(replay_fluctuations[step].T, dtype=np.float64)
+                )
             best = float("inf")
             alpha = 1.0
             has_step = False
@@ -1141,7 +1160,9 @@ def periodic_rve_solve(
                     )
                 norm = float(np.linalg.norm(rhs.numpy()))
                 is_bad = int(failure_flag.numpy()[0]) != 0 or not np.isfinite(norm)
-                if is_bad or (has_step and norm > best * 1.05):
+                if replay_fluctuations is None and (
+                    is_bad or (has_step and norm > best * 1.05)
+                ):
                     if not has_step or alpha <= 2**-10:
                         msg = f"periodic Newton failed to converge: norm={norm}"
                         raise RuntimeError(msg)
@@ -1153,11 +1174,18 @@ def periodic_rve_solve(
                         inputs=[displacement, correction, Float64(alpha)],
                     )
                     continue
-                if norm <= tol_nr * max(
+                limit = tol_nr * max(
                     float(np.linalg.norm(avg_s.numpy().sum(axis=1))), 1.0
-                ):
+                )
+                if not is_bad and norm <= limit:
                     converged = True
                     break
+                if replay_fluctuations is not None:
+                    msg = (
+                        f"Replay violates equilibrium at step {step + 1}: "
+                        f"residual={norm}, limit={limit}"
+                    )
+                    raise ValueError(msg)
                 if iteration == max_subiter:
                     break
                 best = norm

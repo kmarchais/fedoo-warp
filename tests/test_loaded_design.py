@@ -98,11 +98,31 @@ def test_plastic_history_pullback() -> None:
             "fluctuation_history"
         ]
 
-    seed = np.random.default_rng(42).normal(size=forward(0).shape)
+    path = forward(0)
+    seed = np.random.default_rng(42).normal(size=path.shape)
+    with pytest.raises(ValueError, match="sensitivity objective"):
+        periodic_rve_solve(mesh, *args, replay_fluctuations=path)
     result = periodic_rve_solve(mesh, *args, fluctuation_seed=seed)
-    predicted = np.sum(result["fluctuation_coordinates"] * direction)
+    replay = periodic_rve_solve(
+        mesh, *args, fluctuation_seed=seed, replay_fluctuations=path
+    )
+    assert replay["cg_iterations"] == 0 < result["cg_iterations"]
+    for key in ("macro_stress", "fluctuation_coordinates"):
+        np.testing.assert_allclose(replay[key], result[key], rtol=1.0e-7, atol=1.0e-11)
+    predicted = np.sum(replay["fluctuation_coordinates"] * direction)
     eps = 1.0e-5
     difference = np.sum(seed * (forward(eps) - forward(-eps))) / (2 * eps)
     np.testing.assert_allclose(predicted, difference, rtol=1.0e-5, atol=1.0e-9)
     with pytest.raises(ValueError, match="fluctuation seeds"):
         periodic_rve_solve(mesh, *args, fluctuation_seed=seed[0])
+    stale = path.copy()
+    stale[1, 0, 3] += 1.0e-4
+    with pytest.raises(ValueError, match=r"equilibrium.*step 2"):
+        periodic_rve_solve(
+            mesh, *args, fluctuation_seed=seed, replay_fluctuations=stale
+        )
+    for invalid in (path[:-1], path + 1, path * np.nan):
+        with pytest.raises(ValueError, match="replay"):
+            periodic_rve_solve(
+                mesh, *args, fluctuation_seed=seed, replay_fluctuations=invalid
+            )
