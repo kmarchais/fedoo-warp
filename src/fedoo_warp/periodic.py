@@ -586,6 +586,12 @@ def _per_add_du(
         displacement[node] = displacement[node] + correction[node] * alpha
 
 
+@kernel
+def _predict_ramp(previous: VectorArray, current: VectorArray) -> None:
+    node = wp.tid()
+    previous[node] = current[node] + (current[node] - previous[node])
+
+
 def _make_periodic_preconditioner(
     mesh: Mesh, n_per: int, a: Any, *, multigrid: bool
 ) -> LinearOperator:
@@ -793,6 +799,7 @@ def periodic_rve_solve(
     record_fluctuations: bool = False,
     fluctuation_seed: np.ndarray | None = None,
     replay_fluctuations: np.ndarray | None = None,
+    ramp_predictor: np.ndarray | None = None,
 ) -> dict[str, Any]:
     r"""Solve a nonlinear periodic cell for a history of macroscopic gradients.
 
@@ -857,6 +864,10 @@ def periodic_rve_solve(
         Reuse ``fluctuation_history`` from the same EPICP problem for an
         adjoint. Rebuild the plastic state in load order and check equilibrium
         at every step. A failed check invalidates the history.
+    ramp_predictor : ndarray, optional
+        Initial guess (periodic nodes, 3) for the first EPICP increment.
+        For a uniform strain ramp, extrapolate the last two equilibria for
+        subsequent guesses. Only converged states enter the material history.
 
     """
     if law_name not in {"NEOHC", "EPCHA", "EPICP", "ZENER_closed", "PRONK_closed"}:
@@ -902,6 +913,23 @@ def periodic_rve_solve(
     if strain_history.ndim != 3 or strain_history.shape[1:] != (3, 3):
         msg = "macro_history must have shape (n_steps, 3, 3)"
         raise ValueError(msg)
+    if ramp_predictor is not None:
+        if law_name != "EPICP" or replay_fluctuations is not None:
+            msg = "A ramp predictor requires an EPICP solve without replay"
+            raise ValueError(msg)
+        if (
+            ramp_predictor.shape != (n_per, 3)
+            or not np.isfinite(ramp_predictor).all()
+            or np.any(ramp_predictor[0] != 0)
+        ):
+            msg = "Expected a finite (periodic nodes, 3) predictor pinned at node 0"
+            raise ValueError(msg)
+        if not len(strain_history) or not np.array_equal(
+            strain_history,
+            np.arange(1, len(strain_history) + 1)[:, None, None] * strain_history[0],
+        ):
+            msg = "A ramp predictor requires equal macro strain increments from zero"
+            raise ValueError(msg)
     if fluctuation_seed is not None and (
         fluctuation_seed.shape != (len(strain_history), 3, n_per)
         or not np.isfinite(fluctuation_seed).all()
@@ -1110,8 +1138,16 @@ def periodic_rve_solve(
         elif multigrid:
             pre_mg = _make_periodic_preconditioner(mesh, n_per, None, multigrid=True)
 
+        mean_stress = wp.empty((6, 1), dtype=Float64)
+        previous = None
+        if ramp_predictor is not None:
+            previous = wp.zeros_like(displacement)
+            displacement.assign(np.ascontiguousarray(ramp_predictor, dtype=np.float64))
         for step, h_bar in enumerate(strain_history):
             macro = Tensor3D(*h_bar.ravel())
+            if previous is not None and step:
+                wp.launch(_predict_ramp, n_per, inputs=[previous, displacement])
+                previous, displacement = displacement, previous
             if replay_fluctuations is not None:
                 displacement.assign(
                     np.ascontiguousarray(replay_fluctuations[step].T, dtype=np.float64)
@@ -1119,7 +1155,7 @@ def periodic_rve_solve(
             best = float("inf")
             alpha = 1.0
             has_step = False
-            converged = False
+            accepted_stress = None
             for iteration in range(max_subiter + 1):
                 rhs.zero_()
                 failure_flag.zero_()
@@ -1200,12 +1236,19 @@ def periodic_rve_solve(
                         inputs=[displacement, correction, Float64(alpha)],
                     )
                     continue
-                limit = tol_nr * max(
-                    float(np.linalg.norm(avg_s.numpy().sum(axis=1))), 1.0
-                )
-                if not is_bad and norm <= limit:
-                    converged = True
-                    break
+                # Transfer six components instead of all quadrature data on
+                # each trial. Keep the original sum for the reported history.
+                wp.utils.array_sum(avg_s, out=mean_stress, axis=1)
+                limit = tol_nr * max(float(np.linalg.norm(mean_stress.numpy())), 1.0)
+                if not is_bad and (
+                    norm <= 2 * limit or replay_fluctuations is not None
+                ):
+                    # Certify acceptance against the exact reported reduction.
+                    reported = avg_s.numpy().sum(axis=1)
+                    limit = tol_nr * max(float(np.linalg.norm(reported)), 1.0)
+                    if norm <= limit:
+                        accepted_stress = reported
+                        break
                 if replay_fluctuations is not None:
                     msg = (
                         f"Replay violates equilibrium at step {step + 1}: "
@@ -1262,7 +1305,7 @@ def periodic_rve_solve(
                 wp.launch(
                     _per_add_du, n_per, inputs=[displacement, correction, Float64(1.0)]
                 )
-            if not converged:
+            if accepted_stress is None:
                 msg = f"periodic Newton exceeded {max_subiter} iterations"
                 raise RuntimeError(msg)
             if differentiate:
@@ -1274,7 +1317,7 @@ def periodic_rve_solve(
             if law_name in {"EPCHA", "EPICP"}:
                 wp.copy(old_strain, trial_strain)
                 wp.copy(old_state, trial_state)
-            stress_history.append(avg_s.numpy().sum(axis=1))
+            stress_history.append(accepted_stress)
             if record_fluctuations:
                 fluctuations.append(displacement.numpy().T.copy())
 

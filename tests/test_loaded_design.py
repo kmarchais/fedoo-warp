@@ -49,6 +49,21 @@ def test_finer_mesh_checks_the_fitted_solid_again(
     assert len(list(tensors)) == int(veto != "shear")
 
 
+def test_predictor_requires_a_pinned_uniform_ramp() -> None:
+    fd.ModelingSpace("3D")
+    mesh = fd.mesh.box_mesh(nx=3, ny=3, nz=3, elm_type="hex8")
+    phases = np.zeros(mesh.n_elements, dtype=np.int32)
+    history = np.zeros((2, 3, 3))
+    history[:, 2, 2] = [-0.002, 0]
+    guess = np.zeros((8, 3))
+    args = mesh, "EPICP", ml.PROPERTIES, phases, history
+    with pytest.raises(ValueError, match="equal macro strain"):
+        periodic_rve_solve(*args, ramp_predictor=guess)
+    guess[0, 0] = 1
+    with pytest.raises(ValueError, match="pinned"):
+        periodic_rve_solve(*args, ramp_predictor=guess)
+
+
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
 @pytest.mark.parametrize("law", ["EPICP", "PRONK_closed"])
 def test_fluctuations_are_accepted_snapshots(law: str) -> None:

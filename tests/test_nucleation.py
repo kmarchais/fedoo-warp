@@ -6,7 +6,7 @@ import pytest
 import warp as wp
 
 from examples.gyroid_shape import DEPTHS, STRENGTH
-from examples.nonlinear_adjoint import BULK, HARDENING, SHEAR, YOUNG
+from examples.nonlinear_adjoint import BULK, HARDENING, POISSON, SHEAR, YOUNG
 from examples.nucleation import PROPERTIES, proposals
 from examples.periodic_topology import initial
 from fedoo_warp.periodic import (
@@ -48,13 +48,23 @@ def test_axial_bar() -> None:
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
-def test_plastic_bar() -> None:
-
+@pytest.mark.parametrize("predict", [False, True])
+def test_plastic_bar(*, predict: bool) -> None:
     mesh = bar()
     history = np.zeros((len(DEPTHS), 3, 3))
     history[:, 2, 2] = -DEPTHS
+    guess = None
+    if predict:
+        # Elastic Poisson expansion measured from the pinned corner.
+        nodes = np.unique(mesh.nodes % 1, axis=0)
+        guess = (nodes - nodes[0]) * [1.0, 1.0, 0.0] * POISSON * DEPTHS[0]
     result = periodic_rve_solve(
-        mesh, "EPICP", PROPERTIES, np.zeros(mesh.n_elements, dtype=np.int32), history
+        mesh,
+        "EPICP",
+        PROPERTIES,
+        np.zeros(mesh.n_elements, dtype=np.int32),
+        history,
+        ramp_predictor=guess,
     )
     plastic = np.maximum(YOUNG * DEPTHS - STRENGTH, 0.0) / (YOUNG + HARDENING)
     expected = YOUNG * (DEPTHS - plastic) / 4
