@@ -26,9 +26,15 @@ def bar() -> fd.Mesh:
 
 def test_unpaired_bar() -> None:
     mesh = bar()
-    periodic_mapping(mesh)
+    cells, count = periodic_mapping(mesh)
+    nodes, ids = np.unique(mesh.nodes % 1, axis=0, return_inverse=True)
+    assert count == len(nodes)
+    np.testing.assert_array_equal(cells, ids.ravel()[mesh.elements])
     mesh.nodes[np.argmax(mesh.nodes[:, 2]), 0] += 0.01
     with pytest.raises(ValueError, match="opposite faces"):
+        periodic_mapping(mesh)
+    mesh.nodes[1] = mesh.nodes[0]
+    with pytest.raises(ValueError, match="duplicate periodic"):
         periodic_mapping(mesh)
 
 

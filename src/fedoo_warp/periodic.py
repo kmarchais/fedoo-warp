@@ -61,6 +61,16 @@ def periodic_mapping(mesh: Mesh) -> tuple[np.ndarray, int]:
     return cells, len(nodes)
 
 
+def _sorted_nodes(nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Keep x/y/z lexicographic order without sorting structured records."""
+    order = np.lexsort(nodes.T[::-1])
+    rows = nodes[order]
+    first = np.empty(len(rows), dtype=bool)
+    first[:1] = True
+    first[1:] = np.any(rows[1:] != rows[:-1], axis=1)
+    return order, rows, first
+
+
 def _periodic_nodes(mesh: Mesh) -> tuple[np.ndarray, np.ndarray]:
     coordinates = np.asarray(mesh.nodes, dtype=np.float64)
     if not np.isfinite(coordinates).all() or np.any(
@@ -68,20 +78,23 @@ def _periodic_nodes(mesh: Mesh) -> tuple[np.ndarray, np.ndarray]:
     ):
         msg = "periodic_mapping expects unit cube [0, 1]^3"
         raise ValueError(msg)
-    if len(np.unique(np.round(coordinates, 12), axis=0)) != len(coordinates):
+    _, _, distinct = _sorted_nodes(np.round(coordinates, 12))
+    if not distinct.all():
         msg = "duplicate periodic coordinates"
         raise ValueError(msg)
     folded = np.where(np.abs(coordinates - 1.0) <= _FACE_TOLERANCE, 0.0, coordinates)
-    unique, node_ids, counts = np.unique(
-        np.round(folded, 12), axis=0, return_inverse=True, return_counts=True
-    )
+    order, rows, first = _sorted_nodes(np.round(folded, 12))
+    unique = rows[first]
+    counts = np.diff(np.r_[np.flatnonzero(first), len(rows)])
     if not np.array_equal(counts, 2 ** np.sum(unique == 0.0, axis=1)) or not len(
         unique
     ):
         msg = "opposite faces must match on [0, 1]^3"
         raise ValueError(msg)
     # Node zero fixes translation. A porous cell need not contain the origin.
-    return node_ids.ravel()[mesh.elements].astype(np.int32), unique
+    node_ids = np.empty(len(rows), dtype=np.int32)
+    node_ids[order] = np.cumsum(first, dtype=np.int32) - 1
+    return node_ids[mesh.elements], unique
 
 
 @kernel
