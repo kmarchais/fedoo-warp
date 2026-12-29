@@ -14,6 +14,10 @@ wp_newton = "fedoo_warp.resident:newton_solver"
 requires = ["uv_build>=0.9,<0.14"]
 build-backend = "uv_build"
 
+[tool.uv]
+# Rebuild the local wheel when a checkout changes solver code at the same version.
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]
+
 [project.optional-dependencies]
 plasticity = ["simcoon-warp>=0.1.1"]
 
