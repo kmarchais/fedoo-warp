@@ -17,6 +17,7 @@ from simcoon_warp.viscoelastic import (
 from warp.optim.linear import LinearOperator, cg, preconditioner
 from warp.sparse import bsr_from_triplets
 
+from ._periodic_cg import periodic_system
 from ._typing import kernel
 from .solid_kernels import (
     IDENTITY,
@@ -672,8 +673,11 @@ def _elastic_response(
             inputs=[cells, grad, weight, mat_d, rows, cols, blocks],
         )
         stiffness = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
-        preconditioner_op = _make_periodic_preconditioner(
-            mesh, n_per, stiffness, multigrid=multigrid
+        operator, preconditioner_op = periodic_system(
+            stiffness,
+            _make_periodic_preconditioner(mesh, n_per, stiffness, multigrid=True)
+            if multigrid
+            else None,
         )
         rhs = wp.zeros(n_per, dtype=Vector3D)
         solution = wp.zeros(n_per, dtype=Vector3D)
@@ -697,7 +701,7 @@ def _elastic_response(
             for attempt in range(2):
                 update = wp.zeros_like(solution) if attempt else solution
                 cg_result = cg(
-                    stiffness,
+                    operator,
                     rhs,
                     update,
                     M=preconditioner_op,
@@ -1172,12 +1176,18 @@ def periodic_rve_solve(
                     ],
                 )
                 stiffness = bsr_from_triplets(n_per, n_per, rows, cols, blocks)
-                preconditioner_op = (
-                    pre_mg if pre_mg is not None else preconditioner(stiffness, "diag")
-                )
+                if law_name == "EPICP":
+                    operator, preconditioner_op = periodic_system(stiffness, pre_mg)
+                else:
+                    operator = stiffness
+                    preconditioner_op = (
+                        pre_mg
+                        if pre_mg is not None
+                        else preconditioner(stiffness, "diag")
+                    )
                 correction.zero_()
                 res = cg(
-                    stiffness,
+                    operator,
                     rhs,
                     correction,
                     M=preconditioner_op,
@@ -1313,10 +1323,10 @@ def _reverse_epicp(
             inputs=[cells, grad, weight, free, tangent, rows, cols, blocks],
         )
         stiffness = bsr_from_triplets(nodes, nodes, rows, cols, blocks)
-        pre = multigrid if multigrid is not None else preconditioner(stiffness, "diag")
+        operator, pre = periodic_system(stiffness, multigrid)
         adjoint = wp.zeros_like(residual, requires_grad=False)
         outcome = cg(
-            stiffness,
+            operator,
             displacement.grad,
             adjoint,
             M=pre,

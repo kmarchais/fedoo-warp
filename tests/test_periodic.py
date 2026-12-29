@@ -4,15 +4,46 @@ import fedoo as fd
 import numpy as np
 import pytest
 import warp as wp
+from warp.optim.linear import LinearOperator
+from warp.sparse import bsr_from_triplets
 
 import fedoo_warp as fw
+from fedoo_warp._periodic_cg import MIN_ROWS, periodic_system
 
 pytestmark = pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
 
 
-def test_periodic_linear_laminate_matches_analytical() -> None:
+def test_periodic_block_product_matches_numpy() -> None:
+    # Variable row lengths and an incomplete final warp exercise padded storage.
+    n = MIN_ROWS + 5
+    rng = np.random.default_rng(42)
+    rows = np.r_[np.arange(n), np.arange(0, n - 1, 2)]
+    cols = np.r_[np.arange(n), np.arange(1, n, 2)]
+    blocks = rng.normal(size=(len(rows), 3, 3))
+    blocks[:n] += 5 * np.eye(3)
+    x, y = rng.normal(size=(2, n, 3))
+    expected = -0.5 * y
+    np.add.at(expected, rows, 2 * np.einsum("ijk,ik->ij", blocks, x[cols]))
+    with wp.ScopedDevice("cuda:0"):
+        matrix = bsr_from_triplets(
+            n,
+            n,
+            wp.from_numpy(rows.astype(np.int32)),
+            wp.from_numpy(cols.astype(np.int32)),
+            wp.from_numpy(blocks, dtype=wp.mat33d),
+        )
+        operator, pre = periodic_system(matrix, None)
+        assert isinstance(operator, LinearOperator)
+        assert periodic_system(matrix, pre)[0] is matrix
+        out = wp.array(y, dtype=wp.vec3d)
+        operator.matvec(wp.array(x, dtype=wp.vec3d), out, out, 2.0, -0.5)
+        np.testing.assert_allclose(out.numpy(), expected, rtol=1.0e-13, atol=1.0e-13)
+
+
+@pytest.mark.parametrize("side", [5, 17])
+def test_periodic_linear_laminate_matches_analytical(side: int) -> None:
     fd.ModelingSpace("3D")
-    mesh = fd.mesh.box_mesh(nx=5, ny=5, nz=5, elm_type="hex8")
+    mesh = fd.mesh.box_mesh(nx=side, ny=side, nz=side, elm_type="hex8")
     phases_mat = np.array([[100.0, 40.0], [250.0, 120.0]])
     z_mid = mesh.nodes[mesh.elements, 2].mean(axis=1)
     mat = phases_mat[(z_mid > 0.5).astype(int)]
@@ -27,9 +58,9 @@ def test_periodic_linear_laminate_matches_analytical() -> None:
     jump = np.linalg.solve((c0 + c1)[np.ix_(idx, idx)], (c1 - c0)[idx])
     c_exact = 0.5 * (c0 + c1 + (c0 - c1)[:, idx] @ jump)
 
-    c_diag = fw.periodic_effective_stiffness(mesh, mat, multigrid=False)
+    c_cg = fw.periodic_effective_stiffness(mesh, mat, multigrid=False)
     c_mg = fw.periodic_effective_stiffness(mesh, mat, multigrid=True)
-    np.testing.assert_allclose(c_diag, c_exact, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(c_cg, c_exact, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(c_mg, c_exact, rtol=1e-10, atol=1e-10)
 
 
