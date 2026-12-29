@@ -195,12 +195,46 @@ The standalone transient and static research solvers moved to `benchmarks.experi
 
 ## Local checks
 
-With the nonlinear dependencies installed, run the checks from the checkout. The optional CPU benchmark group supplies PyPardiso on x86-64 Windows and Linux.
+Use the Fedoo integration branch with callable solver annotations. To type-check all examples, install Meshers and PhysicsNeMo as shown below. The optional CPU benchmark group supplies PyPardiso on x86-64 Windows and Linux.
 
 ```sh
-uv pip install --group dev --group cpu
+uv pip install --group dev --group cpu meshers==0.4.1 nvidia-physicsnemo==2.3.0
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
 uv run --no-sync ty check .
 uv run --no-sync python -m pytest -q
 ```
+
+## Differentiable elasticity
+
+Run from this checkout with Python 3.12 and a CUDA device. These examples use
+the same Fedoo integration revision as the public simulation scripts.
+
+```sh
+uv venv --python 3.12
+uv pip install . "fedoo @ https://github.com/kmarchais/fedoo/archive/278eb52f1aec0c4769d96122be43f0b083da28b7.zip"
+uv run --no-project python -m examples.inverse_cube
+uv pip install meshers==0.4.1
+uv run --no-project python -m examples.graded_gyroid
+uv pip install nvidia-physicsnemo==2.3.0
+uv run --no-project python -m examples.surrogate
+```
+
+- [Cube](examples/inverse_cube.py) recovers Young’s modulus from the analytical
+  reaction of a unit cube compressed by 0.001 mm at zero Poisson ratio.
+- [Gyroid](examples/graded_gyroid.py) redistributes material between two layers.
+  Each layer has modulus 70,000 ρ³ MPa. Volume-weighted mean density stays at
+  0.65. The tetrahedra and outer surface stay fixed.
+- [PhysicsNeMo](examples/surrogate.py) trains a small CPU network on five
+  density contrasts and checks eight interleaved designs. Paired runs use the
+  same initialization with and without slope labels. A fresh finite element
+  solve checks each predicted optimum.
+
+Fedoo assembles one unit-modulus matrix per region. Warp CG solves for free
+displacements. For unit imposed motion, stiffness equals twice the strain
+energy. Its derivative with respect to a regional modulus is uᵀ K_region u,
+since the free displacements are at equilibrium. Warp differentiates this
+energy with the converged displacement held fixed. Both inverse examples
+check their gradients against centered differences of complete solves.
+This shortcut applies to this linear elastic energy objective. Other outputs
+can require a separate adjoint solve.
