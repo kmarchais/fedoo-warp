@@ -70,8 +70,10 @@ def mesh_field(
     field: np.ndarray, n: int, *, expected_components: int | None = 1
 ) -> Sheet:
     """Generate a fresh conforming cell with paired boundary meshes."""
+    spline = PeriodicSpline(field)
     grid = meshers.generate(
-        PeriodicSpline(field),
+        spline,
+        gradient=spline.gradient,
         bounds=(0, 1, 0, 1, 0, 1),
         cells=(n, n, n),
         compile_expression=False,
@@ -128,11 +130,7 @@ def euler(mask: np.ndarray) -> int:
 
 def surface_velocity(field: np.ndarray, points: np.ndarray) -> np.ndarray:
     """Map level changes to normal motion with the box planes held fixed."""
-    delta = 1.0e-6
-    normal = np.column_stack([
-        (sample(field, points + h) - sample(field, points - h)) / (2 * delta)
-        for h in delta * np.eye(3)
-    ])
+    normal = PeriodicSpline(field).gradient(*points.T)
     # Fold all boundary copies into the same periodic degrees of freedom.
     normal[np.isclose(points, 0.0) | np.isclose(points, 1.0)] = 0.0
     return -normal / np.maximum(np.sum(normal**2, axis=1, keepdims=True), 1.0e-12)

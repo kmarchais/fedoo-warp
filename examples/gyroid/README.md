@@ -40,4 +40,6 @@ uv run --isolated --no-project --with numpy -m examples.gyroid.compare gyroid-re
 
 The search uses 24 subdivisions per axis for the solid and 16 for the fluid. It checks geometry and stiffness again at 28 solid subdivisions. The table uses [independent measurements](data) at 28 solid and 24 fluid subdivisions, so its scores differ from the search output. Compare measurements at matching resolutions. The small change in retention warrants further refinement.
 
-The optimizer differentiates at fixed connectivity, then remeshes and solves each proposal. [Study](../loaded_design.py) manages the models, [improve](../flow_design.py) proposes updates, and [the NumPy functions](../design.py) can compare other designs under the same load program.
+Meshers uses the analytical gradient of the periodic cubic spline to place surface nodes. The same gradient gives the normal motion used by the adjoint. This derivative applies while connectivity stays fixed. Each proposal gets a fresh mesh and a new solve, so changes in connectivity still enter the acceptance decision.
+
+[Study](../loaded_design.py) manages the models, [improve](../flow_design.py) proposes updates, and [the NumPy functions](../design.py) can compare other designs under the same load program.
