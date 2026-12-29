@@ -1,0 +1,106 @@
+"""Connectivity of the infinite pore network, including fitted surfaces."""
+
+import fedoo as fd
+import numpy as np
+import pytest
+
+from examples import multiload as ml
+from examples import open_design as od
+from examples import porosity as ps
+from examples.level_set import Sheet
+from examples.periodic_topology import initial, raster
+
+
+def test_periodic_cycles() -> None:
+    assert not ps.spans_lattice({(1, 1, 1)})
+    # Three independent cycles spanning only the even-parity sublattice.
+    pairs = {(1, 1, 0), (1, 0, 1), (0, 1, 1)}
+    assert not ps.spans_lattice(pairs)
+    assert ps.spans_lattice(pairs | {(0, 0, 1)})
+    # The cycle determinants can be coprime without any being a unit.
+    assert ps.spans_lattice({(1, 0, 0), (0, 1, 0), (0, 0, 2), (0, 0, 3)})
+
+
+def test_periodic_patches_and_pockets() -> None:
+    mask = np.zeros((12,) * 3, dtype=bool)
+    assert not ps.open_pores(mask)
+    mask[np.ix_([0, -1], [0, -1], [0, -1])] = True
+    assert not ps.open_pores(mask)
+    mask[:, 0, 0] = mask[0, :, 0] = True
+    assert not ps.open_pores(mask)
+    mask[0, 0, :] = True
+    assert ps.open_pores(mask)
+    mask[2, 2, 2] = True  # A single shared corner leaves a separate pore.
+    assert not ps.open_pores(mask)
+
+
+def test_spline_layouts() -> None:
+    def connected(field: np.ndarray) -> bool:
+        values = raster(field, 64)
+        return ps.open_pores(values > np.quantile(values, 0.39))
+
+    assert not connected(initial())  # Two independent networks.
+    for _, field, centers in od.layouts():
+        assert connected(field)
+        movable = od.movable_controls(field, centers)
+        assert np.count_nonzero(~movable) == 19 * len(centers)
+
+
+def test_interface_tracks_void_connectivity() -> None:
+    fd.ModelingSpace("3D")
+    grid = fd.mesh.box_mesh(nx=8, ny=8, nz=8, elm_type="hex8")
+    ring = np.array([1, 2, 3, 7, 4, 5])
+    centers = grid.nodes[grid.elements].mean(axis=1)
+    middle = np.isclose(centers, 0.5)
+
+    def connected(void: np.ndarray) -> bool:
+        kept = np.asarray(grid.elements)[~void]
+        cells = kept[
+            :, [[i, j, 0, 6] for i, j in zip(ring, np.roll(ring, -1), strict=True)]
+        ].reshape(-1, 4)
+        return ps.open_surface(fd.Mesh(grid.nodes, cells, "tet4"))
+
+    assert not connected(middle.all(axis=1))
+    assert not connected(middle[:, :2].all(axis=1))
+    channels = middle.sum(axis=1) >= 2
+    assert connected(channels)
+    assert not connected(channels | np.isclose(centers, 1.5 / 7).all(axis=1))
+
+
+def test_no_disconnected_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    fd.ModelingSpace("3D")
+    sheet = Sheet(initial(), fd.mesh.box_mesh(nx=3, ny=3, nz=3), 0.39)
+    ref = ml.Design(sheet, np.ones((3, 1)), np.eye(6), np.zeros(0), ml.WITH_SHEAR)
+    monkeypatch.setattr(od, "fit", lambda *_: sheet)
+    monkeypatch.setattr(od, "connected_porosity", lambda _: False)
+    with pytest.raises(ValueError, match="No connected topology"):
+        od.seed(ref, 16)
+    with pytest.raises(ValueError, match="Initial design"):
+        list(
+            ml.iterate(
+                ref,
+                16,
+                1,
+                geometry=ml.Geometry(od.connected_porosity, np.ones_like(sheet.design)),
+            )
+        )
+    monkeypatch.setattr(ml, "fit", lambda *_: sheet)
+    monkeypatch.setattr(ml, "screen", lambda _: 0)
+    monkeypatch.setattr(
+        ml, "constrained_direction", lambda *_: np.ones_like(sheet.design)
+    )
+    checks = iter([True, False, False, False])
+    assert not list(
+        ml.iterate(
+            ref,
+            16,
+            1,
+            geometry=ml.Geometry(lambda _: next(checks), np.ones_like(sheet.design)),
+        )
+    )
+    assert not list(checks)
+    monkeypatch.setattr(od.sd, "verify", lambda *_: ref)
+    checks = iter([True, False])
+    monkeypatch.setattr(od, "connected_porosity", lambda _: next(checks))
+    with pytest.raises(ValueError, match="under refinement"):
+        od.verify(ref, ref, 24)

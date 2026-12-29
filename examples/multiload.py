@@ -2,7 +2,7 @@
 
 import argparse
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
@@ -204,8 +204,30 @@ def channel() -> np.ndarray:
     return 8 * np.min(np.minimum(grid, 1 - grid), axis=0)
 
 
+@dataclass
+class Geometry:
+    """Restrict shape proposals and validate the geometry after volume fitting."""
+
+    admissible: Callable[[Sheet], bool]
+    movable: np.ndarray
+
+    def restrict(self, change: np.ndarray) -> np.ndarray:
+        """Normalize over movable controls. The volume fit still shifts all controls."""
+        direction = np.where(self.movable, change, 0.0)
+        scale = np.max(abs(direction))
+        if not scale > 0:
+            msg = "No movable ascent direction"
+            raise ValueError(msg)
+        return direction / scale
+
+
 def iterate(
-    reference: Design, n: int, iterations: int, *, start: Design | None = None
+    reference: Design,
+    n: int,
+    iterations: int,
+    *,
+    start: Design | None = None,
+    geometry: Geometry | None = None,
 ) -> Iterator[Design]:
     """Backtrack until a fresh periodic mesh improves the constrained score.
 
@@ -217,8 +239,13 @@ def iterate(
     if not current.feasible(reference):
         msg = "Initial design violates the volume or stiffness limits"
         raise ValueError(msg)
+    if geometry is not None and not geometry.admissible(current.sheet):
+        msg = "Initial design violates the geometry constraint"
+        raise ValueError(msg)
     for index in range(iterations):
         change = constrained_direction(current, reference)
+        if geometry is not None:
+            change = geometry.restrict(change)
         for step in (MAX_STEP, MAX_STEP / 2, MAX_STEP / 4):
             LOGGER.info("Update %d at step %g", index + 1, step)
             sheet = fit(
@@ -232,6 +259,8 @@ def iterate(
             try:
                 screen(sheet)
             except ValueError:
+                continue
+            if geometry is not None and not geometry.admissible(sheet):
                 continue
             candidate = evaluate(sheet, reference.protected)
             LOGGER.info(
