@@ -742,6 +742,7 @@ def periodic_rve_solve(
     max_subiter: int = 25,
     multigrid: bool = False,
     device: str = "cuda:0",
+    axial_sensitivity: bool = False,
 ) -> dict[str, Any]:
     r"""Solve a nonlinear periodic cell for a history of macroscopic gradients.
 
@@ -781,10 +782,19 @@ def periodic_rve_solve(
         Warp device for assembly and solves.
     macro_history : np.ndarray, shape (n_steps, 3, 3)
         Macroscopic displacement gradient ``H_bar(t)`` at each step.
+    axial_sensitivity : bool
+        For EPICP, return ``axial_sensitivity``, the derivative of final
+        :math:`-\bar\sigma_{zz}` with respect to the log material scale of
+        each element. Scale Young's modulus, yield and hardening together
+        at every step. This leaves local plastic evolution at fixed strain
+        unchanged, so the scale enters only via the quadrature weights.
 
     """
     if law_name not in {"NEOHC", "EPCHA", "EPICP", "ZENER_closed", "PRONK_closed"}:
         msg = f"unsupported periodic law {law_name!r}"
+        raise ValueError(msg)
+    if axial_sensitivity and law_name != "EPICP":
+        msg = "Periodic axial sensitivities require EPICP"
         raise ValueError(msg)
     c_per, n_per = periodic_mapping(mesh)
     phase_ids = np.ascontiguousarray(phases, dtype=np.int32)
@@ -808,6 +818,14 @@ def periodic_rve_solve(
     strain_history = np.ascontiguousarray(macro_history, dtype=np.float64)
     if strain_history.ndim != 3 or strain_history.shape[1:] != (3, 3):
         msg = "macro_history must have shape (n_steps, 3, 3)"
+        raise ValueError(msg)
+    if axial_sensitivity and (
+        phase_ids.shape != (len(c_per),)
+        or np.any(phase_ids < 0)
+        or np.any(phase_ids >= len(props_arr))
+        or not len(strain_history)
+    ):
+        msg = "Expected valid element phases and a nonempty strain history"
         raise ValueError(msg)
     n_steps = len(strain_history)
     step_dt = (1.0 / n_steps) if dt is None else float(dt)
@@ -970,6 +988,7 @@ def periodic_rve_solve(
                 "cg_iterations": cg_iters_total,
             }
 
+        checkpoints = []
         # Nonlinear periodic Newton (NEOHC, EPCHA, EPICP)
         props_d = wp.array(props_arr, dtype=Float64)
         full_tangent = wp.empty((n_gp, 81), dtype=Float64)
@@ -1121,13 +1140,123 @@ def periodic_rve_solve(
             if not converged:
                 msg = f"periodic Newton exceeded {max_subiter} iterations"
                 raise RuntimeError(msg)
+            if axial_sensitivity:
+                checkpoints.append((
+                    macro,
+                    wp.clone(displacement, requires_grad=True),
+                    wp.clone(old_state, requires_grad=True),
+                ))
             if law_name in {"EPCHA", "EPICP"}:
                 wp.copy(old_strain, trial_strain)
                 wp.copy(old_state, trial_state)
             stress_history.append(avg_s.numpy().sum(axis=1))
 
-        return {
+        result: dict[str, Any] = {
             "macro_stress": np.stack(stress_history),
             "fluctuation": displacement.numpy().T,
             "cg_iterations": cg_iters_total,
         }
+
+        if axial_sensitivity:
+            result["axial_sensitivity"] = _reverse_epicp(
+                checkpoints,
+                cells,
+                grad,
+                weight,
+                device_phases,
+                props_d,
+                free_d,
+                full_tangent,
+                rows,
+                cols,
+                blocks,
+                pre_mg,
+            )
+        return result
+
+
+def _reverse_epicp(
+    checkpoints: list[tuple[Tensor3D, VectorArray, ScalarField]],
+    cells: IndexField,
+    grad: VectorField3D,
+    weight: ScalarField,
+    phases: IndexArray,
+    props: ScalarField,
+    free: VectorArray,
+    tangent: ScalarField,
+    rows: IndexArray,
+    cols: IndexArray,
+    blocks: TensorArray,
+    multigrid: LinearOperator | None,
+) -> np.ndarray:
+    """Replay converged returns, with one implicit equilibrium adjoint per step."""
+    count, width = cells.shape
+    nodes = free.size
+    points = weight.size
+    scales = wp.clone(weight, requires_grad=True)
+    total = wp.zeros_like(weight)
+    # Previous total strain only contributes to unused work increments.
+    previous = wp.zeros((6, points), dtype=Float64)
+    strain = wp.empty_like(previous)
+    carry = wp.zeros_like(checkpoints[0][2], requires_grad=False)
+    direct = wp.zeros_like(previous)
+    direct[2:3].fill_(-1.0)
+    for macro, displacement, history in reversed(checkpoints):
+        residual = wp.zeros(nodes, dtype=Vector3D, requires_grad=True)
+        stress = wp.empty_like(previous, requires_grad=True)
+        state = wp.zeros_like(history, requires_grad=True)
+        scales.grad.zero_()
+        with wp.Tape() as tape:
+            wp.launch(
+                _per_eval_epicp,
+                weight.shape,
+                inputs=[
+                    cells,
+                    grad,
+                    scales,
+                    phases,
+                    props,
+                    displacement,
+                    macro,
+                    previous,
+                    history,
+                ],
+                outputs=[strain, state, tangent, residual, stress],
+            )
+        tape.backward(grads={stress: direct, state: carry})
+        displacement.grad[0:1].zero_()
+        # The consistent J2 tangent is symmetric. The residual is minus
+        # internal force, so its adjoint seed has a positive sign.
+        wp.launch(
+            _solid_assemble_general,
+            (count, width, width),
+            inputs=[cells, grad, weight, free, tangent, rows, cols, blocks],
+        )
+        stiffness = bsr_from_triplets(nodes, nodes, rows, cols, blocks)
+        pre = multigrid if multigrid is not None else preconditioner(stiffness, "diag")
+        adjoint = wp.zeros_like(residual, requires_grad=False)
+        outcome = cg(
+            stiffness,
+            displacement.grad,
+            adjoint,
+            M=pre,
+            tol=1e-10,
+            maxiter=max(1000, 4 * nodes),
+            check_every=10,
+        )
+        _, error, target = cast("tuple[int, float, float]", outcome)
+        if not np.isfinite(error) or error > max(target, 1e-7):
+            msg = f"Periodic adjoint CG failed: {error} > {target}"
+            raise RuntimeError(msg)
+        tape.zero()
+        tape.backward(grads={stress: direct, state: carry, residual: adjoint})
+        wp.launch(_add_weights, weight.shape, inputs=[total, scales.grad])
+        wp.copy(carry, history.grad)
+        direct.zero_()
+    return np.sum(total.numpy() * weight.numpy(), axis=1)
+
+
+@kernel
+def _add_weights(total: ScalarField, derivative: ScalarField) -> None:
+    element, quadrature = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
+    total[element, quadrature] += derivative[element, quadrature]
