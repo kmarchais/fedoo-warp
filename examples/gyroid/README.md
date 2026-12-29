@@ -24,7 +24,7 @@ uv run --isolated --no-project --python 3.12 --with-requirements examples/gyroid
 
 The [driver](__main__.py) reads only the 16³ spline coefficients from the connected starting design. It builds new periodic tetrahedral meshes, solves the reference and the initial cell and attempts two updates. The first run compiles the kernels. The optional CPU sparse solver warning from Fedoo is harmless for this workflow.
 
-- Append `--parallel-mesh` to generate the verification and pore meshes on two extra CPU processes. This uses more memory and can do extra work on rejected shapes. The quality checks run in the same order.
+- Append `--parallel-mesh` to generate the verification and pore meshes in two CPU processes. While the GPU solves the compression paths, the CPU projects the pore wall and factors the mesh-motion system. This uses more memory and can do extra work on rejected shapes. The quality checks run in the same order.
 - Append `--full-space` to search all 4,096 spline controls instead of the span of 12 gradients. The trial step uses periodic smoothing, targets a compression gain and reserves part of the predicted stiffness margin. All acceptance checks stay the same.
 - Append `--steps 0` to measure the connected start only.
 - Append `--large --parallel-mesh --steps 0` to measure the same connected cell on finer meshes. The solver remeshes the saved reference and starting fields at 32 solid, 36 verification and 24 fluid subdivisions per axis. The timer includes meshing the starting cell, checking both solids, solving three compression histories and computing ten flow tensors. It excludes reference setup. The large case keeps the fields needed for an optimization step.
@@ -45,7 +45,9 @@ The default search uses 24 subdivisions per axis for the solid and 16 for the fl
 
 On meshes with at least 4,096 nodes, the example sets `multigrid="auxiliary"` for elasticity and J2 plasticity. A regular grid helps conjugate gradients correct long-range displacement errors. The tetrahedral mesh still determines the stresses, equilibrium residual and shape derivatives.
 
-With Meshers 0.4.1 the example evaluates the periodic cubic spline through Warp CPU callbacks. If the installed Meshers provides `PeriodicSplineField`, the example uses its native CPU evaluator automatically. Both use float64.
+The pinned Meshers release evaluates the spline through Warp CPU callbacks. To try the native CPU evaluator, use a wheel built from [Meshers f2115c5](https://github.com/kmarchais/meshers/commit/f2115c541132f152585951639515872f7f724c2f) in place of the release wheel. The example detects `PeriodicSplineField` automatically. Both paths use float64.
+
+On the large mesh, the first Newton guess for each compression direction comes from its elastic unit-strain solution. Later guesses extrapolate the last two equilibria. Each increment still has to satisfy the original force tolerance before the plastic history advances.
 
 Meshers uses the analytical gradient of the periodic cubic spline to place surface nodes. The same gradient gives the normal motion used by the adjoint. This derivative applies while connectivity stays fixed. Each proposal gets a fresh mesh and a new solve, so changes in connectivity still enter the acceptance decision.
 
