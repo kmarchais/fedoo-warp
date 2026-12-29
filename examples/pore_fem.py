@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.sparse import bmat, csr_matrix
 from scipy.sparse.csgraph import connected_components
-from scipy.sparse.linalg import splu, spsolve
+from scipy.sparse.linalg import SuperLU, splu, spsolve
 
 COORD_TOL = 1.0e-10
 MAX_INCIDENT = 2
@@ -91,6 +91,15 @@ def edges(nodes: np.ndarray, cells: np.ndarray) -> np.ndarray:
     return corners[:, 1:] - corners[:, :1]
 
 
+@dataclass
+class Harmonic:
+    """Reference Laplacian shared by the wall motion and its adjoint."""
+
+    elements: Elements
+    matrix: csr_matrix
+    interior: SuperLU
+
+
 class Pores:
     """Keep pressure gauges and no-slip constraints fixed across mesh motion."""
 
@@ -128,15 +137,21 @@ class Pores:
             shape=(self.count, self.count),
         )
 
-    def extend(self, trace: np.ndarray) -> np.ndarray:
+    def harmonic(self) -> Harmonic:
+        """Factor once per group of solves on the same reference mesh."""
+        elements = self.elements(self.grid.nodes)
+        matrix = self.assemble(elements.gram)
+        interior = matrix[self.free][:, self.free].tocsc()
+        return Harmonic(elements, matrix, splu(interior))
+
+    def extend(self, trace: np.ndarray, system: Harmonic | None = None) -> np.ndarray:
         """Harmonically extend periodic wall displacements to the fluid interior."""
-        laplace = self.assemble(self.elements(self.grid.nodes).gram)
+        system = system or self.harmonic()
         wall = ~self.free
         values = np.zeros((self.count, *trace.shape[1:]))
         values[wall] = trace
         flat = values.reshape(self.count, -1)
-        interior = laplace[self.free][:, self.free].tocsc()
-        flat[self.free] = splu(interior).solve(-(laplace[self.free] @ flat))
+        flat[self.free] = system.interior.solve(-(system.matrix[self.free] @ flat))
         return values[self.ids]
 
     def system(self, element: Elements) -> tuple[csr_matrix, np.ndarray, float]:

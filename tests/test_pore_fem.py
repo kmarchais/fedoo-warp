@@ -113,9 +113,11 @@ def test_motion_pullback_with_independent_walls() -> None:
     mesh.nodes[interior] += 0.009
     motion = Motion(solid, Pores(mesh))
     u = np.sin(2 * np.pi * solid.nodes)
-    lifted = motion.lift(u)
+    system = motion.fluid.harmonic()
+    lifted = motion.lift(u, system)
     seed = np.random.default_rng(42).normal(size=lifted.shape)
-    back = motion_gradient(motion, u, lifted, np.ones(3), seed)
+    back = motion_gradient(motion, u, lifted, np.ones(3), seed, system=system)
+    np.testing.assert_allclose(motion.lift(2 * u, system), 2 * lifted, atol=1.0e-14)
     ds = np.sin(2 * np.pi * solid.nodes)
     df = np.sin(4 * np.pi * mesh.nodes)
     du = np.cos(2 * np.pi * solid.nodes)

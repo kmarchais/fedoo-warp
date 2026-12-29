@@ -3,9 +3,8 @@
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.sparse.linalg import spsolve
 
-from examples.pore_fem import AXES, Elements, Pores
+from examples.pore_fem import AXES, Elements, Harmonic, Pores
 from examples.pore_motion import Motion
 
 
@@ -72,18 +71,17 @@ def hydraulic_gradient(
 
 
 def _extension(
-    motion: Motion, lifted: np.ndarray, seed: np.ndarray
+    motion: Motion, lifted: np.ndarray, seed: np.ndarray, system: Harmonic
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reverse the reference harmonic extension with a zero-wall adjoint."""
     fluid = motion.fluid
-    element = fluid.elements(fluid.grid.nodes)
-    laplace = fluid.assemble(element.gram)
+    element = system.elements
     rhs = np.zeros((fluid.count, 3))
     np.add.at(rhs, fluid.ids, seed)
     adjoint = np.zeros_like(rhs)
     free = fluid.free
-    adjoint[free] = spsolve(laplace[free][:, free], rhs[free])
-    wall = (rhs - laplace @ adjoint)[~free]
+    adjoint[free] = system.interior.solve(rhs[free], trans="T")
+    wall = (rhs - system.matrix.T @ adjoint)[~free]
     local = lifted[fluid.grid.cells]
     dual = adjoint[fluid.cells]
     grad = local.transpose(0, 2, 1) @ element.gradients
@@ -154,14 +152,18 @@ class Pullback:
     fluctuation: np.ndarray
 
 
-def motion_gradient(
+def motion_gradient(  # ruff: ignore[too-many-parameters] - The optional factorization is shared across adjoint solves.
     motion: Motion,
     fluctuation: np.ndarray,
     lifted: np.ndarray,
     scale: np.ndarray,
     seed: np.ndarray,
+    *,
+    system: Harmonic | None = None,
 ) -> Pullback:
     """Pull the moved pore coordinates back to both reference meshes."""
-    wall, extension = _extension(motion, lifted, seed)
+    wall, extension = _extension(
+        motion, lifted, seed, system or motion.fluid.harmonic()
+    )
     solid, pore = _projection(motion, fluctuation, wall)
     return Pullback(solid, pore + extension + seed * scale, motion.trace.T @ wall)

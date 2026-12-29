@@ -12,7 +12,7 @@ from examples import multiload as ml
 from examples import periodic_topology as pt
 from examples.design import Transport, Trial
 from examples.level_set import Sheet
-from examples.pore_fem import Solve, TetGrid
+from examples.pore_fem import Harmonic, Solve, TetGrid
 from examples.pore_gradient import hydraulic_gradient, motion_gradient
 from examples.pore_motion import Motion
 
@@ -90,11 +90,16 @@ class Coupled:
         self.labels = ml.labels_for(self.sheet.mesh)
 
     def hydraulic(
-        self, nodes: np.ndarray, volume: float, axis: int
+        self,
+        nodes: np.ndarray,
+        volume: float,
+        axis: int,
+        *,
+        response: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> tuple[float, np.ndarray]:
         """Compute axial K and its log derivative on the current grid."""
         fluid = self.motion.fluid
-        tensor, x = fluid.response(nodes, volume, self.solve)
+        tensor, x = response or fluid.response(nodes, volume, self.solve)
         value = tensor[axis, axis]
         if value <= 0:
             msg = "Expected positive axial permeability"
@@ -103,12 +108,27 @@ class Coupled:
 
     def differentiate(self, case: Case, fluctuation: np.ndarray) -> Response:
         """Reverse Stokes, mesh motion, plastic history and the implicit surface."""
+        return self._differentiate(
+            case, fluctuation, self.motion.fluid.harmonic(), None
+        )
+
+    def _differentiate(
+        self,
+        case: Case,
+        fluctuation: np.ndarray,
+        system: Harmonic,
+        reference: tuple[np.ndarray, np.ndarray] | None,
+    ) -> Response:
         points = self.motion.fluid.grid.nodes
-        initial, initial_bar = self.hydraulic(points, 1.0, case.flow)
-        lifted = self.motion.lift(fluctuation)
+        initial, initial_bar = self.hydraulic(
+            points, 1.0, case.flow, response=reference
+        )
+        lifted = self.motion.lift(fluctuation, system)
         moved = points * case.scale + lifted
         value, bar = self.hydraulic(moved, float(np.prod(case.scale)), case.flow)
-        back = motion_gradient(self.motion, fluctuation, lifted, case.scale, bar)
+        back = motion_gradient(
+            self.motion, fluctuation, lifted, case.scale, bar, system=system
+        )
         # Shared face copies contribute to the same fluctuation unknown.
         seed = np.zeros((len(ml.DEPTHS), int(self.labels.max() + 1), 3))
         np.add.at(seed[case.step], self.labels, back.fluctuation)
@@ -127,13 +147,20 @@ class Coupled:
 
     def critical(self, flow: Transport, fluctuation: np.ndarray) -> list[Response]:
         """Differentiate the lowest loaded K for each flow direction."""
+        # Both solves depend only on this reference grid. Release the factors
+        # after these three directions, before evaluating another geometry.
+        fluid = self.motion.fluid
+        system = fluid.harmonic()
+        reference = fluid.response(fluid.grid.nodes, 1.0, self.solve)
         responses = []
         for axis in range(3):
             load, step = np.unravel_index(
                 np.argmin(flow.axial[:, :, axis]), flow.axial.shape[:2]
             )
             case = Case(int(load), int(step), axis)
-            result = self.differentiate(case, fluctuation[load, step])
+            result = self._differentiate(
+                case, fluctuation[load, step], system, reference
+            )
             np.testing.assert_allclose(
                 [result.unloaded, result.loaded],
                 [flow.unloaded[axis, axis], flow.capacity[axis]],

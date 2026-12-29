@@ -6,7 +6,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.spatial import KDTree
 
-from examples.pore_fem import AXES, Pores, TetGrid, edges
+from examples.pore_fem import AXES, Harmonic, Pores, TetGrid, edges
 
 NODES_PER_FACE = 3
 SPACE = 3
@@ -112,7 +112,9 @@ class Motion:
             _jacobians(self.fluid.grid, self.fluid.grid.nodes),
         )
 
-    def lift(self, fluctuation: np.ndarray) -> np.ndarray:
+    def lift(
+        self, fluctuation: np.ndarray, system: Harmonic | None = None
+    ) -> np.ndarray:
         """Extend the periodic part only. Affine motion acts on both meshes."""
         if (
             fluctuation.shape[-2:] != self.solid.nodes.shape
@@ -126,7 +128,7 @@ class Motion:
         if not np.allclose(flat, flat[first[ids]], atol=1.0e-11, rtol=0.0):
             msg = "Nonperiodic fluctuation"
             raise ValueError(msg)
-        extended = self.fluid.extend(self.trace @ flat)
+        extended = self.fluid.extend(self.trace @ flat, system)
         return np.moveaxis(
             extended.reshape(len(extended), *fluctuation.shape[:-2], SPACE), 0, -2
         )
