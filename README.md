@@ -306,3 +306,19 @@ mixed Newton. The original also checks its replay fields at each step.
 Errors use the peak absolute difference divided by the peak reference
 magnitude for each returned quantity. A yield transition can change the
 active set during a finite-difference check.
+
+For Chaboche and finite strain, compare mixed Newton against resident FP64.
+
+```sh
+uv run --no-project python -m benchmarks.adjoint --law EPCHA --cells 20 28
+uv run --no-project python -m benchmarks.adjoint --law NEOHC --cells 20 28
+```
+
+Pass `law="EPCHA"` to differentiate the reaction with respect to the initial
+yield stress. The replay carries both backstrains through load reversals.
+It uses the symmetric Newton matrix to correct the residual of the full
+transpose system. A failed return or transpose iteration stops the example.
+
+For `law="NEOHC"`, the third argument is the shear modulus. The bulk modulus
+stays fixed. This example uses a compressible neo-Hookean solid. Both examples
+return the coordinate gradient for fixed connectivity and boundary sets.

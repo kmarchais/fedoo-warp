@@ -1,4 +1,4 @@
-"""Three-axis, volume-constrained shape ascent with a resident J2 adjoint."""
+"""Three-axis, volume-constrained shape ascent with a resident nonlinear adjoint."""
 
 import argparse
 import logging
@@ -14,6 +14,7 @@ from examples.nonlinear_adjoint import edges, scatter
 from examples.resident_adjoint import solve
 
 LOGGER = logging.getLogger(__name__)
+PARAMETERS = {"EPICP": STRENGTH, "EPCHA": STRENGTH, "NEOHC": 27000.0}
 WEIGHTS = np.array([0.0, 0.0, 1.0])
 DISTORTION = 0.15
 MAX_DISTORTION = 0.2
@@ -79,26 +80,33 @@ class Direction:
         raise RuntimeError(msg)
 
 
-def response(mesh: fd.Mesh, *, gradient: bool = True) -> tuple[float, np.ndarray]:
+def response(
+    mesh: fd.Mesh, law: str = "EPICP", *, gradient: bool = True
+) -> tuple[float, np.ndarray]:
     """Return the reaction after all three increments, with FP64 adjoint solves."""
     reactions, _, derivative = solve(
-        mesh, DEPTHS, STRENGTH, WEIGHTS if gradient else None, mixed=True
+        mesh,
+        DEPTHS,
+        PARAMETERS[law],
+        WEIGHTS if gradient else None,
+        law=law,
+        mixed=True,
     )
     return float(reactions[-1]), derivative
 
 
-def check(direction: Direction) -> None:
+def check(direction: Direction, law: str = "EPICP") -> None:
     """Perturb the complete constrained shape path on both sides."""
     delta = 1.0e-4
-    plus, _ = response(direction.trial(delta), gradient=False)
-    minus, _ = response(direction.trial(-delta), gradient=False)
+    plus, _ = response(direction.trial(delta), law, gradient=False)
+    minus, _ = response(direction.trial(-delta), law, gradient=False)
     slope = (plus - minus) / (2 * delta)
     LOGGER.info("Adjoint %.9g, finite difference %.9g", direction.slope, slope)
     np.testing.assert_allclose(slope, direction.slope, rtol=1.0e-4)
 
 
 def improve(
-    direction: Direction, original: np.ndarray, force: float
+    direction: Direction, original: np.ndarray, force: float, law: str = "EPICP"
 ) -> tuple[fd.Mesh, float, np.ndarray]:
     """Reject inverted, excessively distorted and non-improving steps."""
     for power in range(10):
@@ -111,7 +119,7 @@ def improve(
             or np.linalg.norm(change, axis=(1, 2)).max() > MAX_DISTORTION
         ):
             continue
-        value, gradient = response(trial)
+        value, gradient = response(trial, law)
         if value > force:
             return trial, value, gradient
     msg = "No improving feasible step"
@@ -119,7 +127,12 @@ def improve(
 
 
 def optimize(
-    n: int, order: int, iterations: int, output: Path | None = None
+    n: int,
+    order: int,
+    iterations: int,
+    output: Path | None = None,
+    *,
+    law: str = "EPICP",
 ) -> fd.Mesh:
     """Optimize one graded cell at constant volume and fixed exterior planes."""
     fd.ModelingSpace("3D")
@@ -134,13 +147,13 @@ def optimize(
     cells = grid.tetrahedra
     mesh = fd.Mesh(grid.points, cells, "tet4")
     original = np.linalg.det(edges(mesh.nodes, cells))
-    force, gradient = response(mesh)
+    force, gradient = response(mesh, law)
     LOGGER.info("%d Tet4, %d modes, initial %.9g N", len(cells), 3 * order**3, force)
     for index in range(iterations):
         direction = Direction(mesh, gradient, order)
         if index == 0:
-            check(direction)
-        mesh, force, gradient = improve(direction, original, force)
+            check(direction, law)
+        mesh, force, gradient = improve(direction, original, force, law)
         current = np.linalg.det(edges(mesh.nodes, cells))
         np.testing.assert_allclose(
             abs(current).sum(), abs(original).sum(), rtol=1.0e-12, atol=0.0
@@ -169,5 +182,6 @@ if __name__ == "__main__":
     parser.add_argument("--order", type=int, default=3)
     parser.add_argument("--iterations", type=int, default=3)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--law", choices=tuple(PARAMETERS), default="EPICP")
     args = parser.parse_args()
-    optimize(args.cells, args.order, args.iterations, args.output)
+    optimize(args.cells, args.order, args.iterations, args.output, law=args.law)
