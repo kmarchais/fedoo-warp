@@ -6,7 +6,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.spatial import KDTree
 
-from examples.pore_fem import AXES, Harmonic, Pores, TetGrid, edges
+from examples.pore_fem import AXES, Harmonic, Pores, TetGrid
 
 NODES_PER_FACE = 3
 SPACE = 3
@@ -93,8 +93,8 @@ def projection(
 
 def _jacobians(grid: TetGrid, nodes: np.ndarray) -> np.ndarray:
     """Signed Tet4 volume factors, with no batched LU factorization."""
-    a, b, c = edges(nodes, grid.cells).transpose(1, 0, 2)
-    return np.einsum("ij,ij->i", a, np.cross(b, c))
+    origin, a, b, c = np.take(nodes, grid.cells.T, axis=0)
+    return np.einsum("ij,ij->i", a - origin, np.cross(b - origin, c - origin))
 
 
 @dataclass
