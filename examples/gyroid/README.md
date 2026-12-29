@@ -45,6 +45,8 @@ The default search uses 24 subdivisions per axis for the solid and 16 for the fl
 
 On meshes with at least 4,096 nodes, the example sets `multigrid="auxiliary"` for elasticity and J2 plasticity. A regular grid helps conjugate gradients correct long-range displacement errors. The tetrahedral mesh still determines the stresses, equilibrium residual and shape derivatives.
 
+With Meshers 0.4.1 the example evaluates the periodic cubic spline through Warp CPU callbacks. If the installed Meshers provides `PeriodicSplineField`, the example uses its native CPU evaluator automatically. Both use float64.
+
 Meshers uses the analytical gradient of the periodic cubic spline to place surface nodes. The same gradient gives the normal motion used by the adjoint. This derivative applies while connectivity stays fixed. Each proposal gets a fresh mesh and a new solve, so changes in connectivity still enter the acceptance decision.
 
 [Study](../loaded_design.py) manages the models, [improve](../flow_design.py) proposes updates, and [the NumPy functions](../design.py) can compare other designs under the same load program.

@@ -75,10 +75,17 @@ def mesh_field(
     field: np.ndarray, n: int, *, expected_components: int | None = 1
 ) -> Sheet:
     """Generate a fresh conforming cell with paired boundary meshes."""
-    spline = PeriodicSpline(field)
+    # Meshers 0.4.1 uses the equivalent Warp CPU callbacks.
+    native = getattr(meshers, "PeriodicSplineField", None)
+    if native is None:
+        spline = PeriodicSpline(field)
+        gradient = spline.gradient
+    else:
+        spline = native(field)
+        gradient = None
     grid = meshers.generate(
         spline,
-        gradient=spline.gradient,
+        gradient=gradient,
         bounds=(0, 1, 0, 1, 0, 1),
         cells=(n, n, n),
         compile_expression=False,

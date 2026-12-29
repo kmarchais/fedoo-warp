@@ -9,6 +9,20 @@ from examples import periodic_topology
 from examples.periodic_topology import euler, initial, sample, transfer, wall
 
 
+def test_native_spline_matches_callback_mesh(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not hasattr(periodic_topology.meshers, "PeriodicSplineField"):
+        pytest.skip("Requires the native Meshers spline evaluator")
+    field = initial()
+    with monkeypatch.context() as native_only:
+        native_only.delattr(periodic_topology, "PeriodicSpline")
+        native = periodic_topology.mesh_field(field, 12)
+    monkeypatch.delattr(periodic_topology.meshers, "PeriodicSplineField")
+    callback = periodic_topology.mesh_field(field, 12)
+    np.testing.assert_array_equal(native.mesh.nodes, callback.mesh.nodes)
+    np.testing.assert_array_equal(native.mesh.elements, callback.mesh.elements)
+    assert native.volume == callback.volume
+
+
 def test_seam_and_transpose() -> None:
     field = initial()
     points = np.array([
