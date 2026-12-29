@@ -23,10 +23,11 @@ from examples.porosity import connected_porosity
 LOGGER = logging.getLogger(__name__)
 
 
-def windows(field: np.ndarray, centers: np.ndarray, amplitude: float) -> np.ndarray:
+def windows(
+    field: np.ndarray, centers: np.ndarray, amplitude: float, *, width: float = 0.052
+) -> np.ndarray:
     """Open short passages by raising spline coefficients at shared walls."""
     grid = np.indices(field.shape) / len(field)
-    width = 0.052
     bumps = sum(
         np.exp(
             -np.sum((grid - center[:, None, None, None]) ** 2, axis=0) / (2 * width**2)

@@ -487,3 +487,27 @@ must change the periodic Euler characteristic, pass the sampled wall check
 and improve the weighted stress within the volume and stiffness limits.
 The final shape updates can preserve topology. The optional finer mesh
 checks the selected design against a gyroid at that resolution.
+
+## Compression and flow through connected pores
+
+```sh
+uv run --no-project python -m examples.coupled_design --cells 16 --flow-grid 48 --verify-cells 24 --verify-flow 96
+```
+
+The sheet gyroid has two separate pore networks. Each alternative must
+connect the entire void across all three periodic directions. The solid
+volume cap, wall thickness screen, five stiffness limits and 20/20/60
+compression weights stay in force.
+
+The search opens passages between chambers or through the gyroid sheet.
+It uses the lowest axial permeability to choose another opening size.
+It then compares weighted stress, Kxx, Kyy and Kzz independently. A design
+drops out if another matches or improves every value and improves at least
+one. The search repeats the checks on finer solid and flow grids.
+
+The Stokes solver takes a cubic boolean pore mask and returns K/L², where
+L is the cell length. It averages flux over the whole cell under three
+independent pressure gradients. Flow uses the unloaded geometry. Fluid
+pressure does not load the solid. Check narrow passages at more than one
+flow resolution. Use `--output` with a directory to save each verified
+design's spline, volume, stress histories, elastic tensor and permeability.
