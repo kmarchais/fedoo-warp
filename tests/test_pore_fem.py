@@ -26,6 +26,30 @@ def slit(n: int) -> TetGrid:
     return TetGrid(nodes, cells)
 
 
+def test_moved_pores_keep_groups_even_when_labels_change() -> None:
+    grid = slit(4)
+    anchor = RepeatedPores(grid)
+    nodes = grid.nodes.copy()
+    nodes[:, 0] += 0.01 * np.sin(np.pi * nodes[:, 0]) * nodes[:, 2] * (1 - nodes[:, 2])
+    moved = anchor.moved(nodes)
+    assert moved is not None
+    assert moved.grid.nodes is nodes
+    assert anchor.grid is grid
+    assert moved.slots is anchor.slots
+    rebuilt = RepeatedPores(TetGrid(nodes, grid.cells))
+    assert not np.array_equal(rebuilt.ids, moved.ids)
+    np.testing.assert_allclose(
+        moved.permeability(nodes, 1), rebuilt.permeability(nodes, 1), atol=1e-12
+    )
+    # Exchange two copies on the same cut. Node and group counts still match.
+    nodes = nodes.copy()
+    nodes[[0, 1]] = nodes[[1, 0]]
+    assert anchor.moved(nodes) is None
+    assert anchor.moved(nodes[:-1]) is None
+    nodes[0, 1] += 0.01
+    assert anchor.moved(nodes) is None
+
+
 def test_poiseuille_and_compression() -> None:
     errors = []
     for n in (4, 8):
@@ -182,16 +206,19 @@ def test_condensed_assembly_and_motion() -> None:
         nodes = grid.nodes.copy()
         nodes[:, 1] += amplitude * np.sin(2 * np.pi * nodes[:, 0])
         a, b, weight = reference.assemble_at(nodes)
-        matrix, loads, bubble = cuda.assemble_at(nodes)
+        moved = cuda.moved(nodes)
+        assert moved is not None
+        assert moved.pattern is cuda.pattern
+        matrix, loads, bubble = moved.assemble_at(nodes)
         np.testing.assert_allclose(matrix.toarray(), a.toarray(), atol=1.0e-14)
         np.testing.assert_allclose(loads, b, atol=1.0e-16)
         np.testing.assert_allclose(bubble, weight, rtol=1.0e-13)
         expected, fields = reference.response(nodes, 1)
-        result, solution = cuda.response(nodes, 1, WarpMinres())
+        result, solution = moved.response(nodes, 1, WarpMinres())
         np.testing.assert_allclose(result, expected, atol=1.0e-11, rtol=1.0e-8)
         for axis in range(3):
             np.testing.assert_allclose(
-                hydraulic_gradient(cuda, nodes, 1, solution, axis),
+                hydraulic_gradient(moved, nodes, 1, solution, axis),
                 hydraulic_gradient(reference, nodes, 1, fields, axis),
                 atol=1.0e-10,
             )

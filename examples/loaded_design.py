@@ -281,13 +281,15 @@ class Study:
                 expected = lattice.result()
                 if expected is None:
                     return None
-            return self._measure(sheet, fine, fluid, expected)
+            return self._measure(
+                sheet, fine, lambda: self.pore_model(_tet_grid(fluid())), expected
+            )
 
     def _measure(
         self,
         sheet: Sheet,
         verification: Callable[[], Sheet] | None,
-        pore_mesh: Callable[[], Sheet],
+        build_pores: Callable[[], Pores],
         expected: int | None,
     ) -> Measurement | None:
         # On large meshes reuse the unit-strain solves even for a forward
@@ -318,7 +320,7 @@ class Study:
             if checked is None:
                 LOGGER.info("Rejected at solid resolution %d", self.verify_cells)
                 return None
-        fluid = self.pore_model(_tet_grid(pore_mesh()))
+        fluid = build_pores()
         if fluid.networks != 1:
             msg = "Pore discretization does not resolve the connected network"
             raise ValueError(msg)
@@ -351,11 +353,12 @@ class Study:
 
     def preview(self, field: np.ndarray, anchor: Measurement) -> Measurement | None:
         """Screen a proposal on the last accepted meshes, with fresh fallback."""
-        if anchor.reused or (
-            anchor.solid_cells,
-            anchor.fluid_cells,
-            anchor.fine_cells,
-        ) != (self.cells, self.fluid_cells, self.verify_cells):
+        resolution = anchor.solid_cells, anchor.fluid_cells, anchor.fine_cells
+        if (
+            anchor.reused
+            or type(anchor.motion.fluid) is not self.pore_model
+            or resolution != (self.cells, self.fluid_cells, self.verify_cells)
+        ):
             return self.evaluate(field)
         source = anchor.sheet.design
         motion = anchor.motion
@@ -369,9 +372,13 @@ class Study:
                 sheet.design
             )
 
-        def pores() -> Sheet:
+        def pores() -> Pores:
             fluid = motion.fluid
-            return TetMotion(-source, fluid.grid, fluid.skin).build(-sheet.design)
+            moved = TetMotion(-source, fluid.grid, fluid.skin).build(-sheet.design)
+            model = fluid.moved(moved.mesh.nodes)
+            if model is None:
+                raise RemeshRequiredError
+            return model
 
         try:
             fitted = pt.fit_volume(

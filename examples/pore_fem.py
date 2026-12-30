@@ -1,7 +1,9 @@
 """Periodic Stokes on moving tetrahedra with condensed MINI velocity bubbles."""
 
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass
+from typing import Self
 
 import numpy as np
 from scipy.sparse import bmat, csr_matrix
@@ -117,6 +119,28 @@ class Pores:
         _, gauge = np.unique(labels, return_index=True)
         self.pressure = np.ones(self.count, bool)
         self.pressure[gauge] = False
+
+    def moved(self, nodes: np.ndarray) -> Self | None:
+        """Share topology only when the periodic node groups stay intact."""
+        if nodes.shape != self.grid.nodes.shape:
+            return None
+        grid = TetGrid(nodes, self.grid.cells)
+        # Sorting new coordinates may renumber whole groups. Keep the old
+        # numbering (including pressure gauges) if the partition is identical.
+        try:
+            labels = grid.pairing()
+        except ValueError:
+            return None
+        _, first = np.unique(self.ids, return_index=True)
+        if labels.max() + 1 != self.count or not np.array_equal(
+            labels[first][self.ids], labels
+        ):
+            return None
+        # All other attributes describe topology or reference orientation.
+        # Assembly and harmonic extension still recompute numerical values.
+        moved = copy(self)
+        moved.grid = grid
+        return moved
 
     def elements(self, nodes: np.ndarray) -> Elements:
         """Reject a folded mesh before any flow calculation."""
