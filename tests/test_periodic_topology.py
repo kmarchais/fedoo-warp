@@ -62,12 +62,21 @@ def test_flat_wall_volume_fit(monkeypatch: pytest.MonkeyPatch) -> None:
     x = np.indices((16, 16, 16))[0] / 16
     field = 8 * np.minimum(x, 1 - x)
 
-    def slab(shifted: np.ndarray, _n: int) -> SimpleNamespace:
+    def slab(
+        shifted: np.ndarray, _n: int, *, spline_factory: periodic_topology.SplineFactory
+    ) -> SimpleNamespace:
+        assert spline_factory is periodic_topology.PeriodicSpline
         # At either interface the spline is linear with slope +/-8.
         return SimpleNamespace(volume=-shifted[0, 0, 0] / 4)
 
     monkeypatch.setattr(periodic_topology, "mesh_field", slab)
-    sheet = periodic_topology.fit(field, 16, 0.39, 0.06)
+    sheet = periodic_topology.fit(
+        field,
+        16,
+        0.39,
+        0.06,
+        spline_factory=periodic_topology.PeriodicSpline,
+    )
     assert sheet is not None
     assert 0.39 * 0.999 <= sheet.volume <= 0.39
 

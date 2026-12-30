@@ -2,8 +2,10 @@
 
 import argparse
 import logging
+from collections.abc import Callable
 from itertools import combinations, product
 from pathlib import Path
+from typing import Any
 
 import fedoo as fd
 import meshers
@@ -26,6 +28,8 @@ LOGGER = logging.getLogger(__name__)
 AXES = (0, 1, 2)
 SIZE = 16
 MIN_SAMPLES = 4
+# The native field type is supplied by the optional Meshers build at runtime.
+SplineFactory = Callable[[np.ndarray], Any]
 
 
 def initial() -> np.ndarray:
@@ -72,11 +76,17 @@ def transfer(points: np.ndarray, size: int) -> csr_matrix:
 
 
 def mesh_field(
-    field: np.ndarray, n: int, *, expected_components: int | None = 1
+    field: np.ndarray,
+    n: int,
+    *,
+    expected_components: int | None = 1,
+    spline_factory: SplineFactory | None = None,
 ) -> Sheet:
     """Generate a fresh conforming cell with paired boundary meshes."""
     # Meshers 0.4.1 uses the equivalent Warp CPU callbacks.
-    native = getattr(meshers, "PeriodicSplineField", None)
+    native = spline_factory
+    if native is None:
+        native = getattr(meshers, "PeriodicSplineField", None)
     if native is None:
         spline = PeriodicSpline(field)
         gradient = spline.gradient
@@ -261,7 +271,14 @@ def direction(sheet: Sheet, gradient: np.ndarray) -> np.ndarray:
     return step / scale
 
 
-def fit(field: np.ndarray, n: int, budget: float, diameter: float) -> Sheet | None:
+def fit(
+    field: np.ndarray,
+    n: int,
+    budget: float,
+    diameter: float,
+    *,
+    spline_factory: SplineFactory | None = None,
+) -> Sheet | None:
     """Fit the threshold and reject thickness violations before the solve."""
     if not 0 < diameter < 1 or diameter * 96 < MIN_SAMPLES:
         msg = "Wall diameter must span at least four samples and be less than one cell"
@@ -278,7 +295,7 @@ def fit(field: np.ndarray, n: int, budget: float, diameter: float) -> Sheet | No
         if not wall_fits(samples < offset, diameter):
             return best
         try:
-            trial = mesh_field(field - offset, n)
+            trial = mesh_field(field - offset, n, spline_factory=spline_factory)
         except meshers.MeshingError as error_info:
             LOGGER.info("Rejected mesh %s", error_info)
             return best

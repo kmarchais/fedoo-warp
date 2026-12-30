@@ -237,6 +237,8 @@ class Study:
     verify_cells: int | None = None
     retain_fields: bool = True
     mesh_pool: ProcessPoolExecutor | None = None
+    # Only the main solid uses this factory. Workers stay independent of CUDA.
+    spline_factory: pt.SplineFactory | None = None
 
     def __post_init__(self) -> None:
         if self.reference.protected != ml.WITH_SHEAR:
@@ -266,7 +268,9 @@ class Study:
                 lattice = self.mesh_pool.submit(_lattice_euler, field.copy())
                 tasks.callback(lattice.cancel)
             if not isinstance(sheet, Sheet):
-                sheet = pt.mesh_field(field, self.cells)
+                sheet = pt.mesh_field(
+                    field, self.cells, spline_factory=self.spline_factory
+                )
             expected = None
             if lattice is not None:
                 expected = lattice.result()
@@ -339,7 +343,13 @@ class Study:
 
     def evaluate(self, field: np.ndarray) -> Measurement | None:
         """Refit a proposed level set to the reference volume."""
-        sheet = pt.fit(field, self.cells, self.reference.sheet.volume, DIAMETER)
+        sheet = pt.fit(
+            field,
+            self.cells,
+            self.reference.sheet.volume,
+            DIAMETER,
+            spline_factory=self.spline_factory,
+        )
         return None if sheet is None else self.measure(sheet)
 
 
