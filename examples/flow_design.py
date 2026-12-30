@@ -374,7 +374,7 @@ def improve(
             fluctuation=current.fluctuation,
             elastic=current.elastic,
         )
-        for limit in (0.075, 0.035, 0.015):
+        for attempt, limit in enumerate((0.075, 0.035, 0.015)):
             try:
                 change = propose(
                     mechanics, study.reference, gradients, limit, full_space=full_space
@@ -383,7 +383,9 @@ def improve(
                 # A smaller box cannot restore feasibility or improve the optimum.
                 return
             field = current.sheet.design + change
-            if study.reuse_tets:
+            # A successful first proposal needs a fresh solve anyway.
+            # Reserve the cheaper screen for backtracking.
+            if study.reuse_tets and attempt > 0:
                 proposal = study.preview(field, current)
                 if (
                     proposal is not None
@@ -393,7 +395,9 @@ def improve(
                     # Only a rebuilt candidate can become the next anchor.
                     proposal = study.evaluate(field, anchor=current)
             else:
-                proposal = study.evaluate(field, anchor=current if reuse_wall else None)
+                proposal = study.evaluate(
+                    field, anchor=current if reuse_wall or study.reuse_tets else None
+                )
             if proposal is not None and better(proposal.trial, current.trial):
                 current = proposal
                 yield current

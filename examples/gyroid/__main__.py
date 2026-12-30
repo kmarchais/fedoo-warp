@@ -110,7 +110,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--reuse-tets",
         action="store_true",
-        help="Reuse tetrahedra for screening and remesh before acceptance",
+        help="Reuse tetrahedra on backtracking and remesh before acceptance",
     )
     parser.add_argument(
         "--parallel-mesh",
