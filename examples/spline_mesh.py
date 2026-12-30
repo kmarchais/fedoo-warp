@@ -12,8 +12,9 @@ from fedoo_warp._typing import kernel  # ruff: ignore[import-private-name] - Use
 if TYPE_CHECKING:
     from typing import Any
 
-    Scalars = Weights = Gradients = Any
+    Scalars = Weights = Gradients = Position = Any
 else:
+    Position = wp.vec3d
     Scalars = wp.array[wp.float64]
     Weights = wp.vec4d
     Gradients = wp.array2d[wp.float64]
@@ -94,7 +95,7 @@ def _sample(  # ruff: ignore[too-many-parameters, too-many-positional-parameters
 
 
 @kernel
-def _gradient(  # ruff: ignore[too-many-parameters, too-many-positional-parameters, too-many-locals] - Differentiate all three axes over one shared stencil.
+def _gradient(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] - Differentiate all three axes over one shared stencil.
     coeff: Scalars, size: int, x: Scalars, y: Scalars, z: Scalars, out: Gradients
 ) -> None:
     idx = wp.tid()
@@ -102,14 +103,26 @@ def _gradient(  # ruff: ignore[too-many-parameters, too-many-positional-paramete
         for axis in range(3):
             out[idx, axis] = wp.float64(wp.nan)
         return
-    u = _wrap(x[idx], size)
-    v = _wrap(y[idx], size)
-    w = _wrap(z[idx], size)
+    values = value_gradient(coeff, size, wp.vec3d(x[idx], y[idx], z[idx]))
+    for axis in range(3):
+        out[idx, axis] = values[axis + 1]
+
+
+@wp.func
+def value_gradient(  # ruff: ignore[too-many-locals] - Reuse the spline stencil for the three derivatives.
+    coeff: Scalars, size: int, point: Position
+) -> Weights:
+    """Evaluate the spline and its gradient on a shared stencil."""
+    x, y, z = point[0], point[1], point[2]
+    u = _wrap(x, size)
+    v = _wrap(y, size)
+    w = _wrap(z, size)
     wx, dx = _weights(u - wp.floor(u)), _dweights(u - wp.floor(u))
     wy, dy = _weights(v - wp.floor(v)), _dweights(v - wp.floor(v))
     wz, dz = _weights(w - wp.floor(w)), _dweights(w - wp.floor(w))
     stride = size + 3
     base = (int(u) * stride + int(v)) * stride + int(w)
+    total = wp.float64(0.0)
     gx = wp.float64(0.0)
     gy = wp.float64(0.0)
     gz = wp.float64(0.0)
@@ -123,13 +136,14 @@ def _gradient(  # ruff: ignore[too-many-parameters, too-many-positional-paramete
             plane += wy[j] * value
             plane_y += dy[j] * value
             plane_z += wy[j] * wp.dot(line, dz)
+        total += wx[i] * plane
         gx += dx[i] * plane
         gy += wx[i] * plane_y
         gz += wx[i] * plane_z
     # Each unit-cell coordinate traverses size knot intervals.
-    out[idx, 0] = gx * wp.float64(size)
-    out[idx, 1] = gy * wp.float64(size)
-    out[idx, 2] = gz * wp.float64(size)
+    return wp.vec4d(
+        total, gx * wp.float64(size), gy * wp.float64(size), gz * wp.float64(size)
+    )
 
 
 class PeriodicSpline:
