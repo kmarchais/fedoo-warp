@@ -271,6 +271,48 @@ def direction(sheet: Sheet, gradient: np.ndarray) -> np.ndarray:
     return step / scale
 
 
+def swept_volume(sheet: Sheet, faces: np.ndarray, field: np.ndarray) -> float | None:
+    """Predict volume on the last periodic wall, never on a deformed solid.
+
+    Follow the same spline residual at each vertex to preserve the mesher's
+    curvature correction. Periodic copies can cross a cut together.
+    """
+    ids, inverse = np.unique(faces.ravel(), return_inverse=True)
+    triangles = inverse.reshape(-1, 3)
+    start = sheet.mesh.nodes[ids]
+    source = PeriodicSpline(sheet.design)
+    residual = source(*start.T)
+    target = PeriodicSpline(field)
+    end = start.copy()
+    for _ in range(3):
+        gradient = target.gradient(*end.T)
+        norm2 = np.sum(gradient**2, axis=1)
+        if not np.all(norm2 > 0):
+            return None
+        end -= gradient * ((target(*end.T) - residual) / norm2)[:, None]
+    if not np.allclose(target(*end.T), residual, rtol=0, atol=1e-7):
+        return None
+
+    def area(points: np.ndarray) -> np.ndarray:
+        a, b, c = points[triangles].transpose(1, 0, 2)
+        return np.cross(b - a, c - a) / 2
+
+    # TetGrid supplies unoriented faces. The solid has negative field values.
+    initial_area = area(start)
+    orientation = np.sign(
+        np.sum(initial_area * source.gradient(*start.T)[triangles].mean(axis=1), axis=1)
+    )
+    final_area = area(end)
+    if np.any(orientation == 0) or np.any(
+        np.sum(initial_area * final_area, axis=1) <= 0
+    ):
+        return None
+    # Along a straight vertex path the oriented area is quadratic in time.
+    mean_area = (initial_area + 4 * area((start + end) / 2) + final_area) / 6
+    motion = (end - start)[triangles].mean(axis=1)
+    return sheet.volume + float(np.sum(orientation[:, None] * motion * mean_area))
+
+
 def fit(
     field: np.ndarray,
     n: int,
@@ -280,6 +322,21 @@ def fit(
     spline_factory: SplineFactory | None = None,
 ) -> Sheet | None:
     """Fit the threshold and reject thickness violations before the solve."""
+
+    def build(shifted: np.ndarray) -> Sheet:
+        return mesh_field(shifted, n, spline_factory=spline_factory)
+
+    return fit_volume(field, budget, diameter, build)
+
+
+def fit_volume(
+    field: np.ndarray,
+    budget: float,
+    diameter: float,
+    build: Callable[[np.ndarray], Sheet],
+    anchor: tuple[Sheet, np.ndarray] | None = None,
+) -> Sheet | None:
+    """Use a wall prediction only if a fresh mesh confirms the fitted volume."""
     if not 0 < diameter < 1 or diameter * 96 < MIN_SAMPLES:
         msg = "Wall diameter must span at least four samples and be less than one cell"
         raise ValueError(msg)
@@ -289,15 +346,33 @@ def fit(
     slope = np.mean(abs(samples - offset) < window) / (2 * window)
     if not slope > 0:
         return None
+
+    def attempt(level: float) -> Sheet | None:
+        if not wall_fits(samples < level, diameter):
+            return None
+        try:
+            return build(field - level)
+        except meshers.MeshingError as error_info:
+            LOGGER.info("Rejected mesh %s", error_info)
+            return None
+
+    predicted = None if anchor is None else swept_volume(*anchor, field - offset)
+    if predicted is not None and not 0 <= budget - predicted < budget * 1.0e-3:
+        fitted = attempt(offset - (predicted - budget + budget * 0.0003) / slope)
+        if fitted is not None and 0 <= budget - fitted.volume < budget * 1.0e-3:
+            return fitted
+    return _refine(attempt, budget, offset, float(slope))
+
+
+def _refine(
+    attempt: Callable[[float], Sheet | None], budget: float, offset: float, slope: float
+) -> Sheet | None:
+    # A failed prediction cannot consume any of the original fit attempts.
     best = None
     last_offset, last_error = offset, 0.0
     for _ in range(5):
-        if not wall_fits(samples < offset, diameter):
-            return best
-        try:
-            trial = mesh_field(field - offset, n, spline_factory=spline_factory)
-        except meshers.MeshingError as error_info:
-            LOGGER.info("Rejected mesh %s", error_info)
+        trial = attempt(offset)
+        if trial is None:
             return best
         error = trial.volume - budget
         if error <= 0:

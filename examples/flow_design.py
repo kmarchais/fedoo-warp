@@ -353,6 +353,7 @@ def improve(
     iterations: int,
     *,
     full_space: bool = False,
+    reuse_wall: bool = False,
 ) -> Iterator["ld.Measurement"]:
     """Propose coefficient updates and check every state on new meshes.
 
@@ -381,7 +382,9 @@ def improve(
             except NoAscentError:
                 # A smaller box cannot restore feasibility or improve the optimum.
                 return
-            proposal = study.evaluate(current.sheet.design + change)
+            proposal = study.evaluate(
+                current.sheet.design + change, anchor=current if reuse_wall else None
+            )
             if proposal is not None and better(proposal.trial, current.trial):
                 current = proposal
                 yield current

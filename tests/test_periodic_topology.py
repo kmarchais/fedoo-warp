@@ -2,10 +2,12 @@
 
 from types import SimpleNamespace
 
+import fedoo as fd
 import numpy as np
 import pytest
 
 from examples import periodic_topology
+from examples.level_set import Sheet
 from examples.periodic_topology import euler, initial, sample, transfer, wall
 
 
@@ -37,6 +39,51 @@ def test_seam_and_transpose() -> None:
     np.testing.assert_allclose(matrix @ field.ravel(), values, atol=1.0e-14)
     seed = np.arange(len(points))
     np.testing.assert_allclose((matrix.T @ seed) @ field.ravel(), values @ seed)
+
+
+def test_swept_slab_with_reversed_faces_and_a_periodic_cut() -> None:
+    fd.ModelingSpace("3D")
+    # Each wall has unit area. The solid crosses the x cut.
+    x = np.indices((16,) * 3)[0] / 16
+    field = np.minimum(x, 1 - x) - 0.25
+    nodes = np.array([[i, j, k] for i in (0.25, 0.75) for j in (0, 1) for k in (0, 1)])
+    faces = np.array([[0, 1, 2], [1, 2, 3], [4, 6, 5], [5, 7, 6]])
+    mesh = fd.Mesh(nodes.copy(), np.array([[0, 2, 1, 4]]), "tet4")
+    sheet = Sheet(field, mesh, 0.5)
+    for step in (0.0, -0.02, 0.03):
+        prediction = periodic_topology.swept_volume(sheet, faces, field - step)
+        assert prediction == pytest.approx(0.5 + 2 * step, abs=1e-14)
+    vanished = np.zeros_like(field)
+    assert periodic_topology.swept_volume(sheet, faces, vanished) is None
+    np.testing.assert_array_equal(mesh.nodes, nodes)
+
+
+@pytest.mark.parametrize("miss", [False, True])
+def test_wall_prediction_requires_fresh_volume_or_restarts_original_fit(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    miss: bool,
+) -> None:
+    fd.ModelingSpace("3D")
+    mesh = fd.Mesh(np.vstack((np.zeros(3), np.eye(3))), np.arange(4)[None, :], "tet4")
+    field = initial()
+    budget = 0.39
+    anchor = Sheet(field, mesh, budget), np.array([[0, 1, 2]])
+    calls = []
+
+    def build(shifted: np.ndarray) -> Sheet:
+        calls.append(shifted)
+        return Sheet(shifted, mesh, budget + (0.01 if miss and len(calls) == 1 else 0))
+
+    monkeypatch.setattr(periodic_topology, "swept_volume", lambda *_: budget + 0.001)
+    monkeypatch.setattr(periodic_topology, "wall_fits", lambda *_: True)
+    fitted = periodic_topology.fit_volume(field, budget, 0.06, build, anchor)
+    assert len(calls) == (2 if miss else 1)
+    assert fitted is not None
+    assert fitted.volume == budget
+    original = field - np.quantile(periodic_topology.raster(field, 96), budget)
+    assert not np.array_equal(calls[0], original)
+    np.testing.assert_array_equal(fitted.design, original if miss else calls[0])
 
 
 def test_periodic_opening() -> None:

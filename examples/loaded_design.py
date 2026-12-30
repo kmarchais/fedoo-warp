@@ -341,14 +341,22 @@ class Study:
             elastic if self.retain_fields else None,
         )
 
-    def evaluate(self, field: np.ndarray) -> Measurement | None:
+    def evaluate(
+        self, field: np.ndarray, *, anchor: Measurement | None = None
+    ) -> Measurement | None:
         """Refit a proposed level set to the reference volume."""
-        sheet = pt.fit(
+
+        def build(shifted: np.ndarray) -> Sheet:
+            return pt.mesh_field(
+                shifted, self.cells, spline_factory=self.spline_factory
+            )
+
+        sheet = pt.fit_volume(
             field,
-            self.cells,
             self.reference.sheet.volume,
             DIAMETER,
-            spline_factory=self.spline_factory,
+            build,
+            anchor=None if anchor is None else (anchor.sheet, anchor.motion.faces),
         )
         return None if sheet is None else self.measure(sheet)
 

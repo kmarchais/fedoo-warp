@@ -112,10 +112,10 @@ class Motion:
         ids = self.solid.pairing()
         _, representatives = np.unique(ids, return_index=True)
         self._copies = representatives[ids]
-        faces = self.solid.interface(pairing=ids)
-        self.skin = np.unique(faces)
+        self.faces = self.solid.interface(pairing=ids)
+        self.skin = np.unique(self.faces)
         self.trace, self.gap = projection(
-            self.solid, self.fluid.grid.nodes[self.targets], faces=faces
+            self.solid, self.fluid.grid.nodes[self.targets], faces=self.faces
         )
         self.reference = (
             _jacobians(self.solid, self.solid.nodes),

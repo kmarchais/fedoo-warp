@@ -21,12 +21,13 @@ from examples.pore_gpu import WarpMinres
 LOGGER = logging.getLogger(__name__)
 
 
-def optimize(
+def optimize(  # ruff: ignore[too-many-parameters] - Keep each independent CLI option explicit.
     output: Path,
     steps: int = 2,
     *,
     full_space: bool = False,
     large: bool = False,
+    reuse_wall: bool = False,
     pool: ProcessPoolExecutor | None = None,
 ) -> None:
     """Rebuild the reference and the connected starting geometry from scratch."""
@@ -79,7 +80,8 @@ def optimize(
     output.mkdir(parents=True, exist_ok=False)
     save(0, start)
     for index, result in enumerate(
-        improve(study, start, steps, full_space=full_space), start=1
+        improve(study, start, steps, full_space=full_space, reuse_wall=reuse_wall),
+        start=1,
     ):
         save(index, result)
 
@@ -99,6 +101,11 @@ if __name__ == "__main__":
         help="Search all spline controls with a predicted stiffness reserve",
     )
     parser.add_argument(
+        "--reuse-wall",
+        action="store_true",
+        help="Estimate the volume correction on the previous wall before remeshing",
+    )
+    parser.add_argument(
         "--parallel-mesh",
         action="store_true",
         help="Build verification and fluid meshes in two additional CPU processes",
@@ -113,5 +120,6 @@ if __name__ == "__main__":
             args.steps,
             full_space=args.full_space,
             large=args.large,
+            reuse_wall=args.reuse_wall,
             pool=workers,
         )
