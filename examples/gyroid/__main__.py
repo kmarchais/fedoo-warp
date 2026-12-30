@@ -28,6 +28,7 @@ def optimize(  # ruff: ignore[too-many-parameters] - Keep each independent CLI o
     full_space: bool = False,
     large: bool = False,
     reuse_wall: bool = False,
+    reuse_tets: bool = False,
     pool: ProcessPoolExecutor | None = None,
 ) -> None:
     """Rebuild the reference and the connected starting geometry from scratch."""
@@ -52,6 +53,7 @@ def optimize(  # ruff: ignore[too-many-parameters] - Keep each independent CLI o
         pore_model=WarpPores,
         retain_fields=steps > 0 or large,
         mesh_pool=pool,
+        reuse_tets=reuse_tets,
     )
     with np.load(DATA / "start.npz") as seed:
         field = seed["field"]
@@ -106,6 +108,11 @@ if __name__ == "__main__":
         help="Estimate the volume correction on the previous wall before remeshing",
     )
     parser.add_argument(
+        "--reuse-tets",
+        action="store_true",
+        help="Reuse tetrahedra for screening and remesh before acceptance",
+    )
+    parser.add_argument(
         "--parallel-mesh",
         action="store_true",
         help="Build verification and fluid meshes in two additional CPU processes",
@@ -121,5 +128,6 @@ if __name__ == "__main__":
             full_space=args.full_space,
             large=args.large,
             reuse_wall=args.reuse_wall,
+            reuse_tets=args.reuse_tets,
             pool=workers,
         )

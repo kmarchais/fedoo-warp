@@ -382,9 +382,18 @@ def improve(
             except NoAscentError:
                 # A smaller box cannot restore feasibility or improve the optimum.
                 return
-            proposal = study.evaluate(
-                current.sheet.design + change, anchor=current if reuse_wall else None
-            )
+            field = current.sheet.design + change
+            if study.reuse_tets:
+                proposal = study.preview(field, current)
+                if (
+                    proposal is not None
+                    and proposal.reused
+                    and better(proposal.trial, current.trial)
+                ):
+                    # Only a rebuilt candidate can become the next anchor.
+                    proposal = study.evaluate(field, anchor=current)
+            else:
+                proposal = study.evaluate(field, anchor=current if reuse_wall else None)
             if proposal is not None and better(proposal.trial, current.trial):
                 current = proposal
                 yield current

@@ -23,6 +23,7 @@ from examples.nucleation import DIAMETER, stiffness
 from examples.pore_fem import AXES, Harmonic, Pores, Solve, TetGrid
 from examples.pore_motion import Motion
 from examples.porosity import connected_samples, connected_surface
+from examples.tet_motion import RemeshRequiredError, TetMotion
 
 LOGGER = logging.getLogger(__name__)
 ENDPOINTS = 2
@@ -161,6 +162,9 @@ class Measurement:
     fluctuation: np.ndarray
     replay: HydraulicReplay | None = None
     elastic: ml.ElasticFields | None = None
+    fine: Sheet | None = None
+    fine_cells: int | None = None
+    reused: bool = False
 
     @property
     def trial(self) -> Trial:
@@ -239,6 +243,7 @@ class Study:
     mesh_pool: ProcessPoolExecutor | None = None
     # Only the main solid uses this factory. Workers stay independent of CUDA.
     spline_factory: pt.SplineFactory | None = None
+    reuse_tets: bool = False
 
     def __post_init__(self) -> None:
         if self.reference.protected != ml.WITH_SHEAR:
@@ -295,6 +300,7 @@ class Study:
         )
         if tensor is None:
             return None
+        fine = None
         if verification is not None:
             try:
                 fine = verification()
@@ -339,7 +345,52 @@ class Study:
             path,
             replay,
             elastic if self.retain_fields else None,
+            fine,
+            self.verify_cells,
         )
+
+    def preview(self, field: np.ndarray, anchor: Measurement) -> Measurement | None:
+        """Screen a proposal on the last accepted meshes, with fresh fallback."""
+        if anchor.reused or (
+            anchor.solid_cells,
+            anchor.fluid_cells,
+            anchor.fine_cells,
+        ) != (self.cells, self.fluid_cells, self.verify_cells):
+            return self.evaluate(field)
+        source = anchor.sheet.design
+        motion = anchor.motion
+        solid = TetMotion(source, motion.solid, motion.skin)
+
+        def verify() -> Sheet:
+            if anchor.fine is None:
+                raise RemeshRequiredError
+            grid = _tet_grid(anchor.fine)
+            return TetMotion(source, grid, np.unique(grid.interface())).build(
+                sheet.design
+            )
+
+        def pores() -> Sheet:
+            fluid = motion.fluid
+            return TetMotion(-source, fluid.grid, fluid.skin).build(-sheet.design)
+
+        try:
+            fitted = pt.fit_volume(
+                field, self.reference.sheet.volume, DIAMETER, solid.build
+            )
+            if fitted is None:
+                return self.evaluate(field, anchor=anchor)
+            sheet = fitted
+            trial = self._measure(
+                sheet, verify if self.verify_cells is not None else None, pores, None
+            )
+        except RemeshRequiredError:
+            LOGGER.info("Rebuilding meshes after failed tetrahedron motion")
+        else:
+            if trial is not None:
+                trial.reused = True
+                return trial
+        # A failed screen may mean the topology or a stiffness floor changed.
+        return self.evaluate(field, anchor=anchor)
 
     def evaluate(
         self, field: np.ndarray, *, anchor: Measurement | None = None

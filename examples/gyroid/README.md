@@ -26,6 +26,8 @@ The [driver](__main__.py) reads only the 16³ spline coefficients from the conne
 
 - Append `--parallel-mesh` to generate the verification and pore meshes in two CPU processes. While the GPU solves the compression paths, the CPU projects the pore wall and factors the mesh-motion system. This uses more memory and can do extra work on rejected shapes. The quality checks run in the same order.
 - Append `--reuse-wall` to estimate the volume correction from the last accepted wall triangles. Meshers still builds a fresh mesh for every solve. If the estimate misses the volume or thickness target, the original fit runs from the beginning. The fitted offset and the search path can change.
+- Append `--reuse-tets` to screen proposals on the previous solid, verification and pore meshes. This includes wall reuse when remeshing. Warp moves the nodes in double precision. If an element folds or loses too much quality, the code tries one local repair before rebuilding the meshes.
+- A preview can rule out a close contender because the discretization affects the scores. The optimizer remeshes and solves every apparent improvement before accepting it. When most proposals improve the design, `--reuse-wall` alone avoids the extra preview.
 - Append `--full-space` to search all 4,096 spline controls instead of the span of 12 gradients. The trial step uses periodic smoothing, targets a compression gain and reserves part of the predicted stiffness margin. All acceptance checks stay the same.
 - Append `--steps 0` to measure the connected start only.
 - Append `--large --parallel-mesh --steps 0` to measure the same connected cell on finer meshes. The solver remeshes the saved reference and starting fields at 32 solid, 36 verification and 24 fluid subdivisions per axis. The timer includes meshing the starting cell, checking both solids, solving three compression histories and computing ten flow tensors. It excludes reference setup. The large case keeps the fields needed for an optimization step.
@@ -50,6 +52,6 @@ The pinned Meshers release evaluates the spline through Warp CPU callbacks. To t
 
 On the large mesh, the first Newton guess for each compression direction comes from its elastic unit-strain solution. Later guesses extrapolate the last two equilibria. Each increment still has to satisfy the original force tolerance before the plastic history advances.
 
-Meshers uses the analytical gradient of the periodic cubic spline to place surface nodes. The same gradient gives the normal motion used by the adjoint. This derivative applies while connectivity stays fixed. Each proposal gets a fresh mesh and a new solve, so changes in connectivity still enter the acceptance decision.
+Meshers uses the analytical gradient of the periodic cubic spline to place surface nodes. The same gradient gives the normal motion used by the adjoint. This derivative applies while connectivity stays fixed. The acceptance check always uses new meshes, so the accepted design can change connectivity.
 
 [Study](../loaded_design.py) manages the models, [improve](../flow_design.py) proposes updates, and [the NumPy functions](../design.py) can compare other designs under the same load program.
