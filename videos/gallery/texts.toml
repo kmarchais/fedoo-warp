@@ -64,3 +64,16 @@ title="Chaboche tangent"
 vertical="Max. difference from finite differences (MPa, log scale)"
 horizontal="Load increment"
 series=["Simcoon","Warp","Symmetric"]
+
+[gradient]
+title = "Gyroid stiffness"
+meta = "Fixed mass   /   Mean density 65%"
+model = "Density optimization"
+mesh = "8,202 Tet4   /   FP64"
+density = "Relative density"
+top = "Upper"
+base = "Lower"
+plot = "Axial stiffness  (N/mm)"
+horizontal = "Upper density  (%)"
+slope = "Gradient"
+units = "N/mm per percentage point"

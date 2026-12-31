@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-SCENES = ("plate", "gyroid", "chaboche", "topology")
+SCENES = ("plate", "gyroid", "chaboche", "topology", "gradient")
 MATERIALS = ("elastic", "cyclic", "tangent", "calibration")
 PLOTS = ("linear", "j2", "visco", *MATERIALS)
 

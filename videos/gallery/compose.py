@@ -7,6 +7,7 @@ import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import]  # Stream RGB frames directly to FFmpeg.
 import tomllib
 from functools import cache
+from itertools import starmap
 from pathlib import Path
 
 import numpy as np
@@ -201,6 +202,65 @@ def plot(case: str, step: int, data: dict[str, np.ndarray]) -> Image.Image:
     return image
 
 
+def gradient(frame: Image.Image, step: int, data: dict[str, np.ndarray]) -> Image.Image:
+    """Plot the equilibrium stiffness and tangent at the displayed density."""
+    out = Image.new("RGB", (1536, 864), BACKGROUND)
+    out.paste(frame, (0, 0))
+    draw = ImageDraw.Draw(out)
+    words = TEXT["gradient"]
+    history = data["history"]
+    base, top, value, slope = history[step]
+    draw.text((40, 46), words["model"], INK, font(31, bold=True), anchor="lm")
+    draw.text((824, 46), words["mesh"], MUTED, font(23), anchor="rm")
+    for x, label, density in [(40, "base", base), (610, "top", top)]:
+        draw.text(
+            (x, 808),
+            f"{words[label]}   {density:.2%}",
+            INK,
+            font(28, bold=True),
+            anchor="lm",
+        )
+    draw.text((917, 65), words["title"], INK, font(45, bold=True), anchor="lm")
+    draw.text((918, 122), words["meta"], COLORS[0], font(27), anchor="lm")
+    draw.text((918, 203), words["density"], INK, font(25, bold=True), anchor="lm")
+    bar(draw, 918, 235, data["palette"], 552)
+    for i, density in enumerate(np.linspace(*data["limits"], 5)):
+        draw.text((930 + 132 * i, 282), f"{density:.0%}", MUTED, font(22), anchor="mm")
+    draw.text((918, 360), words["plot"], INK, font(26, bold=True), anchor="lm")
+    draw.text((1470, 360), f"{value:,.1f}", COLORS[0], font(30, bold=True), anchor="rm")
+
+    def point(rho: float, stiffness: float) -> tuple[float, float]:
+        return 988 + (rho - 0.65) * 2800, 655 - (stiffness - 2900) * 0.78
+
+    for y in range(2900, 3201, 100):
+        row = point(0.65, y)[1]
+        draw.line((960, row, 1470, row), GRID, 2)
+        draw.text((952, row), str(y), MUTED, font(20), anchor="rm")
+    for x in range(65, 81, 5):
+        col = point(x / 100, 2900)[0]
+        draw.line((col, 421, col, 655), GRID)
+        draw.text((col, 684), str(x), MUTED, font(21), anchor="mm")
+    curve = np.vstack((history[:, 1:3], data["extension"]))
+    points = list(starmap(point, curve))
+    draw.line(points, MUTED, 4)
+    draw.line(points[: step + 1], COLORS[0], 6)
+    tangent = [
+        point(top + dx, value + slope * dx) for dx in (max(-0.027, 0.642 - top), 0.027)
+    ]
+    draw.line(tangent, COLORS[1], 4)
+    draw.circle(point(top, value), 11, COLORS[1], INK, 2)
+    draw.text((1215, 730), words["horizontal"], INK, font(24), anchor="mm")
+    draw.text(
+        (918, 805),
+        f"{words['slope']}   {slope / 100:z.2f}",
+        COLORS[1],
+        font(26, bold=True),
+        anchor="lm",
+    )
+    draw.text((1470, 805), words["units"], MUTED, font(21), anchor="rm")
+    return out
+
+
 def compose(
     case: str, folder: Path, step: int, data: dict[str, np.ndarray]
 ) -> Image.Image:
@@ -211,6 +271,8 @@ def compose(
         frame = raw.convert("RGB")
     if case == "chaboche":
         return reversal(frame, step, data)
+    if case == "gradient":
+        return gradient(frame, step, data)
     return caption(case, frame, step, data)
 
 
@@ -224,7 +286,19 @@ def encode(case: str, folder: Path) -> None:
         data = {
             key: archive[key]
             for key in archive.files
-            if key in {"frames", "fps", "values", "load", "force", "palette", "cap"}
+            if key
+            in {
+                "frames",
+                "fps",
+                "values",
+                "load",
+                "force",
+                "palette",
+                "cap",
+                "history",
+                "extension",
+                "limits",
+            }
         }
     frames = int(data["frames"])
     fps = int(data["fps"])

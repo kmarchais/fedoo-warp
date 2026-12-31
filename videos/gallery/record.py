@@ -92,6 +92,38 @@ def chaboche(output: Path) -> None:
     )
 
 
+def gradient(output: Path) -> None:
+    """Sample the fixed-mass path from uniform density to the optimum."""
+    from examples.graded_gyroid import Gyroid, optimize
+
+    initial, best, optimum = optimize()
+    model = Gyroid()
+    contrast = optimum * (1 - np.cos(np.linspace(0, np.pi, 91))) / 2
+    density = 0.65 + contrast[:, None] * model.direction
+    stiffness, derivative = np.array([model.evaluate(c) for c in contrast]).T
+    np.testing.assert_allclose(stiffness[[0, -1]], [initial, best], rtol=1e-8)
+    # Convert dK/d(contrast) to dK/d(upper density) along the mass constraint.
+    slope = derivative / model.direction[1]
+    check = np.gradient(stiffness, density[:, 1], edge_order=2)
+    np.testing.assert_allclose(check, slope, atol=1e-3 * abs(slope[0]))
+    beyond = np.linspace(optimum, -0.29, 22)
+    extension = np.array([
+        (0.65 + c * model.direction[1], model.evaluate(c)[0]) for c in beyond
+    ])
+    np.savez(
+        output,
+        frames=len(contrast),
+        fps=15,
+        nodes=model.nodes,
+        cells=model.cells,
+        lower=model.lower,
+        palette=PALETTE,
+        limits=[0.54, 0.78],
+        history=np.column_stack((density, stiffness, slope)),
+        extension=extension,
+    )
+
+
 def topology(output: Path) -> None:
     """Rebuild the two saved designs at 28 subdivisions without rerunning the search."""
     from examples.gyroid.compare import DATA
@@ -109,7 +141,9 @@ def topology(output: Path) -> None:
 
 def record(case: str, output: Path) -> None:
     """Run the same load path, quadrature and material as the example."""
-    if case == "chaboche":
+    if case == "gradient":
+        gradient(output)
+    elif case == "chaboche":
         chaboche(output)
     elif case == "topology":
         topology(output)

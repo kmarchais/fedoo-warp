@@ -193,10 +193,31 @@ def snapshots(case: str, data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) 
             wires.thickness = 0.00185
             wires.use_replace = False
             wires.material_offset = 1
-        for frame in sorted({1, max(1, step), step + 1, step + 2}):
-            obj.hide_render = obj.hide_viewport = frame != step + 1
-            obj.keyframe_insert("hide_render", frame=frame)
-            obj.keyframe_insert("hide_viewport", frame=frame)
+        show_step(obj, step)
+
+
+def show_step(obj: bpy.types.Object, step: int) -> None:
+    """Limit visibility to one frame, including after a backward seek."""
+    for frame in sorted({1, max(1, step), step + 1, step + 2}):
+        obj.hide_render = obj.hide_viewport = frame != step + 1
+        obj.keyframe_insert("hide_render", frame=frame)
+        obj.keyframe_insert("hide_viewport", frame=frame)
+
+
+def density_sweep(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
+    """Color each boundary triangle by the density of its parent tetrahedron."""
+    faces, owners = surface(data["cells"])
+    lower = data["lower"][owners]
+    vertices = (data["nodes"] - 0.5).tolist()
+    field = strain_material(wire=False)
+    field.name = "Relative density"
+    low, high = data["limits"]
+    for step, (base, top, *_) in enumerate(data["history"]):
+        obj = mesh(f"Design {step:03}", vertices, faces.tolist(), rig, field)
+        values = (np.where(lower, base, top) - low) / (high - low)
+        paint(obj, values, TRIANGLE, data["palette"])
+        obj.rotation_euler.z = math.radians(65 * step / (int(data["frames"]) - 1))
+        show_step(obj, step)
 
 
 def compare(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
@@ -244,6 +265,8 @@ def build(case: str, folder: Path, device: str) -> None:
         )
         if case == "topology":
             compare(data, rig)
+        elif case == "gradient":
+            density_sweep(data, rig)
         else:
             snapshots(case, data, rig)
             fixtures(case, data, rig)
@@ -268,6 +291,7 @@ def build(case: str, folder: Path, device: str) -> None:
 
     cam.location, cam.data.ortho_scale = {
         "plate": ((0.45, -1.7, 7), 1.57),
+        "gradient": ((-1.75, 5.5, 2.75), 1.94),
         "gyroid": ((-1.75, 5.5, 1.3), 2.0),
         "chaboche": ((2.6, -5.5, 2.1), 2.05),
         "topology": ((0, -6, 2.4), 4.08),
@@ -285,10 +309,9 @@ def render(folder: Path, device: str) -> None:
     if device != "CPU":
         prefs = bpy.context.preferences.addons["cycles"].preferences
         prefs.compute_device_type = device
-        prefs.refresh_devices()
-        for gpu in prefs.devices:
+        for gpu in prefs.get_devices_for_type(device):
             gpu.use = gpu.type == device
-        if not any(gpu.use for gpu in prefs.devices):
+        if not prefs.has_active_device():
             msg = f"No {device} device available"
             raise RuntimeError(msg)
         scene.cycles.device = "GPU"

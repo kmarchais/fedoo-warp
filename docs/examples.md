@@ -198,6 +198,46 @@ uv run --no-project python -m examples.fields gyroid gyroid.npz
 
 
 
+## Differentiable gyroid
+
+How much stiffness can the same mass provide? Moving material toward the thinner upper layer raises axial stiffness from **2,915 to 3,166 N/mm (+8.6%)**. The mesh stays fixed. The colors show relative density, with a volume-weighted mean of 65%.
+
+<video controls muted playsinline preload="none" style="width:100%" aria-label="Gyroid density and axial stiffness with the gradient shown in orange" poster="assets/gallery/gradient.jpg" src="assets/gallery/gradient.mp4"></video>
+
+The orange tangent measures the change in stiffness per percentage point of upper density. It flattens near 75.17%. The video samples 91 designs between the uniform cell and the optimum, with one FP64 solve per design.
+
+```sh
+uv pip install meshers==0.4.1
+uv run --no-project python -m examples.graded_gyroid
+```
+
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/graded_gyroid.py) · [Download MP4](assets/gallery/gradient.mp4) · [Video setup](gallery.md)
+
+??? example "Show the simulation code"
+
+    ```{.python}
+    --8<-- "examples/graded_gyroid.py"
+    ```
+
+??? example "How the gradient is computed"
+
+    Fedoo assembles the two regional stiffness matrices. Warp solves equilibrium and differentiates the elastic energy at fixed displacements. At equilibrium the energy is stationary with respect to the free displacements. The script checks the gradient against two perturbed solves before optimization.
+
+    ```{.python}
+    --8<-- "examples/inverse_cube.py"
+    ```
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) and the [Fedoo with Simcoon setup](#fedoo-with-simcoon) for the shared recorder.
+
+    ```sh
+    uv pip install meshers==0.4.1
+    uv run --no-project python -m videos.gallery.make gradient
+    ```
+
+    [Recording script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/record.py)
+
 ## Periodic gyroid
 
 Two saved geometries rotate at the same angle. The reference has two pore networks, the optimized cell has one. The search started from a separate connected cell.
@@ -230,7 +270,7 @@ Compare `start` with `reserve` using NumPy alone. The reference sets the stiffne
 
 ## Material calibration
 
-[Fit a yield stress with simcoon-warp](https://github.com/kmarchais/simcoon-warp/blob/main/docs/index.md#material-calibration). Both laws recover 200 MPa. The video plots error against the synthetic target. Values below 10⁻⁸ MPa share the bottom of the scale.
+[Fit a yield stress with simcoon-warp](https://kmarchais.github.io/simcoon-warp/#material-calibration). Both laws recover 200 MPa. The video plots error against the synthetic target. Values below 10⁻⁸ MPa share the bottom of the scale.
 
 <video controls muted playsinline preload="none" style="width:100%" aria-label="Yield stress calibration" poster="assets/gallery/calibration.jpg" src="assets/gallery/calibration.mp4"></video>
 

@@ -40,6 +40,7 @@ class Gyroid:
         vertices = nodes[cells]
         midplane = 0.5
         lower = vertices[:, :, 2].mean(axis=1) < midplane
+        self.nodes, self.cells, self.lower = nodes, cells, lower
         volume = np.abs(np.linalg.det(vertices[:, 1:] - vertices[:, :1])) / 6
         self.fractions = (
             np.array([volume[lower].sum(), volume[~lower].sum()]) / volume.sum()

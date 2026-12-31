@@ -24,6 +24,7 @@ uv run --no-project python -m videos.gallery.make plate
 uv run --no-project python -m videos.gallery.make chaboche
 uv pip install meshers==0.4.1
 uv run --no-project python -m videos.gallery.make gyroid
+uv run --no-project python -m videos.gallery.make gradient
 uv run --no-project python -m videos.gallery.make topology
 ```
 
