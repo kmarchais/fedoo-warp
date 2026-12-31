@@ -25,7 +25,7 @@ The [Fedoo integration branch](https://github.com/kmarchais/fedoo/tree/feat/warp
 
 ```sh
 uv venv --python 3.12
-uv pip install "fedoo @ git+https://github.com/kmarchais/fedoo.git@feat/warp-tryout" "simcoon==2.7.1" "simcoon-warp @ git+https://github.com/kmarchais/simcoon-warp.git@main" "fedoo-warp[plasticity] @ git+https://github.com/kmarchais/fedoo-warp.git@main"
+uv pip install "fedoo @ git+https://github.com/kmarchais/fedoo.git@feat/warp-tryout" "simcoon==2.7.1" "simcoon-warp @ git+https://github.com/kmarchais/simcoon-warp.git@main" "fedoo-warp[plasticity] @ git+https://github.com/kmarchais/fedoo-warp.git@feat/plugin-contract"
 ```
 
 Run the next two blocks together in that environment. The first run compiles the kernels. For timing, repeat the calculation on a fresh problem in the same process.
@@ -92,6 +92,8 @@ problem.nlsolve(dt=0.25, tmax=1.0, increment_solver="wp_newton")
 ```
 
 By default, Fedoo checks the residual using internal forces computed on the device. To have Fedoo recompute the material response on the CPU, pass `increment_solver_options={"verify": "cpu"}` to the same call. The Newton iterations still run on the GPU.
+
+For repeated loads on a fixed matrix, call `problem.set_reuse_factorization(True)` after selecting `wp_cg`. See [matrix reuse and invalidation](docs/solvers.md#multiple-loads-on-a-fixed-matrix).
 
 Fedoo looks up `wp_cg` in the `fedoo.linear_solvers` entry point group and `wp_newton` in `fedoo.increment_solvers`. It loads only the requested solver. The existing callable interfaces work with or without discovery.
 
