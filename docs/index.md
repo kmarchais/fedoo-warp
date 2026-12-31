@@ -4,6 +4,8 @@ Use Fedoo to define a simulation in Python. Choose a Warp solver for a supported
 
 | Goal | Start here | Requirements |
 | --- | --- | --- |
+| Run a first simulation | [Linear tension](examples.md#linear-tension) | Released Fedoo, CPU or CUDA |
+| Watch the load history | [Simulation gallery](gallery.md) | Video playback |
 | Inspect four measured designs | [Compare results](gyroid.md#compare-saved-designs) | NumPy |
 | Accelerate an existing model | [Fedoo solvers](solvers.md) | CUDA for the GPU paths |
 | Optimize a periodic cell | [Run the search](gyroid.md#run-the-search) | CUDA and the pinned example environment |
