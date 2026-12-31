@@ -12,9 +12,11 @@ import simcoon_warp as sw
 import warp as wp
 from fedoo.core.increment import IncrementAssembly
 
+from examples.simcoon_chaboche import PROPS as CHABOCHE
 from examples.simcoon_j2 import cube
 from examples.simcoon_linear import MATERIALS
 
+PROPERTIES = {**MATERIALS, "EPCHA": CHABOCHE}
 MAX_FIELD_ERROR = 1e-6
 
 
@@ -25,9 +27,13 @@ def solve(name: str, cells: int, mode: str) -> tuple[float, list[np.ndarray]]:
     resident = mode in {"resident", "combined"}
     batch = mode in {"batch", "combined"}
     law = fd.constitutivelaw.Simcoon(
-        name, MATERIALS[name], tangent_mode=2, umat=sw.umat if batch else None
+        name, PROPERTIES[name], tangent_mode=2, umat=sw.umat if batch else None
     )
-    problem = cube(law, cells + 1)
+    problem = (
+        cube(law, cells + 1, load=(0.02, 0.01, 0.0))
+        if name == "EPCHA"
+        else cube(law, cells + 1)
+    )
     problem.set_nr_criterion("Force")
     wp.synchronize()
     start = perf_counter()
@@ -101,7 +107,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cells", type=int, default=16, help="Hex8 cells per edge")
-    parser.add_argument("--material", choices=MATERIALS)
+    parser.add_argument("--material", choices=PROPERTIES)
     parser.add_argument("--include-batch", action="store_true")
     args = parser.parse_args()
     for material in [args.material] if args.material else MATERIALS:
