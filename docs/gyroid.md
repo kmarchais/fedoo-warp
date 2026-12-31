@@ -18,6 +18,8 @@ uv run --isolated --no-project --with numpy -m examples.gyroid.compare
 
 These scores use **28 solid and 24 fluid subdivisions per axis**. Compare the last two rows. The reference sets the volume and stiffness limits, but its two separate pore networks disqualify it from the search.
 
+The second update passed the linear tetrahedron checks used in the search. It fell short of the required Gyz in the [independent quadratic check](independent.md#stiffness-floor). Treat it as a candidate.
+
 ## Install the example
 
 Use a fresh checkout, Python 3.12 and an NVIDIA GPU with a driver compatible with Warp 1.20.1. The requirements pin the integration revisions of Fedoo and simcoon-warp, Simcoon 2.7.1 and Meshers 0.4.1.

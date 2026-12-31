@@ -7,6 +7,7 @@ Use Fedoo to define a simulation in Python. Choose a Warp solver for a supported
 | Inspect three measured designs | [Compare results](gyroid.md#compare-saved-designs) | NumPy |
 | Accelerate an existing model | [Fedoo solvers](solvers.md) | CUDA for the GPU paths |
 | Optimize a periodic cell | [Run the search](gyroid.md#run-the-search) | CUDA and the pinned example environment |
+| Check another solver | [CalculiX and scikit-fem](independent.md) | CPU after exporting the meshes |
 | Assess accuracy | [Numerical validation](validation.md) | Read the measurements or repeat the checks |
 
 ## Gyroid under compression
@@ -14,5 +15,7 @@ Use Fedoo to define a simulation in Python. Choose a Warp solver for a supported
 ![Sections through the reference sheet, the connected starting cell and the updated cell with material changes highlighted](assets/sections.png)
 
 The example asks whether a connected pore network can carry more load and preserve more flow under compression. Each panel cuts the same plane at z/L = 7/32. The last panel shows material changes from the connected start. Connectivity is checked in three dimensions.
+
+The second update improved stress and flow. A [quadratic stiffness check](independent.md#stiffness-floor) found a small shortfall in shear stiffness.
 
 [Model and constraints](model.md) · [Measured changes across meshes](validation.md#mesh-sensitivity)

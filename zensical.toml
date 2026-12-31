@@ -9,6 +9,7 @@ nav = [
   { "Gyroid example" = "gyroid.md" },
   { "Model and constraints" = "model.md" },
   { "Numerical validation" = "validation.md" },
+  { "Independent solvers" = "independent.md" },
 ]
 
 [project.theme]

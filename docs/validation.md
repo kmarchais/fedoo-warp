@@ -1,8 +1,10 @@
 # Numerical validation
 
+Two checks address different questions. [Independent solvers](independent.md) test the equations on identical meshes. Refinement tests how the results change when the same shapes are meshed more finely.
+
 ## Mesh sensitivity
 
-The second update improved all three scores relative to the connected start on each of four mesh pairs. **The shear stiffness constraint is marginal.** On the finest solid mesh, Gyz exceeded the reference by just 0.0024%.
+The second update improved all three scores relative to the connected start on each of four mesh pairs. **It failed the Gyz floor in both [quadratic checks](independent.md#stiffness-floor).** The linear tetrahedra used for the search gave a small positive margin even at 48 subdivisions.
 
 ![Stress, permeability and retention for the connected start and the second update at four mesh resolutions](assets/refinement.png)
 
@@ -34,7 +36,7 @@ Two further checks used only the solid. All five protected moduli cleared their 
 | 40 | 354,291 | 5,321.535 | 5,321.681 | +0.00275% |
 | 48 | 592,259 | 5,302.366 | 5,302.495 | +0.00244% |
 
-The margin shrank from 0.0476% at 28 subdivisions to 0.00244% at 48. The design passed on the sampled grids. These results do not establish that it meets the exact stiffness floor in the continuum limit.
+The margin shrank from 0.0476% at 28 subdivisions to 0.00244% at 48. These linear results alone would accept the design. Changing the displacement interpolation reverses that decision at 16 and 24 subdivisions.
 
 To repeat the two checks, run the following code in the example environment. The ratios are in the order Ex, Ey, Gxy, Gxz, Gyz.
 
