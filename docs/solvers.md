@@ -45,6 +45,18 @@ print(np.max(np.abs(problem.get_disp())))
 
 For the CPU comparison, build a fresh problem and omit `increment_solver="wp_newton"`. To check trial forces with a CPU material evaluation during the GPU run, pass `increment_solver_options={"verify": "cpu"}`.
 
+### Explicit Simcoon batch
+
+The [plate and cube example](https://github.com/kmarchais/fedoo-warp/blob/main/examples/simcoon_j2.py) also selects the Warp batch for Fedoo's material calls. It requires the per-material `umat` option in [Fedoo #128](https://github.com/3MAH/fedoo/pull/128).
+
+```python
+import simcoon_warp as sw
+
+law = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2, umat=sw.umat)
+```
+
+With `wp_newton`, the solver recognizes this function and uses the matching EPICP point update on the device. For a CPU reference, omit both `umat` and `increment_solver`.
+
 ## Load stages and precision
 
 Use the same solver name and options for each stage. Fedoo checks the trial force and constraints before accepting the fields. With the new lifecycle hook, Warp advances its history after Fedoo publishes those fields. Reset before switching solvers.

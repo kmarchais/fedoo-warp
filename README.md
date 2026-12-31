@@ -99,20 +99,24 @@ Fedoo looks up `wp_cg` in the `fedoo.linear_solvers` entry point group and `wp_n
 
 ## Pair a Simcoon batch with a resident point law
 
-[Fedoo #128](https://github.com/3MAH/fedoo/pull/128) lets each Simcoon material choose a batch function. With the released Simcoon wheel, use `import simcoon_warp as sw` and `batch = sw.umat`. To select the batch by name, build the [Simcoon integration branch](https://github.com/kmarchais/simcoon/tree/feat/warp-tryout) with [Simcoon #186](https://github.com/3MAH/simcoon/pull/186) and use the following setup.
+[Run the plate and cube examples](examples/simcoon_j2.py) from this checkout after the [nonlinear setup](#nonlinear-static-problems).
 
-```python
-import fedoo as fd
-import simcoon as sim
-
-batch = sim.get_umat("wp_umat")
-law = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2, umat=batch)
-# Build a fresh plane-strain Tri3 problem using this law.
-problem.set_nr_criterion("Force")
-problem.nlsolve(dt=0.25, tmax=1.0, increment_solver="wp_newton")
+```sh
+uv run --no-project python -m examples.simcoon_j2
 ```
 
-The resident solver recognizes the exact `simcoon_warp.umat` function. Fedoo still initializes the material through the batch callback. To try your own return map, pass a pair as the material's `umat` argument.
+With [Fedoo #128](https://github.com/3MAH/fedoo/pull/128) and released Simcoon, you can select the material batch explicitly. Replace the material definition in the example above before building the assembly.
+
+```python
+import simcoon_warp as sw
+
+material = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2, umat=sw.umat)
+```
+
+- With ordinary Fedoo Newton iterations, each batch returns arrays to the CPU.
+- With `increment_solver="wp_newton"`, Fedoo initializes the material through the batch. The solver then uses the matching Warp point update on the GPU. You can omit `umat` for the built-in EPICP law.
+
+Use the exact `sw.umat` function. The [Simcoon integration branch](https://github.com/kmarchais/simcoon/tree/feat/warp-tryout) also exposes it as `sim.get_umat("wp_umat")`. For a custom return map, pass a matching batch and point function together as `umat`.
 
 | Problem | Pair | Warp point signature |
 | --- | --- | --- |
