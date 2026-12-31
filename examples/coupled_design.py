@@ -26,6 +26,7 @@ from examples.porosity import connected_porosity, open_pores
 from examples.stokes import permeability
 
 LOGGER = logging.getLogger(__name__)
+PASSAGE_WIDTH = 0.054
 PASSAGE = np.array([0.5, 0.5, 0.25])
 
 
@@ -62,7 +63,7 @@ def frontier(points: Iterable[Point]) -> list[Point]:
     return sorted(result, key=lambda p: -p.design.objective)
 
 
-def pierced(reference: ml.Design) -> np.ndarray:
+def pierced(reference: ml.Design, *, center: np.ndarray = PASSAGE) -> np.ndarray:
     """Add stiffness before opening a short path between the gyroid networks."""
     if reference.protected != ml.WITH_SHEAR:
         msg = "Expected five stiffness derivatives"
@@ -74,12 +75,12 @@ def pierced(reference: ml.Design) -> np.ndarray:
     delta = np.einsum("i,ijkl->jkl", weights, steps[1:])
     field = reference.sheet.design
     grid = np.moveaxis(np.indices(field.shape), 0, -1) / len(field)
-    offset = grid - PASSAGE
+    offset = grid - center
     distance = np.linalg.norm(offset - np.round(offset), axis=-1)
     return (
         field
         + 0.11 * delta / np.max(abs(delta))
-        + 0.7 * np.exp(-(distance**2) / (2 * 0.054**2))
+        + 0.7 * np.exp(-(distance**2) / (2 * PASSAGE_WIDTH**2))
     )
 
 

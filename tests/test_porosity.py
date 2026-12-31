@@ -6,6 +6,7 @@ import pytest
 
 from examples import multiload as ml
 from examples import open_design as od
+from examples import pore_nucleation as pn
 from examples import porosity as ps
 from examples.level_set import Sheet
 from examples.periodic_topology import PeriodicCell, initial, raster
@@ -115,3 +116,45 @@ def test_no_disconnected_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(od, "connected_porosity", lambda _: next(checks))
     with pytest.raises(ValueError, match="under refinement"):
         od.verify(ref, ref, 24)
+
+
+def test_unmatched_seam_rejects_trial() -> None:
+    fd.ModelingSpace("3D")
+    mesh = fd.Mesh(
+        np.array([[0.0, 0.4, 0.5], [1.0, 0.4, 0.5], [1.0, 0.2, 0.5], [0.5, 0.2, 0.8]]),
+        np.array([[0, 1, 2, 3]]),
+        "tet4",
+    )
+    with pytest.raises(ValueError, match="Unmatched periodic nodes"):
+        PeriodicCell(mesh).euler()
+
+
+@pytest.mark.parametrize(
+    ("changed", "connected", "stiff"),
+    [(False, True, True), (True, False, True), (True, True, False), (True, True, True)],
+)
+def test_nucleation_filters(
+    monkeypatch: pytest.MonkeyPatch, *, changed: bool, connected: bool, stiff: bool
+) -> None:
+    fd.ModelingSpace("3D")
+    sheet = Sheet(initial(), fd.mesh.box_mesh(nx=3, ny=3, nz=3), 0.39)
+    trial = Sheet(sheet.design, sheet.mesh, sheet.volume)
+    ref = ml.Design(sheet, np.ones((3, 1)), np.eye(6), np.zeros(0), ml.WITH_SHEAR)
+    tensor = np.eye(6)
+    if not stiff:
+        tensor[5, 5] *= 0.99
+    candidate = ml.Design(trial, ref.stress, tensor, ref.gradients, ref.protected)
+    direction = np.zeros_like(sheet.design)
+    direction[0, 0, 12] = 1
+    monkeypatch.setattr(ml, "constrained_direction", lambda *_: direction)
+    monkeypatch.setattr(pn, "pierced", lambda _, *, center: center)
+    monkeypatch.setattr(pn, "fit", lambda *_: trial)
+    monkeypatch.setattr(pn, "screen", lambda s: -9 if s is trial and changed else -8)
+    monkeypatch.setattr(pn, "connected_porosity", lambda _: connected)
+    monkeypatch.setattr(ml, "evaluate", lambda *_: candidate)
+    if changed and connected and stiff:
+        center, _ = pn.nucleate(ref, 16)
+        np.testing.assert_array_equal(center, [0, 0, 0.75])
+    else:
+        with pytest.raises(ValueError, match="No connected opening"):
+            pn.nucleate(ref, 16)

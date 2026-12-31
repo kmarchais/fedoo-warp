@@ -63,6 +63,12 @@ def connected(count: int, seams: np.ndarray) -> bool:
 
 def open_pores(void: np.ndarray) -> bool:
     """Require one face-connected pore phase across the repeated voxel grid."""
+    _, count, seams = pore_patches(void)
+    return connected(count, seams)
+
+
+def pore_patches(void: np.ndarray) -> tuple[np.ndarray, int, np.ndarray]:
+    """Label face-connected regions and record where they cross the cell boundary."""
     patches, count = label(void)
     seams = []
     for axis in AXES:
@@ -71,7 +77,7 @@ def open_pores(void: np.ndarray) -> bool:
         step = np.zeros((int(inside.sum()), 3), dtype=int)
         step[:, axis] = 1
         seams.append(np.column_stack((high[inside] - 1, low[inside] - 1, step)))
-    return connected(count, np.vstack(seams))
+    return patches, count, np.vstack(seams)
 
 
 def skin(mesh: fd.Mesh) -> tuple[np.ndarray, np.ndarray]:

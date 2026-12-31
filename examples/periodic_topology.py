@@ -517,7 +517,9 @@ class PeriodicCell:
             def keys(face: np.ndarray, axis: int = axis) -> np.ndarray:
                 return np.unique(np.delete(face, axis, axis=1).round(9), axis=0)
 
-            np.testing.assert_array_equal(keys(low), keys(high))
+            if not np.array_equal(keys(low), keys(high)):
+                msg = f"Unmatched periodic nodes on axis {axis}"
+                raise ValueError(msg)
         cells = self.labels[np.asarray(self.mesh.elements)]
 
         def count(size: int) -> int:
