@@ -1,0 +1,42 @@
+# Fedoo solvers
+
+## Which interface fits?
+
+| Model | Call | Execution |
+| --- | --- | --- |
+| Stock Fedoo, real symmetric positive definite system | `problem.set_solver(fw.solve, device="cuda:0")` after `import fedoo_warp as fw` | Fedoo assembles on the CPU. Warp solves the reduced system. |
+| Integration branch, same linear problem | `problem.set_solver("wp_cg", device="cuda:0")` | Fedoo loads the installed plugin by name. |
+| Integration branch, supported nonlinear static model | `increment_solver="wp_newton"` | Warp assembles and solves each increment. Fedoo checks the trial and controls the step size. |
+
+The [gyroid example](gyroid.md) calls specialized periodic solvers directly. Selecting `wp_newton` on an arbitrary Fedoo problem does not enable the design search or the Stokes model.
+
+## Plane strain with Simcoon
+
+Use the [pinned environment](gyroid.md#install-the-example) for this script. It includes a Fedoo revision with solver discovery, the released Simcoon wheel and the Warp material kernels. The example uses small-strain J2 plasticity with linear isotropic hardening.
+
+```python
+import fedoo as fd
+import numpy as np
+
+fd.ModelingSpace("2Dplane")
+mesh = fd.mesh.rectangle_mesh(33, 33, elm_type="tri3")
+props = np.array([210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0])
+law = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2)
+weak_form = fd.weakform.StressEquilibrium(law)
+assembly = fd.Assembly.create(weak_form, mesh, n_elm_gp=1)
+problem = fd.problem.NonLinear(assembly)
+problem.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+problem.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 0.0015)
+problem.set_nr_criterion("Force")
+problem.nlsolve(dt=0.25, tmax=1.0, tol_nr=1e-8, increment_solver="wp_newton")
+print(np.max(np.abs(problem.get_disp())))
+```
+
+For the CPU comparison, build a fresh problem and omit `increment_solver="wp_newton"`. To check trial forces with a CPU material evaluation during the GPU run, pass `increment_solver_options={"verify": "cpu"}`.
+
+## Scope
+
+- Start from zero state with one stress-equilibrium assembly. The plane-strain Tri3 solver expects one quadrature point. Supported solid paths use the default quadrature for Hex8, Hex20, Tet4 or Tet10.
+- Material support depends on the element and formulation. The example above uses EPICP. A general Python material callback cannot run inside a GPU kernel.
+- Plane stress, dynamics and multipoint constraints require a different solver. Unsupported problems raise an error by default.
+- Invalidate cached state with `problem.invalidate_increment_solver()` before changing mesh or material data in place. Use `problem.reset()` to start a new analysis after changing the model.

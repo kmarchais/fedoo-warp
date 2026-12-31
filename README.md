@@ -2,7 +2,9 @@
 
 Build the mesh, material, loads and boundary conditions in Fedoo. Choose a Warp solver on the same Fedoo problem. Fedoo controls the load steps and provides the results.
 
-**[Gyroid design under compression](examples/gyroid/README.md)** · Compare three measured cells with NumPy or run the coupled plasticity and flow optimization on CUDA. The example includes the starting geometry and pinned dependencies.
+[Documentation](docs/index.md) · [Gyroid example](examples/gyroid/README.md) · [Numerical validation](docs/validation.md)
+
+Build the documentation locally with `uvx zensical@0.1.8 build --strict`. Open `site/index.html` to read it. Zensical is only needed to build the site.
 
 ## Linear problems with stock Fedoo
 
