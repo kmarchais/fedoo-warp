@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -93,13 +94,39 @@ class PreparedCG:
         return solution.numpy()
 
 
-def solve(
-    matrix: SparseOperator,
-    rhs: np.ndarray,
-    *,
-    device: str = "cuda:0",
-    rtol: float = 1e-11,
-    maxiter: int = 0,
-) -> np.ndarray:
-    """Register with problem.set_solver(solve) for constrained SPD systems."""
-    return PreparedCG(matrix, device=device).solve(rhs, rtol=rtol, maxiter=maxiter)
+@dataclass(frozen=True)
+class _ConfiguredCG:
+    operator: PreparedCG
+    rtol: float
+    maxiter: int
+
+    def solve(self, rhs: np.ndarray) -> np.ndarray:
+        return self.operator.solve(rhs, rtol=self.rtol, maxiter=self.maxiter)
+
+
+class _CGSolver:
+    """Fedoo SPD solver supporting optional reuse of the uploaded matrix."""
+
+    @staticmethod
+    def prepare(
+        matrix: SparseOperator,
+        *,
+        device: str = "cuda:0",
+        rtol: float = 1e-11,
+        maxiter: int = 0,
+    ) -> _ConfiguredCG:
+        return _ConfiguredCG(PreparedCG(matrix, device=device), rtol, maxiter)
+
+    def __call__(
+        self,
+        matrix: SparseOperator,
+        rhs: np.ndarray,
+        *,
+        device: str = "cuda:0",
+        rtol: float = 1e-11,
+        maxiter: int = 0,
+    ) -> np.ndarray:
+        return PreparedCG(matrix, device=device).solve(rhs, rtol=rtol, maxiter=maxiter)
+
+
+solve = _CGSolver()
