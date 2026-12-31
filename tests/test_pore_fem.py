@@ -12,6 +12,7 @@ from examples.pore_fem import Pores, TetGrid
 from examples.pore_gpu import RepeatedPores, WarpMinres
 from examples.pore_gradient import hydraulic_gradient, motion_gradient
 from examples.pore_motion import Motion, closest, projection
+from videos.gallery.flow import Velocity
 
 
 def slit(n: int) -> TetGrid:
@@ -65,6 +66,23 @@ def test_poiseuille_and_compression() -> None:
         scaled = fluid.permeability(0.994 * grid.nodes, 0.994**3)
         np.testing.assert_allclose(scaled, k * 0.994**2, atol=1.0e-12)
     assert errors[1] < errors[0] / 3
+
+
+def test_streamline_velocity_in_a_slit() -> None:
+    grid = slit(8)
+    fluid = Pores(grid)
+    tensor, fields = fluid.response(grid.nodes, 1.0)
+    field = Velocity(fluid, grid.nodes, fields)
+    np.testing.assert_allclose(field.flux, tensor[:, 2], atol=1e-12)
+    # The centreline is a mesh node, where only the linear velocity contributes.
+    points = np.array([[0.5, 0.5, 0.5], [0.5, 0.25, 0.5], [0.5, 0.12, 0.5]])
+    velocity = field.sample(points)
+    np.testing.assert_allclose(velocity[1:], 0, atol=1e-12)
+    np.testing.assert_allclose(velocity[0, 2], 0.5**2 / 8, rtol=0.01)
+    # Mean of the MINI bubble over a tet is 1/840, its centroid value is 1/256.
+    centroids = grid.nodes[grid.cells].mean(axis=1)
+    expected = field.linear.mean(axis=1) + field.bubble / 256
+    np.testing.assert_allclose(field.sample(centroids), expected, atol=1e-12)
 
 
 def test_replay_validates_fields_and_keeps_first_minimum() -> None:
