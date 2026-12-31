@@ -63,7 +63,6 @@ class _Hybrid:
             assembly._nlgeom
             or assembly.mesh_change
             or assembly.mat_lumping
-            or self.problem._MFext is not None
             or has_mpc(self.problem)
         ):
             return None
@@ -75,17 +74,24 @@ class _Hybrid:
     def _solve(self, matrix: Any, rhs: np.ndarray) -> np.ndarray:
         problem = self.problem
         operator = problem.get_A()
-        if problem._MFext is not None or not isinstance(operator, _Tangent):
+        view = getattr(problem, "constraints", None)
+        if view is None:
+            # The original execution fork predates Fedoo's constraint view.
+            constrained = problem._MFext is not None
+            slave, free = problem._dof_slave, problem._dof_free
+        else:
+            constrained = view.has_mpc
+            slave, free = view.slave_dofs, view.free_dofs
+        if constrained or not isinstance(operator, _Tangent):
             from scipy.sparse.linalg import spsolve
 
             return spsolve(matrix, rhs)
-        slave = problem._dof_slave
         self._fixed_mask[:] = False
         self._fixed_mask[slave] = True
         full = np.zeros(self.n_dof)
-        full[problem._dof_free] = rhs
+        full[free] = rhs
         if isinstance(self, WarpHybridPlaneBackend):
-            if self._last_slave is not slave:
+            if not np.array_equal(self._last_slave, slave):
                 self.engine.set_mask(self._fixed_mask)
                 self._last_slave = slave
             result = self.engine.hybrid_solve(operator.tangent, full, rtol=self.rtol)
@@ -93,7 +99,7 @@ class _Hybrid:
             result = self.engine.hybrid_solve(
                 operator.tangent, self._fixed_mask, full, rtol=self.rtol
             )
-        return result[problem._dof_free]
+        return result[free]
 
 
 class _Tangent(LinearOperator):

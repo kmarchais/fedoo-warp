@@ -11,6 +11,7 @@ pytest.importorskip("simcoon_warp")
 from fedoo.core.newton import force_error
 
 from fedoo_warp.backend import WarpPlaneExecutionBackend
+from fedoo_warp.experimental import _Hybrid, _Tangent
 from fedoo_warp.plane_kernels import StructuredWarpPlane, UnstructuredWarpPlane
 from fedoo_warp.solid_kernels import WarpSolidEngine
 
@@ -109,3 +110,36 @@ def test_invalid_force_reductions_cannot_converge(invalid: float) -> None:
 def test_missing_solid_properties_fail_before_device_setup(law: str) -> None:
     with pytest.raises(ValueError, match="requires material properties"):
         WarpSolidEngine(np.eye(3), np.array([[0, 1, 2, 3]]), "tet4", law, None)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_hybrid_constraint_order(*, legacy: bool) -> None:
+    free = np.array([0, 2])
+    slave = np.array([1])
+    problem = SimpleNamespace(
+        assembly=SimpleNamespace(
+            mesh=SimpleNamespace(n_nodes=1, n_elements=1),
+            space=SimpleNamespace(ndim=3),
+        )
+    )
+    if legacy:
+        problem._MFext = None
+        problem._dof_slave = slave
+        problem._dof_free = free
+    else:
+        problem.constraints = SimpleNamespace(
+            slave_dofs=slave, free_dofs=free, has_mpc=False
+        )
+    backend = _Hybrid(problem, "cpu", 1e-10)
+    problem.get_A = lambda: _Tangent(backend, np.eye(6))
+
+    def solve(
+        _tangent: np.ndarray, mask: np.ndarray, full: np.ndarray, *, rtol: float
+    ) -> np.ndarray:
+        np.testing.assert_array_equal(mask, [False, True, False])
+        np.testing.assert_array_equal(full, [2, 0, 6])
+        assert rtol == pytest.approx(1e-10)
+        return full / 2
+
+    backend.engine = SimpleNamespace(hybrid_solve=solve)
+    np.testing.assert_array_equal(backend._solve(None, np.array([2, 6])), [1, 3])
