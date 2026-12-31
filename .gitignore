@@ -12,3 +12,4 @@ uv.lock
 /.cache/
 /gyroid-results/
 /gyroid-refinement/
+/gyroid-validation/
