@@ -1,0 +1,133 @@
+"""Record the field histories used in the documentation, before rendering."""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+import fedoo as fd
+import numpy as np
+import simcoon_warp as sw
+
+from examples import fields
+from examples.simcoon_chaboche import PROPS, reversal
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+PALETTE = [
+    [68, 1, 84],
+    [71, 44, 122],
+    [59, 82, 139],
+    [44, 114, 142],
+    [33, 145, 140],
+    [40, 174, 128],
+    [94, 201, 98],
+    [173, 220, 48],
+    [253, 231, 37],
+]
+
+
+def chaboche(output: Path) -> None:
+    """Collect shear reactions and average the eight integration points per Hex8."""
+    steps = 128
+    law = fd.constitutivelaw.Simcoon(
+        "EPCHA", PROPS, tangent_mode=2, umat=sw.SubsteppedChaboche(0.004)
+    )
+    problem = reversal(law, 17)
+    problem.set_nr_criterion("Force")
+    mesh = problem.assembly.mesh
+    xyz = np.asarray(mesh.nodes)[:, :3].copy()
+    cells = np.array(mesh.elements)
+    top = mesh.node_sets["top"]
+    disps = [np.zeros_like(xyz)]
+    fractions = [np.zeros(len(cells))]
+    forces = [np.zeros(3)]
+    peaks = [0.0]
+
+    def record(*_args: object) -> None:
+        disp = problem.get_disp().T.copy()
+        p = np.asarray(problem.assembly.sv["Statev"])[1].reshape(8, -1)
+        np.testing.assert_array_less(-1e-10, p)
+        np.testing.assert_allclose(disp[mesh.node_sets["bottom"]], 0, atol=1e-12)
+        np.testing.assert_allclose(disp[top] - disp[top[0]], 0, atol=1e-12)
+        disps.append(disp)
+        fractions.append(p.mean(axis=0))
+        peaks.append(p.max())
+        forces.append(problem.get_ext_forces().reshape(3, -1)[:, top].sum(axis=1))
+        logging.getLogger(__name__).info("Step %d/%d", len(disps) - 1, steps)
+
+    problem.nlsolve(
+        dt=1 / steps,
+        tmax=1.0,
+        tol_nr=1e-8,
+        max_subiter=30,
+        update_dt=False,
+        increment_solver="wp_newton",
+        callback=record,
+        print_info=0,
+    )
+    np.testing.assert_equal(len(disps), steps + 1)
+    u = np.array(disps)
+    np.testing.assert_allclose(
+        u[::32, top[0], :2],
+        [[0, 0], [0.012, 0], [0.012, 0.008], [-0.012, 0], [0, -0.008]],
+        atol=1.0e-11,
+    )
+    np.testing.assert_array_less(-1e-10, np.diff(fractions, axis=0))
+    np.savez(
+        output,
+        frames=steps + 1,
+        fps=16,
+        palette=PALETTE,
+        scale=18,
+        cap=0.041,
+        nodes=xyz,
+        cells=cells,
+        displacement=u,
+        plastic=fractions,
+        load=u[:, top[0], :2],
+        force=forces,
+        peak=peaks,
+    )
+
+
+def topology(output: Path) -> None:
+    """Rebuild the two saved designs at 28 subdivisions without rerunning the search."""
+    from examples.gyroid.compare import DATA
+    from examples.periodic_topology import mesh_field
+
+    fd.ModelingSpace("3D")
+    arrays = {}
+    for key in ("reference", "reserve"):
+        with np.load(DATA / f"{key}.npz") as saved:
+            mesh = mesh_field(saved["field"], 28).mesh
+        arrays[key + "_nodes"] = mesh.nodes
+        arrays[key + "_cells"] = mesh.elements
+    np.savez(output, frames=85, fps=15, allow_pickle=False, **arrays)
+
+
+def record(case: str, output: Path) -> None:
+    """Run the same load path, quadrature and material as the example."""
+    if case == "chaboche":
+        chaboche(output)
+    elif case == "topology":
+        topology(output)
+    else:
+        plate = case == "plate"
+        mesh = fields.plate() if plate else fields.gyroid()
+        displacement, plastic = fields.solve(mesh, 48)
+        top = mesh.node_sets["right" if plate else "top"]
+        np.savez(
+            output,
+            frames=49,
+            fps=10,
+            nodes=mesh.nodes,
+            cells=mesh.elements,
+            displacement=displacement,
+            plastic=plastic,
+            load=displacement[:, top].mean(axis=1),
+            scale=25 if plate else 15,
+            cap=0.026 if plate else 0.04,
+            palette=PALETTE,
+        )

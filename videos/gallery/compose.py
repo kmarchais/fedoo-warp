@@ -1,0 +1,283 @@
+"""Add labels and measurements to saved frames and encode an H.264 movie."""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import subprocess  # ruff: ignore[suspicious-subprocess-import]  # Stream RGB frames directly to FFmpeg.
+import tomllib
+from functools import cache
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+TEXT = tomllib.loads(Path(__file__).with_name("texts.toml").read_text(encoding="utf-8"))
+INK, MUTED, GRID = "#f6fafc", "#b6cadd", "#30445a"
+COLORS = ("#79efe2", "#ffbd60", "#bbaaff")
+BACKGROUND = "#0f1b2b"
+
+
+@cache
+def font(
+    size: int, *, bold: bool = False
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Prefer Carlito where installed. Pillow provides a portable fallback."""
+    for family in (
+        "Carlito-Bold.ttf" if bold else "Carlito-Regular.ttf",
+        "arialbd.ttf" if bold else "arial.ttf",
+        "DejaVuSans.ttf",
+    ):
+        try:
+            return ImageFont.truetype(family, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=size)
+
+
+def bar(
+    draw: ImageDraw.ImageDraw, x: int, y: int, palette: np.ndarray, width: int
+) -> None:
+    """Use exactly the same color stops as the Blender field."""
+    channels = [
+        np.interp(np.arange(width), np.linspace(0, width - 1, len(col)), col)
+        for col in palette.T
+    ]
+    for i, rgb in enumerate(np.array(channels).T.astype(int)):
+        draw.line((x + i, y, x + i, y + 18), fill=tuple(rgb))
+
+
+def caption(
+    case: str, frame: Image.Image, step: int, data: dict[str, np.ndarray]
+) -> Image.Image:
+    """Add the display scale and field legend or the two design names."""
+    pair = case == "topology"
+    width, height = frame.size
+    out = Image.new("RGB", (width, height + (144 if pair else 192)), BACKGROUND)
+    offset = 76 if pair else 104
+    out.paste(frame, (0, offset))
+    draw = ImageDraw.Draw(out)
+    labels = TEXT["labels"]
+    if pair:
+        draw.text(
+            (width // 4, 39), labels["left"], INK, font(34, bold=True), anchor="mm"
+        )
+        draw.text(
+            (width * 3 // 4, 39),
+            labels["right"],
+            COLORS[0],
+            font(34, bold=True),
+            anchor="mm",
+        )
+        draw.text(
+            (width // 2, offset + height + 33),
+            labels["design"],
+            MUTED,
+            font(26),
+            anchor="mm",
+        )
+        return out
+    words = TEXT[case]
+    last = int(data["frames"]) - 1
+    draw.text((32, 34), words["title"], INK, font(37, bold=True), anchor="lm")
+    draw.text((32, 74), words["meta"], MUTED, font(22), anchor="lm")
+    draw.text(
+        (width - 32, 36),
+        f"{labels['step']}   {step:02d} / {last}",
+        COLORS[0],
+        font(25, bold=True),
+        anchor="rm",
+    )
+    draw.line((0, offset - 2, int((width - 1) * step / last), offset - 2), COLORS[0], 4)
+    y = offset + height + 41
+    draw.text((32, y), labels["field"], INK, font(22, bold=True), anchor="lm")
+    draw.text((346, y), labels["percent"], INK, font(22), anchor="rm")
+    bar(draw, 362, y - 9, data["palette"], 390)
+    draw.text((772, y), words["cap"], INK, font(22), anchor="lm")
+    return out
+
+
+def reversal(frame: Image.Image, step: int, data: dict[str, np.ndarray]) -> Image.Image:
+    """Plot both reactions on the unit-area top face through the current step."""
+    out = Image.new("RGB", (1536, 864), BACKGROUND)
+    out.paste(frame)
+    draw = ImageDraw.Draw(out)
+    words = TEXT["chaboche"]
+    last = int(data["frames"]) - 1
+    draw.text((42, 45), words["brand"], COLORS[0], font(25, bold=True), anchor="lm")
+    draw.text((821, 45), words["sub"], MUTED, font(22), anchor="rm")
+    draw.text((42, 817), words["scale"], INK, font(23), anchor="lm")
+    draw.text(
+        (820, 817), f"{words['step']}   {step:03d} / {last}", INK, font(23), anchor="rm"
+    )
+    draw.line((0, 861, 864 * step / last, 861), COLORS[0], 5)
+    draw.text(
+        (923, 65), words["case"].upper(), COLORS[0], font(25, bold=True), anchor="lm"
+    )
+    draw.text((920, 121), words["title"], INK, font(48, bold=True), anchor="lm")
+    draw.text((923, 224), words["field"], INK, font(26, bold=True), anchor="lm")
+    draw.text((1477, 226), words["average"], MUTED, font(20), anchor="rm")
+    bar(draw, 923, 259, data["palette"], 555)
+    for k, value in enumerate(np.linspace(0, float(data["cap"]) * 100, 5)):
+        draw.text((932 + 134 * k, 304), f"{value:g}%", MUTED, font(20), anchor="mm")
+    draw.text((923, 394), words["plot"], INK, font(26, bold=True), anchor="lm")
+    for y in range(-100, 101, 50):
+        row = 592 - 1.23 * y
+        draw.line((972, row, 1478, row), GRID if y else MUTED)
+        draw.text((955, row), str(y), MUTED, font(21), anchor="rm")
+    for x in (-1.2, -0.6, 0, 0.6, 1.2):
+        col = 1225 + x * 195
+        draw.line((col, 442, col, 742), GRID if x else MUTED)
+        draw.text((col, 763), str(x), MUTED, font(21), anchor="mm")
+    draw.text((1225, 812), words["horizontal"], INK, font(23), anchor="mm")
+    for axis, color in enumerate(COLORS[:2]):
+        draw.text(
+            (1360 + 74 * axis, 394),
+            words["directions"][axis],
+            color,
+            font(24, bold=True),
+            anchor="lm",
+        )
+        points = np.column_stack((
+            1225 + 19500 * data["load"][: step + 1, axis],
+            592 - 1.23 * data["force"][: step + 1, axis],
+        ))
+        if step:
+            draw.line(points.ravel().tolist(), color, 4)
+        draw.circle(tuple(points[-1]), 8, fill=color)
+    return out
+
+
+def plot(case: str, step: int, data: dict[str, np.ndarray]) -> Image.Image:
+    """Reveal each measured point in order. Segments between points guide the eye."""
+    words = TEXT[case]
+    values = data["values"]
+    if case == "calibration":
+        values = np.log10(np.maximum(abs(values - 200), 1e-8))
+    elif case == "tangent":
+        values = np.log10(values)
+    count = values.shape[1]
+    ticks = np.asarray(words.get("x", np.arange(count) + int(case == "tangent")))
+    if case == "elastic":
+        ticks = np.linspace(-0.2, 0.2, 5)
+    low, high = np.nanmin(values), np.nanmax(values)
+    image = Image.new("RGB", (1200, 680), BACKGROUND)
+    draw = ImageDraw.Draw(image)
+    draw.text((58, 54), words["title"], INK, font(39, bold=True), anchor="lm")
+    draw.text((58, 124), words["vertical"], MUTED, font(24), anchor="lm")
+    for index, name in enumerate(words["series"]):
+        draw.text(
+            (1150 - 185 * (len(words["series"]) - 1 - index), 54),
+            name,
+            COLORS[index],
+            font(23, bold=True),
+            anchor="rm",
+        )
+    for y, value in zip(
+        np.linspace(560, 185, 5), np.linspace(low, high, 5), strict=True
+    ):
+        draw.line((165, y, 1130, y), GRID, 2)
+        text = (
+            f"{10**value:.1e}" if case in {"calibration", "tangent"} else f"{value:.5g}"
+        )
+        draw.text((145, y), text, MUTED, font(23), anchor="rm")
+    for x, tick in zip(np.linspace(165, 1130, len(ticks)), ticks, strict=True):
+        draw.text((x, 599), f"{tick:g}", MUTED, font(22), anchor="mm")
+    draw.text((648, 647), words["horizontal"], INK, font(24), anchor="mm")
+    # Only the reveal position interpolates between sampled states.
+    end = (count - 1) * step / (int(data["frames"]) - 1)
+    for color, series in zip(COLORS, values, strict=False):
+        valid = series[np.isfinite(series)]
+        indices = np.minimum(np.arange(len(valid)), end)
+        y = 560 - 375 * (np.interp(indices, np.arange(len(valid)), valid) - low) / (
+            high - low
+        )
+        points = np.column_stack((165 + 965 * indices / (count - 1), y))
+        draw.line(points.ravel().tolist(), color, 4)
+        if case != "elastic":
+            for point in points[: int(end) + 1]:
+                draw.circle(tuple(point), 7, color)
+        draw.circle(tuple(points[-1]), 9, color)
+    return image
+
+
+def compose(
+    case: str, folder: Path, step: int, data: dict[str, np.ndarray]
+) -> Image.Image:
+    """Compose a frame without importing Blender or either solver."""
+    if "values" in data:
+        return plot(case, step, data)
+    with Image.open(folder / f"frame_{step + 1:05d}.png") as raw:
+        frame = raw.convert("RGB")
+    if case == "chaboche":
+        return reversal(frame, step, data)
+    return caption(case, frame, step, data)
+
+
+def encode(case: str, folder: Path) -> None:
+    """Stream frames to FFmpeg and keep the final state as a poster."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        msg = "Install FFmpeg with libx264 support"
+        raise FileNotFoundError(msg)
+    with np.load(folder / "data.npz") as archive:
+        data = {
+            key: archive[key]
+            for key in archive.files
+            if key in {"frames", "fps", "values", "load", "force", "palette", "cap"}
+        }
+    frames = int(data["frames"])
+    fps = int(data["fps"])
+    width, height = compose(case, folder, 0, data).size
+    output = folder / f"{case}.mp4"
+    command = [
+        ffmpeg,
+        "-loglevel",
+        "error",
+        "-y",
+        "-framerate",
+        str(fps),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "5",
+        "-crf",
+        "17",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(output),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:  # ruff: ignore[subprocess-without-shell-equals-true]  # Resolved FFmpeg, no shell.
+        if encoder.stdin is None:
+            msg = "Cannot open video stream"
+            raise RuntimeError(msg)
+        for step in range(frames):
+            image = compose(case, folder, step, data)
+            repeats = (
+                1
+                if case == "topology"
+                else fps
+                if step == frames - 1
+                else fps // 3
+                if not step
+                else 1
+            )
+            encoder.stdin.write(image.tobytes() * repeats)
+            if step == frames - 1:
+                image.thumbnail((720, 850))
+                image.save(output.with_suffix(".jpg"), quality=92)
+        encoder.stdin.close()
+        if encoder.wait():
+            msg = "FFmpeg failed"
+            raise RuntimeError(msg)
+    logging.getLogger(__name__).info("Saved %s", output)

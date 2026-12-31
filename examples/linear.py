@@ -9,7 +9,7 @@ import numpy as np
 import fedoo_warp as fw
 
 
-def tension(*, device: str, reuse: bool = False) -> None:
+def tension(*, device: str, reuse: bool = False) -> list[float]:
     """Compare two tractions on the same plane-stress stiffness matrix."""
     fd.ModelingSpace("2Dstress")
     mesh = fd.mesh.rectangle_mesh(21, 21, elm_type="quad4")
@@ -34,15 +34,19 @@ def tension(*, device: str, reuse: bool = False) -> None:
         problem.set_solver(fw.solve, device=device)
 
     x, y = mesh.nodes.T
+    extensions = []
     for stress in (100.0, 200.0):
         load.change_value(stress * weights)
         problem.solve()
         displacement = problem.get_disp()
         exact = stress / young * np.array([x, -poisson * y])
         np.testing.assert_allclose(displacement, exact, rtol=1e-8, atol=1e-12)
+        extension = float(displacement[0, right].mean())
+        extensions.append(extension)
         logging.getLogger(__name__).info(
-            "%.0f MPa, extension %.8f mm", stress, displacement[0, right].mean()
+            "%.0f MPa, extension %.8f mm", stress, extension
         )
+    return extensions
 
 
 if __name__ == "__main__":

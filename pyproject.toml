@@ -54,6 +54,8 @@ extend-aliases = { fedoo_warp = "fw", simcoon_warp = "sw" }
 runtime-evaluated-decorators = ["warp.kernel", "warp.func", "fedoo_warp._typing.kernel", "benchmarks.experiments._typing.kernel"]
 
 [tool.ruff.lint.per-file-ignores]
+# Load optional meshing and solver dependencies only in the stage that needs them.
+"videos/gallery/{make,curves,record}.py" = ["import-outside-top-level"]
 # Pytest discovers these as scripts. Test names describe the case, and assertions
 # include exact sentinels, dimensions and private state under test.
 "tests/*.py" = [

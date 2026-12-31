@@ -1,0 +1,326 @@
+"""Build a text-free Cycles scene in a fresh background Blender process."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+from pathlib import Path
+
+import bpy  # ty: ignore[import-not-found]  # Provided by Blender.
+import numpy as np
+from mathutils import Vector  # ty: ignore[import-not-found]  # Provided by Blender.
+
+TRIANGLE = 3
+TETRAHEDRON = 4
+SRGB_THRESHOLD = 0.04045
+
+
+def material(
+    name: str, rgb: tuple[float, float, float], roughness: float = 0.5
+) -> bpy.types.Material:
+    """Make a diffuse studio material."""
+    m = bpy.data.materials.new(name)
+    bsdf = m.node_tree.nodes["Principled BSDF"]
+    bsdf.inputs["Base Color"].default_value = (*rgb, 1)
+    bsdf.inputs["Roughness"].default_value = roughness
+    return m
+
+
+def mesh(
+    name: str,
+    verts: list[tuple[float, float, float]],
+    faces: list[tuple[int, ...]],
+    where: bpy.types.Collection,
+    m: bpy.types.Material,
+) -> bpy.types.Object:
+    """Build a mesh from explicit surface polygons."""
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.materials.append(m)
+    o = bpy.data.objects.new(name, me)
+    where.objects.link(o)
+    return o
+
+
+def box(
+    name: str,
+    size: tuple[float, float, float],
+    where: bpy.types.Collection,
+    m: bpy.types.Material,
+) -> bpy.types.Object:
+    """Create a rectangular platen or floor."""
+    x, y, z = (v / 2 for v in size)
+    verts = [
+        (sx * x, sy * y, sz * z) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)
+    ]
+    faces = [
+        (0, 1, 3, 2),
+        (4, 6, 7, 5),
+        (0, 4, 5, 1),
+        (2, 3, 7, 6),
+        (0, 2, 6, 4),
+        (1, 5, 7, 3),
+    ]
+    return mesh(name, verts, faces, where, m)
+
+
+def surface(cells: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return exterior polygons and their owners. Orient plane triangles upwards."""
+    if cells.shape[1] == TRIANGLE:
+        return cells.copy(), np.arange(len(cells))
+    sides = (
+        [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+        if cells.shape[1] == TETRAHEDRON
+        else [
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ]
+    )
+    faces = cells[:, sides].reshape(-1, len(sides[0]))
+    _, indices, counts = np.unique(
+        np.sort(faces, axis=1), axis=0, return_index=True, return_counts=True
+    )
+    outer = indices[counts == 1]
+    return faces[outer], outer // len(sides)
+
+
+def fixtures(case: str, data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
+    """Follow the prescribed displacement of the top face."""
+    if case == "plate":
+        return
+    if case == "gyroid":
+        steel = material("Ceramic", (0.30, 0.39, 0.5))
+        for z in [-0.54, 0.54]:
+            platen = box("Platen", (1.04, 1.04, 0.08), rig, steel)
+            platen.location.z = z
+            if z > 0:
+                for i, disp in enumerate(data["load"]):
+                    platen.location.z = z + 15 * disp[2]
+                    platen.keyframe_insert("location", frame=i + 1)
+        return
+    steel = material("Brushed steel", (0.21, 0.26, 0.33), 0.32)
+    steel.node_tree.nodes["Principled BSDF"].inputs["Metallic"].default_value = 0.78
+    for side in (-1, 1):
+        for size, z, thick in [(1.07, 0.545, 0.09), (0.82, 0.615, 0.05)]:
+            plate = box("Grip", (size, size, thick), rig, steel)
+            bevel = plate.modifiers.new("Edge radius", "BEVEL")
+            bevel.width = 0.012
+            bevel.segments = 4
+            plate.location.z = side * z
+            if side == 1:
+                for i, (x, y) in enumerate(data["load"][:, :2]):
+                    plate.location.x = 18 * x
+                    plate.location.y = 18 * y
+                    plate.keyframe_insert("location", frame=i + 1)
+
+
+def strain_material(*, wire: bool) -> bpy.types.Material:
+    """Use a flat field on the cube and soft lighting on the curved parts."""
+    field = material("Strain", (0.1, 0.2, 0.3), 0.65)
+    tree = field.node_tree
+    color = tree.nodes.new("ShaderNodeVertexColor")
+    color.layer_name = "Viridis"
+    if wire:
+        emission = tree.nodes.new("ShaderNodeEmission")
+        tree.links.new(color.outputs[0], emission.inputs[0])
+        tree.links.new(emission.outputs[0], tree.nodes["Material Output"].inputs[0])
+    else:
+        bsdf = tree.nodes["Principled BSDF"]
+        for target in ["Base Color", "Emission Color"]:
+            tree.links.new(color.outputs["Color"], bsdf.inputs[target])
+        bsdf.inputs["Emission Strength"].default_value = 0.36
+        bsdf.inputs["Specular IOR Level"].default_value = 0.12
+    return field
+
+
+def paint(
+    obj: bpy.types.Object, values: np.ndarray, corners: int, palette: np.ndarray
+) -> None:
+    """Repeat one cell mean on all corners of its visible faces."""
+    rgb = (
+        np.stack(
+            [
+                np.interp(values, np.linspace(0, 1, len(palette)), col)
+                for col in palette.T
+            ],
+            axis=1,
+        )
+        / 255
+    )
+    linear = np.where(
+        rgb <= SRGB_THRESHOLD, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4
+    )
+    rgba = np.column_stack((linear, np.ones(len(values))))
+    attr = obj.data.color_attributes.new(
+        name="Viridis", type="FLOAT_COLOR", domain="CORNER"
+    )
+    attr.data.foreach_set("color", np.repeat(rgba, corners, axis=0).astype("f").ravel())
+
+
+def snapshots(case: str, data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
+    """Display exactly one converged state per frame."""
+    nodes = data["nodes"]
+    faces, owner = surface(data["cells"])
+    if case == "plate":
+        a, b, c = nodes[faces].transpose(1, 0, 2)
+        reverse = np.linalg.det(np.stack([b - a, c - a], axis=1)) < 0
+        faces[reverse] = faces[reverse, ::-1]
+    field = strain_material(wire=case == "chaboche")
+    grid = material("Mesh lines", (0.012, 0.018, 0.03), 0.65)
+    palette = data["palette"]
+    cap = float(data["cap"])
+    for step, (disp, plastic) in enumerate(
+        zip(data["displacement"], data["plastic"], strict=True)
+    ):
+        moved = nodes + float(data["scale"]) * disp
+        xyz = (
+            np.column_stack((moved / 100, np.zeros(len(nodes))))
+            if case == "plate"
+            else moved - 0.5
+        )
+        obj = mesh(f"Step {step:03}", xyz.tolist(), faces.tolist(), rig, field)
+        paint(obj, plastic[owner] / cap, faces.shape[1], palette)
+        if case == "plate":
+            obj.modifiers.new("Display thickness", "SOLIDIFY").thickness = 0.065
+        if case == "chaboche":
+            obj.data.materials.append(grid)
+            wires = obj.modifiers.new("Element edges", "WIREFRAME")
+            wires.thickness = 0.00185
+            wires.use_replace = False
+            wires.material_offset = 1
+        for frame in sorted({1, max(1, step), step + 1, step + 2}):
+            obj.hide_render = obj.hide_viewport = frame != step + 1
+            obj.keyframe_insert("hide_render", frame=frame)
+            obj.keyframe_insert("hide_viewport", frame=frame)
+
+
+def compare(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
+    """Rotate two independently meshed periodic cells at the same rate."""
+    for i, name in enumerate(["reference", "reserve"]):
+        faces, _ = surface(data[name + "_cells"])
+        xyz = data[name + "_nodes"] - 0.5
+        shade = material(name, [(0.5, 0.57, 0.65), (0.045, 0.5, 0.44)][i])
+        obj = mesh(name, xyz.tolist(), faces.tolist(), rig, shade)
+        obj.location.x = 2.04 * i - 1.02
+        for frame in range(1, 86):
+            obj.rotation_euler.z = math.tau * (frame - 1) / 85
+            obj.keyframe_insert("rotation_euler", frame=frame)
+
+
+def build(case: str, folder: Path, device: str) -> None:
+    """Set up the studio and save the scene for later edits."""
+    scene = bpy.context.scene
+    rig = scene.collection
+    scene.render.engine = "CYCLES"
+    scene.render.resolution_percentage = 100
+    scene.view_settings.view_transform = "Standard"
+    scene.world = bpy.data.worlds.new("Studio")
+    scene.render.use_persistent_data = True
+    scene.cycles.samples = 16
+    scene.cycles.denoiser = "OPTIX" if device == "OPTIX" else "OPENIMAGEDENOISE"
+    scene.cycles.use_adaptive_sampling = False
+    scene.render.threads_mode = "FIXED"
+    scene.render.threads = 6
+    scene.cycles.use_denoising = True
+    scene.cycles.max_bounces = 3
+    scene.view_settings.view_transform = "Standard"
+    scene.world.node_tree.nodes["Background"].inputs[0].default_value = (
+        0.085,
+        0.12,
+        0.19,
+        1,
+    )
+
+    with np.load(folder / "data.npz") as data:
+        scene.frame_end = int(data["frames"])
+        scene.render.fps = int(data["fps"])
+        scene.render.resolution_x, scene.render.resolution_y = (
+            (1440, 720) if case == "topology" else (864, 864)
+        )
+        if case == "topology":
+            compare(data, rig)
+        else:
+            snapshots(case, data, rig)
+            fixtures(case, data, rig)
+    floor = box(
+        "Stage", (50, 50, 0.02), rig, material("Graphite", (0.024, 0.037, 0.06), 0.68)
+    )
+    floor.location.z = -0.65
+    for loc, power, size, tint in [
+        ((-2, -3, 4), 140, 3, (0.8, 0.91, 1)),
+        ((2, 2, 2), 105, 2, (0.66, 0.82, 1)),
+        ((4, -1, 1), 50, 2, (1, 0.96, 0.91)),
+    ]:
+        light = bpy.data.objects.new("Panel", bpy.data.lights.new("Softbox", "AREA"))
+        light.location = loc
+        light.rotation_euler = (-Vector(loc)).to_track_quat("-Z", "Y").to_euler()
+        light.data.energy = power
+        light.data.size = size
+        light.data.color = tint
+        rig.objects.link(light)
+    cam = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
+    rig.objects.link(cam)
+
+    cam.location, cam.data.ortho_scale = {
+        "plate": ((0.45, -1.7, 7), 1.57),
+        "gyroid": ((-1.75, 5.5, 1.3), 2.0),
+        "chaboche": ((2.6, -5.5, 2.1), 2.05),
+        "topology": ((0, -6, 2.4), 4.08),
+    }[case]
+    cam.rotation_euler = (-Vector(cam.location)).to_track_quat("-Z", "Y").to_euler()
+    cam.data.type = "ORTHO"
+    scene.camera = cam
+    scene.frame_set(1)
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "scene.blend"), copy=True)
+
+
+def render(folder: Path, device: str) -> None:
+    """Resume a partial PNG sequence without touching Blender preferences on disk."""
+    scene = bpy.context.scene
+    if device != "CPU":
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        prefs.compute_device_type = device
+        prefs.refresh_devices()
+        for gpu in prefs.devices:
+            gpu.use = gpu.type == device
+        if not any(gpu.use for gpu in prefs.devices):
+            msg = f"No {device} device available"
+            raise RuntimeError(msg)
+        scene.cycles.device = "GPU"
+    scene.render.image_settings.file_format = "PNG"
+    info = {
+        "blender": bpy.app.version_string,
+        "device": device,
+        "engine": "CYCLES",
+        "samples": scene.cycles.samples,
+        "width": scene.render.resolution_x,
+        "height": scene.render.resolution_y,
+        "fps": scene.render.fps,
+    }
+    (folder / "render.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+    for frame in range(1, scene.frame_end + 1):
+        output = folder / f"frame_{frame:05}.png"
+        if not output.exists():
+            scene.frame_set(frame)
+            tmp = folder / "pending.png"
+            scene.render.filepath = str(tmp)
+            bpy.ops.render.render(write_still=True)
+            tmp.replace(output)
+        sys.stdout.write(f"Frame {frame}/{scene.frame_end}\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    if not bpy.app.background:
+        msg = "Use the gallery command in a fresh background process"
+        raise RuntimeError(msg)
+    model, directory, engine = sys.argv[sys.argv.index("--") + 1 :]
+    work = Path(directory)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    build(model, work, engine)
+    render(work, engine)

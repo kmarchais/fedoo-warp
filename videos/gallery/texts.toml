@@ -1,0 +1,66 @@
+[labels]
+field = "Equivalent plastic strain"
+step = "Increment"
+percent = "0%"
+left = "Reference sheet"
+right = "Optimized sheet"
+design = "Periodic gyroid   /   Matched views of two saved designs"
+[plate]
+title = "Perforated plate"
+meta = "9,216 Tri3     /     Plane strain     /     Displacement ×25"
+cap = "2.6%"
+[gyroid]
+title = "Gyroid compression"
+meta = "12,912 Tet4     /     Element mean     /     Displacement ×15"
+cap = "4.0%"
+
+[chaboche]
+brand="fedoo-warp    +    simcoon-warp"
+sub="4,096 Hex8 elements     /     FP64"
+title="Chaboche plasticity"
+case="Shear reversal"
+step="Increment"
+scale="Displacement ×18"
+field="Equivalent plastic strain"
+average="Element average"
+plot="Mean shear stress  (MPa)"
+horizontal="Top displacement  (% of cube height)"
+directions=["X","Y"]
+
+
+[linear]
+title="Linear tension"
+vertical="Extension (µm)"
+horizontal="Applied stress (MPa)"
+series=["Right edge"]
+x=[0,100,200]
+[j2]
+title="J2 plasticity"
+vertical="Peak equivalent plastic strain"
+horizontal="Load increment"
+series=["Plane strain","Cube"]
+[visco]
+title="Shear ramp"
+vertical="Peak absolute xz shear stress (MPa)"
+horizontal="Load increment"
+series=["Elastic","Zener","Prony"]
+[calibration]
+title="Yield stress calibration"
+vertical="Absolute error from 200 MPa (log scale, floor 1e-8 MPa)"
+horizontal="Accepted optimizer iteration"
+series=["J2","Chaboche"]
+[elastic]
+title="Elastic shear"
+vertical="Shear stress (MPa)"
+horizontal="Engineering shear strain (%)"
+series=["Material points"]
+[cyclic]
+title="Cyclic J2 plasticity"
+vertical="Axial stress at the last point (MPa)"
+horizontal="Load increment"
+series=["Simcoon + Warp"]
+[tangent]
+title="Chaboche tangent"
+vertical="Max. difference from finite differences (MPa, log scale)"
+horizontal="Load increment"
+series=["Simcoon","Warp","Symmetric"]
