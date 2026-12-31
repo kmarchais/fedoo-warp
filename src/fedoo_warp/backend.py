@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import warnings
 import weakref
 from abc import ABC, abstractmethod
@@ -13,36 +14,32 @@ import numpy as np
 from fedoo.core.increment import (
     UnsupportedModelError,
     check_displacement_problem,
+    check_simcoon_material,
     displacement_data,
     force_reference,
     require_quadrature,
     stress_equilibrium,
 )
+from fedoo.core.mechanical3d import MechanicalUMAT
 from fedoo.util.voigt_tensors import StrainTensorList, StressTensorList
 
 from ._typing import override
+from .point_law import PlaneJ2, PlaneStrainLaw, SolidJ2
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-try:
-    from fedoo.core.execution import StepResult  # ty: ignore[import-not-found]
-except ImportError:
+@dataclass(frozen=True)
+class StepResult:
+    """Result of a Warp engine trial before Fedoo checks the increment."""
 
-    @dataclass(frozen=True)
-    class StepResult:  # type: ignore[no-redef]
-        """Increment result when the optional Fedoo execution API is absent."""
-
-        displacement: np.ndarray | None
-        n_iter: int
-        converged: bool
-        nr_error: float
-        state_published: bool
-        constraints_verified: bool = False
-
-
-from .point_law import PlaneJ2, PlaneStrainLaw, SolidJ2
+    displacement: np.ndarray | None
+    n_iter: int
+    converged: bool
+    nr_error: float
+    state_published: bool
+    constraints_verified: bool = False
 
 
 class DeviceStatev:
@@ -151,28 +148,11 @@ def _detect_regular_tri3_grid(mesh: Any) -> tuple[int, float, float] | None:
     return side, lx, ly
 
 
-def _compatible_provider(law: Any, paired_type: type[PlaneJ2 | SolidJ2]) -> bool:
-    # A Simcoon name alone says nothing about a user-supplied evaluator.
-    provider = getattr(law, "umat", None)
-    if provider is None:
-        return True
-    if (
-        getattr(law, "umat_name", None) != "EPICP"
-        or getattr(law, "tangent_mode", None) != 2
-    ):
-        return False
-    if isinstance(provider, paired_type):
-        return True
-    import simcoon_warp as sw
-
-    return provider is getattr(sw, "umat", None)
-
-
 def _extract_plane_material(
     law: Any,
 ) -> tuple[bool, float, float, float, float] | None:
     """Return (is_eliso, E, nu, sigma_y, H) for supported 2D plane laws, else None."""
-    if isinstance(law, PlaneStrainLaw):
+    if type(law) is PlaneStrainLaw:
         # Point laws own their tangent. The scale only weights grid corrections.
         return True, law.scale, 0.0, 0.0, 0.0
     material = _material_properties(law, nlgeom=False, paired_type=PlaneJ2)
@@ -197,23 +177,57 @@ def _material_properties(
 ) -> tuple[str, np.ndarray] | None:
     import fedoo as fd
 
-    if not _compatible_provider(law, paired_type):
-        return None
-    if isinstance(law, fd.constitutivelaw.ElasticIsotrop):
-        if nlgeom:
+    if type(law) is fd.constitutivelaw.ElasticIsotrop:
+        if nlgeom or any(
+            np.asarray(value).ndim or np.asarray(value).dtype.kind not in "iuf"
+            for value in (law.E, law.nu)
+        ):
             return None
-        young_modulus = float(law.E)
-        poisson_ratio = float(law.nu)
-        if young_modulus > 0.0 and -1.0 < poisson_ratio < 0.5:
-            return "ELISO", np.array([young_modulus, poisson_ratio], dtype=np.float64)
-        return None
-
-    name = getattr(law, "umat_name", None)
-    if paired_type is PlaneJ2 and name not in {"ELISO", "EPICP"}:
-        return None
-    if name not in {"ELISO", "EPICP", "EPCHA", "NEOHC", "ZENER_closed", "PRONK_closed"}:
-        return None
-    props = np.asarray(law.props, dtype=np.float64)
+        name = "ELISO"
+        props = np.array([law.E, law.nu], dtype=np.float64)
+    else:
+        provider = getattr(law, "umat", None)
+        name = getattr(law, "umat_name", None)
+        if isinstance(provider, paired_type):
+            if (
+                getattr(law, "tangent_mode", None) != 2
+                or getattr(law, "n_statev", 8) != 8
+            ):
+                return None
+            if isinstance(provider, SolidJ2) and provider.mechanical:
+                if type(law) is not MechanicalUMAT or law._Lt_from_F:
+                    return None
+                name = "J2"
+            elif name != "EPICP":
+                return None
+            elif isinstance(law, MechanicalUMAT):
+                check_simcoon_material(
+                    law, allow_custom_umat=True, allowed_integrators=(None, "default")
+                )
+        else:
+            if isinstance(provider, (SolidJ2, PlaneJ2)) or not isinstance(
+                law, MechanicalUMAT
+            ):
+                return None
+            check_simcoon_material(law)
+            if name == "J2":
+                return None
+        if paired_type is PlaneJ2 and name not in {"ELISO", "EPICP"}:
+            return None
+        if name not in {
+            "ELISO",
+            "EPICP",
+            "J2",
+            "EPCHA",
+            "NEOHC",
+            "ZENER_closed",
+            "PRONK_closed",
+        }:
+            return None
+        props = np.asarray(law.props)
+        if props.dtype.kind not in "iuf":
+            return None
+        props = np.asarray(props, dtype=np.float64)
     if props.ndim == 2 and props.shape[1] == 1:
         props = props[:, 0]
     if props.ndim != 1 or not np.isfinite(props).all():
@@ -224,11 +238,13 @@ def _material_properties(
         return "NEOHC", props.copy()
     if nlgeom:
         return None
+    if len(props) < 2 or props[0] <= 0 or not -1 < props[1] < 0.5:
+        return None
     if name == "ELISO":
-        if len(props) < 2 or (len(props) > 2 and props[2] != 0.0):
+        if len(props) not in {2, 3} or (len(props) == 3 and props[2] != 0.0):
             return None
         return "ELISO", props[:2].copy()
-    if name == "EPICP":
+    if name in {"EPICP", "J2"}:
         provider = getattr(law, "umat", None)
         if (
             isinstance(provider, SolidJ2)
@@ -237,31 +253,40 @@ def _material_properties(
         ):
             return None
         if isinstance(provider, SolidJ2) and provider.pass_props:
-            if (
-                len(props) < 2
-                or props[0] <= 0
-                or not -1 < props[1] < 0.5
-                or (len(props) >= 3 and props[2] != 0.0)
-            ):
+            if len(props) >= 3 and props[2] != 0.0:
                 return None
-            return "EPICP", props.copy()
+            return name, props.copy()
         if (
             len(props) != 6
             or props[2] != 0.0
             or props[5] not in {0.5, 1.0}
-            or props[0] <= 0
-            or not -1 < props[1] < 0.5
             or props[3] <= 0
             or props[4] < 0
         ):
             return None
-        return "EPICP", props.copy()
+        return name, props.copy()
     if name == "EPCHA":
         if len(props) != 10 or props[2] != 0.0:
             return None
         return "EPCHA", props.copy()
     if name in {"ZENER_closed", "PRONK_closed"}:
         if len(props) < 7 or props[2] != 0.0:
+            return None
+        if name == "ZENER_closed":
+            if len(props) != 7:
+                return None
+        elif (
+            props[3] < 1 or 4 + 4 * props[3] != len(props) or not props[3].is_integer()
+        ):
+            return None
+        branches = props[3 if name == "ZENER_closed" else 4 :].reshape(-1, 4)
+        if (
+            np.any(branches[:, 0] <= 0)
+            or np.any((branches[:, 1] <= -1) | (branches[:, 1] >= 0.5))
+            or np.any(branches[:, 2:] <= 0)
+        ):
+            return None
+        if name == "PRONK_closed" and law.n_statev != 7 + 7 * len(branches):
             return None
         return name, props.copy()
     return None
@@ -419,7 +444,11 @@ class WarpPlaneExecutionBackend(_Execution):
             msg = "Requires small-strain plane Tri3 with one Gauss point"
             raise UnsupportedModelError(msg)
         require_quadrature(problem.assembly, 1)
-        material = _extract_plane_material(law)
+        try:
+            material = _extract_plane_material(law)
+        except UnsupportedModelError as exc:
+            msg = f"Unsupported 2D plane constitutive law: {exc}"
+            raise UnsupportedModelError(msg) from exc
         if material is None:
             msg = "Unsupported 2D plane constitutive law"
             raise UnsupportedModelError(msg)
@@ -565,7 +594,11 @@ class WarpSolidExecutionBackend(_Execution):
             msg = f"Unsupported 3D element type {assembly.mesh.elm_type!r}"
             raise UnsupportedModelError(msg)
         require_quadrature(assembly)
-        material = _extract_solid_material(law, geometry)
+        try:
+            material = _extract_solid_material(law, geometry)
+        except UnsupportedModelError as exc:
+            msg = f"Unsupported 3D constitutive law: {exc}"
+            raise UnsupportedModelError(msg) from exc
         if material is None:
             msg = "Unsupported 3D constitutive law"
             raise UnsupportedModelError(msg)
@@ -579,7 +612,9 @@ class WarpSolidExecutionBackend(_Execution):
             self.mesh.nodes,
             self.mesh.elements,
             self.mesh.elm_type,
-            self.law_name,
+            # The engine dispatch key selects eight-row J2 storage. A custom
+            # point replaces the entire constitutive update in this path.
+            "EPICP" if self.law_name == "J2" else self.law_name,
             props,
             device=device,
             mixed_precision=mixed_precision,
@@ -634,6 +669,63 @@ class WarpSolidExecutionBackend(_Execution):
         return self._result(pb, n_iter, residual_error, converged=converged)
 
 
+def _array_signature(value: Any) -> tuple[object, ...]:
+    array = np.asarray(value)
+    # Stream contiguous mesh storage directly, without retaining a host copy.
+    return (
+        array.shape,
+        array.dtype,
+        hashlib.sha256(np.ascontiguousarray(array)).digest(),
+    )
+
+
+def _dependencies(problem: Any) -> tuple[object, ...]:
+    assembly = problem.assembly
+    source = getattr(assembly, "source", assembly)
+    mesh = source.mesh
+    law, geometry = stress_equilibrium(problem)
+    return (
+        id(source),
+        id(source.weakform),
+        id(source.space),
+        source.space.get_dimension(),
+        source.n_elm_gp,
+        source.elm_type,
+        geometry or False,
+        id(assembly.mesh),
+        id(mesh),
+        mesh.elm_type,
+        _array_signature(mesh.nodes),
+        _array_signature(mesh.elements),
+        id(law),
+        type(law),
+        id(getattr(law, "umat", None)),
+        id(getattr(law, "point", None)),
+        tuple(
+            getattr(law, key, None)
+            for key in (
+                "umat_name",
+                "integrator",
+                "ncp",
+                "tangent_mode",
+                "n_statev",
+                "_Lt_from_F",
+            )
+        ),
+        tuple(
+            _array_signature(getattr(law, key))
+            for key in (
+                "E",
+                "nu",
+                "props",
+                "parameters",
+                "scale",
+            )
+            if hasattr(law, key)
+        ),
+    )
+
+
 class _VerifiedTrial:
     """Keep the device history transactional while Fedoo verifies every field."""
 
@@ -641,7 +733,17 @@ class _VerifiedTrial:
         self, backend: WarpPlaneExecutionBackend | WarpSolidExecutionBackend
     ) -> None:
         self.backend = backend
+        self._dependencies = _dependencies(backend.problem)
         backend.engine.force_scale = force_reference(backend.problem)
+
+    def validate_reuse(self, problem: Any) -> None:
+        """Check cached host data once per stage, without reading device history."""
+        if problem is not self.backend.problem:
+            msg = "increment solver belongs to a different problem"
+            raise ValueError(msg)
+        if self._dependencies != _dependencies(problem):
+            msg = "Mesh or material changed. Reset the problem before reuse."
+            raise RuntimeError(msg)
 
     def __call__(
         self, problem: Any, limit: int, tolerance: float
@@ -670,16 +772,6 @@ def _verified_backend(
         return WarpPlaneExecutionBackend(
             problem, device=device, verify="cpu", mixed_precision=mixed_precision
         )
-    if (
-        getattr(
-            getattr(problem.assembly.weakform, "constitutivelaw", None),
-            "umat_name",
-            None,
-        )
-        == "PRONK_closed"
-    ):
-        msg = "the original Fedoo Maxwell branch count requires a separate fix"
-        raise UnsupportedModelError(msg)
     return WarpSolidExecutionBackend(
         problem,
         device=device,
@@ -717,6 +809,9 @@ def verified_solver(
         warnings.warn(f"Using Fedoo's CPU solver: {exc}", RuntimeWarning, stacklevel=2)
         return None
     except ModuleNotFoundError as exc:
+        if exc.name in {"fedoo.core.newton", "fedoo.lib_elements.operators"}:
+            msg = f"Nonlinear Warp solves require a Fedoo build with {exc.name}"
+            raise ImportError(msg) from exc
         if exc.name is None or exc.name.partition(".")[0] != "simcoon_warp":
             raise
         msg = "Nonlinear Warp solves require fedoo-warp[plasticity]"

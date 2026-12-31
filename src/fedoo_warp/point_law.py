@@ -578,7 +578,7 @@ def _plane_j2_batch_kernel(point: Any) -> wp.Kernel:
 
 
 def _validate_small_strain_call(
-    umat_name: str,
+    umat_name: str | None,
     etot: np.ndarray,
     increment: np.ndarray,
     F0: np.ndarray,  # ruff: ignore[non-lowercase-parameter-name]
@@ -593,7 +593,7 @@ def _validate_small_strain_call(
     start: bool | None,
     options: dict[str, object],
 ) -> None:
-    if umat_name != "EPICP":
+    if umat_name is not None and umat_name != "EPICP":
         msg = f"from_point only supports EPICP, got {umat_name!r}"
         raise NotImplementedError(msg)
     count = etot.shape[-1] if etot.ndim else 0
@@ -618,7 +618,7 @@ def _validate_small_strain_call(
     accepted = {
         "ndi": (3,),
         "nshr": (None, 3),
-        "corate": (None, 3),
+        "corate": (None, "log_r") if umat_name is None else (None, 3),
         "kinematic_form": (None,),
         "work_correction": (True,),
         "tangent_output": ("box",),
@@ -728,7 +728,7 @@ def _point_batch(
     # Keep Simcoon's argument names and positional calling convention.
     # ruff: ignore[non-lowercase-parameter-name]
     def batch(
-        umat_name: str,
+        umat_name: str | None,
         etot: np.ndarray,
         Detot: np.ndarray,
         F0: np.ndarray,
@@ -814,7 +814,7 @@ def _point_batch(
 
 @dataclass(frozen=True)
 class SolidJ2(_PairedJ2):
-    """Pair a Simcoon EPICP batch with a three-dimensional Warp point update.
+    """Pair a Fedoo or Simcoon batch with a three-dimensional Warp point update.
 
     The point follows either `simcoon_warp.plasticity.epicp_3d_point` (10 args)
     or `(strain, prev_strain, prev_stress, eqp_old, plastic_old, props)` (6 args,
@@ -825,12 +825,25 @@ class SolidJ2(_PairedJ2):
 
     pass_props: bool = False
     property_count: int | None = None
+    mechanical: bool = False
+
+    @override
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """MechanicalUMAT supplies the fields directly without a Simcoon name."""
+        if self.mechanical:
+            return self.batch(None, *args, **kwargs)
+        return self.batch(*args, **kwargs)
 
     @classmethod
     def from_point(
-        cls, point: Any, *, device: str = "cuda:0", property_count: int | None = None
+        cls,
+        point: Any,
+        *,
+        device: str = "cuda:0",
+        property_count: int | None = None,
+        mechanical: bool = False,
     ) -> "SolidJ2":
-        """Build a paired 3D law from one Warp @wp.func without duplicating code."""
+        """Use mechanical=True for an eight-state MechanicalUMAT with tangent_mode=2."""
         if not isinstance(point, wp.Function):
             msg = "SolidJ2.from_point requires a Warp @wp.func"
             raise TypeError(msg)
@@ -853,7 +866,13 @@ class SolidJ2(_PairedJ2):
             pass_props=pass_props,
             property_count=property_count,
         )
-        return cls(batch, point, pass_props=pass_props, property_count=property_count)
+        return cls(
+            batch,
+            point,
+            pass_props=pass_props,
+            property_count=property_count,
+            mechanical=mechanical,
+        )
 
 
 class PlaneJ2(_PairedJ2):

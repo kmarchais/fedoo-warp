@@ -15,7 +15,7 @@ import fedoo_warp as fw
 from examples.plane_j2 import experiment as plane
 from examples.solid_j2 import experiment as solid
 from examples.solid_j2 import raised_yield_3d
-from examples.solid_voce import voce_law
+from examples.solid_voce import voce_law, voce_material
 from fedoo_warp.backend import _extract_plane_material, _extract_solid_material
 from fedoo_warp.solid_kernels import WarpSolidEngine
 
@@ -213,7 +213,7 @@ def _irregular_mesh(element: str, side: int) -> fd.Mesh:
 
 
 def _run_solid_case(
-    law: fd.constitutivelaw.Simcoon,
+    law: fd.core.mechanical3d.MechanicalUMAT,
     side: int | Callable[[], fd.Mesh],
     *,
     resident: bool,
@@ -324,16 +324,9 @@ def test_solid_from_point_and_voce_match_native_simcoon() -> None:
         resident=False,
         reverse=True,
     )
-    paired_voce = voce_law()
-    assert paired_voce.pass_props
     for resident in (False, True):
         frames = _run_solid_case(
-            make_law(
-                "EPICP",
-                [210000.0, 0.3, 0.0, 250.0, 150.0, 20.0],
-                tangent_mode=2,
-                umat=paired_voce,
-            ),
+            voce_material(),
             side=9,
             resident=resident,
             reverse=True,

@@ -186,8 +186,10 @@ For custom hardening parameters the 3D point can take six arguments
 `(strain, previous_strain, previous_stress, equivalent, plastic_strain, props)`.
 Set `property_count` to check the length of the property vector before launch.
 Use the same eight state variables, four work increments and symmetric
-algorithmic tangent as EPICP. The Voce example checks the saturating law
-against Simcoon EPCHA with both backstresses disabled.
+algorithmic tangent as EPICP. The Voce example defines its own
+`MechanicalUMAT` with `SolidJ2.from_point(..., mechanical=True)`.
+The tests compare its loading and unloading response with Simcoon EPCHA
+with both backstresses disabled.
 
 [Run the Voce example](examples/solid_voce.py) with `uv run -m examples.solid_voce` from the checkout.
 

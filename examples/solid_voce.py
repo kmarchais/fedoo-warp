@@ -1,7 +1,7 @@
 """Prototype a 3D Voce J2 plasticity law from a single Warp @wp.func.
 
 Run with `uv run -m examples.solid_voce` on the combined Fedoo and Simcoon PRs.
-`fw.SolidJ2.from_point` generates both the Simcoon-format batch callable (used
+`fw.SolidJ2.from_point` generates both the MechanicalUMAT batch callable (used
 by ordinary CPU Fedoo) and the fused GPU kernel (used by `wp_newton`) from the
 same function, with no duplicate implementation.
 """
@@ -10,6 +10,7 @@ import logging
 from typing import TYPE_CHECKING, Any, cast
 
 import warp as wp
+from fedoo.core.mechanical3d import MechanicalUMAT
 from simcoon_warp.plasticity import VoigtMatrix, VoigtVector
 
 import fedoo_warp as fw
@@ -156,21 +157,29 @@ def voce_law(device: str = "cuda:0") -> fw.SolidJ2:
     return fw.SolidJ2.from_point(voce_j2_3d, device=device, property_count=6)
 
 
+def voce_material(device: str = "cuda:0") -> MechanicalUMAT:
+    """Define Voce hardening with its own properties and J2 history."""
+    return MechanicalUMAT(
+        name="Voce",
+        umat=fw.SolidJ2.from_point(
+            voce_j2_3d, device=device, property_count=6, mechanical=True
+        ),
+        props=[210000.0, 0.3, 0.0, 250.0, 150.0, 20.0],
+        props_label={"E": 0, "nu": 1, "alpha": 2, "sigmaY": 3, "Q": 4, "b": 5},
+        n_statev=8,
+        statev_label={"T": 0, "P": 1, "EP": slice(2, 8)},
+        is_isotropic=True,
+        tangent_mode=2,
+    )
+
+
 if __name__ == "__main__":
     import fedoo as fd
 
     logging.basicConfig(level=logging.INFO)
     fd.ModelingSpace("3D")
     mesh = fd.mesh.box_mesh(nx=9, ny=9, nz=9, elm_type="hex8")
-    material = cast(
-        "Callable[..., fd.constitutivelaw.Simcoon]", fd.constitutivelaw.Simcoon
-    )
-    law = material(
-        "EPICP",
-        [210000.0, 0.3, 0.0, 250.0, 150.0, 20.0],
-        tangent_mode=2,
-        umat=voce_law(),
-    )
+    law = voce_material()
     assembly = fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh)
     problem = fd.problem.NonLinear(assembly)
     problem.bc.add("Dirichlet", mesh.node_sets["bottom"], "Disp", 0.0)
