@@ -7,6 +7,10 @@ import fedoo as fd
 import pytest
 
 
+@pytest.mark.skipif(
+    not hasattr(fd.problem.NonLinear, "check_increment_solver"),
+    reason="the experimental adapter imports Fedoo's increment API",
+)
 def test_attach_explains_missing_fedoo_protocol() -> None:
     # ruff: ignore[import-outside-top-level]
     from fedoo_warp import (
@@ -34,15 +38,24 @@ assert set(fw.__all__) == {
     "solve", "PreparedCG", "resident_solver", "verified_solver",
     "PlaneStrainLaw", "PlaneJ2", "SolidJ2"
 }
+import fedoo as fd
+import pytest
+
+integrated = hasattr(fd.problem.NonLinear, "check_increment_solver")
 for name in fw.__all__:
-    assert callable(getattr(fw, name))
+    if not integrated and name in {"resident_solver", "verified_solver"}:
+        with pytest.raises(ImportError, match="Fedoo integration branch"):
+            getattr(fw, name)
+    else:
+        assert callable(getattr(fw, name))
 for module in ("experimental", "periodic", "plane_kernels", "solid_kernels"):
     assert f"fedoo_warp.{module}" not in sys.modules
 
 try:
     from fedoo_warp import attach
 except ImportError as exc:
-    assert "fedoo-warp[plasticity]" in str(exc), exc
+    expected = "fedoo-warp[plasticity]" if integrated else "Fedoo integration branch"
+    assert expected in str(exc), exc
 else:
     raise AssertionError("expected an actionable missing-extra error")
 """,

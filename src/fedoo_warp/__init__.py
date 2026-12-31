@@ -60,6 +60,12 @@ def __getattr__(name: str) -> object:
     try:
         value = getattr(import_module(module, __name__), name)
     except ModuleNotFoundError as exc:
+        if exc.name == "fedoo.core.increment":
+            msg = (
+                f"{name} requires the Fedoo integration branch (feat/warp-tryout). "
+                "With released Fedoo, use fedoo_warp.solve for linear systems."
+            )
+            raise ImportError(msg) from exc
         if exc.name is not None and exc.name.partition(".")[0] == "simcoon_warp":
             msg = f"{name} requires fedoo-warp[plasticity]"
             raise ImportError(msg) from exc
