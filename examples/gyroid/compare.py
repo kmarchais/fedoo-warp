@@ -18,7 +18,7 @@ DESIGNS = ("reference", "start", "step-2")
 def measurements(paths: list[Path]) -> list[Path]:
     """Accept individual files, a search directory or one refinement grid."""
     if not paths:
-        return [DATA / f"{name}.npz" for name in DESIGNS]
+        paths = [DATA]
     if len(paths) == 1 and paths[0].is_dir():
         folder = paths[0]
         if (folder / "reference.npz").is_file():
@@ -27,6 +27,8 @@ def measurements(paths: list[Path]) -> list[Path]:
                 if (folder / "candidate.npz").is_file()
                 else DESIGNS
             )
+            if (folder / "reserve.npz").is_file():
+                names = (*names, "reserve")
             return [folder / f"{name}.npz" for name in names]
         steps = [
             p
@@ -78,6 +80,15 @@ def compare(paths: list[Path], *, as_csv: bool = False) -> None:
             trial.flow.capacity.min(),
             100 * trial.flow.worst,
         )
+        with np.load(path) as data:
+            if "quadratic_ratios" in data:
+                protected = data["quadratic_ratios"][[0, 1, 3, 4, 5]]
+                name = ("Ex", "Ey", "Gxy", "Gxz", "Gyz")[protected.argmin()]
+                LOGGER.info(
+                    "  Smallest quadratic margin   %s %+.5f%%",
+                    name,
+                    100 * (protected.min() - 1),
+                )
 
 
 if __name__ == "__main__":

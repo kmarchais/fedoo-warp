@@ -30,6 +30,21 @@ def test_connected_design_improves_both_flow_scores_within_stiffness_limits() ->
     assert selected.flow.worst > start.flow.worst
 
 
+def test_reserve_clears_all_five_floors_on_the_finer_mesh() -> None:
+    ref, start, _, reserve = measurements([])
+    initial, updated = load_trials([start, reserve])
+    assert updated.stress >= initial.stress
+    assert updated.flow.capacity.min() > initial.flow.capacity.min()
+    assert updated.flow.worst > initial.flow.worst
+    protected = (0, 1, 3, 4, 5)
+    with np.load(ref) as original, np.load(reserve) as design:
+        limits = Limits(
+            float(original["volume"]), original["tensor"], protected, 0.0005
+        )
+        assert limits.accepts(float(design["volume"]), design["tensor"])
+        assert np.all(design["quadratic_ratios"][list(protected)] >= 1.0005)
+
+
 def test_search_directory_and_csv(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
