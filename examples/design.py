@@ -33,13 +33,22 @@ class Limits:
     volume: float
     tensor: np.ndarray
     protected: tuple[int, ...]
+    margin: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not np.isfinite(self.margin) or self.margin < 0:
+            msg = "The stiffness margin must be finite and nonnegative"
+            raise ValueError(msg)
 
     def accepts(self, volume: float, tensor: np.ndarray) -> bool:
         """Check each floor separately against its reference modulus."""
         selected = list(self.protected)
         return bool(
             0 < volume <= self.volume
-            and np.all(moduli(tensor)[selected] >= moduli(self.tensor)[selected])
+            and np.all(
+                moduli(tensor)[selected]
+                >= (1 + self.margin) * moduli(self.tensor)[selected]
+            )
         )
 
 

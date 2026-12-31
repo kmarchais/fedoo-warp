@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
-from scipy.optimize import linprog
+from scipy.optimize import OptimizeResult, linprog
 from scipy.sparse.linalg import spsolve
 
 from examples import multiload as ml
@@ -213,6 +213,22 @@ class Coupled:
         return responses
 
 
+LP_INFEASIBLE = 2
+
+
+class NoAscentError(ValueError):
+    """The constraints leave no improving move."""
+
+
+def _ascent(result: OptimizeResult) -> np.ndarray:
+    if result.status == LP_INFEASIBLE or (result.success and result.x[-1] <= 0):
+        msg = "No joint ascent step"
+        raise NoAscentError(msg)
+    if not result.success:
+        raise RuntimeError(result.message)
+    return result.x[:-1]
+
+
 def maximin(
     loads: np.ndarray,
     steps: np.ndarray,
@@ -241,17 +257,7 @@ def maximin(
         b_ub=np.r_[slack, np.full(2 * len(directions), limit)],
         bounds=(None, None),
     )
-    if not result.success or result.x[-1] <= 0:
-        msg = "No joint ascent step"
-        raise ValueError(msg)
-    return (directions @ result.x[:-1]).reshape(loads.shape[1:])
-
-
-LP_INFEASIBLE = 2
-
-
-class NoAscentError(ValueError):
-    """The constraints leave no improving full-space move."""
+    return (directions @ _ascent(result)).reshape(loads.shape[1:])
 
 
 def filtered_maximin(
@@ -280,17 +286,12 @@ def filtered_maximin(
         b_eq=[0.0],
         bounds=[(-limit, limit)] * volume.size + [(0.0, None)],
     )
-    if result.status == LP_INFEASIBLE or (result.success and result.x[-1] <= 0):
-        msg = "No joint ascent step"
-        raise NoAscentError(msg)
-    if not result.success:
-        raise RuntimeError(result.message)
-    return gaussian_filter(result.x[:-1].reshape(volume.shape), 0.65, mode="wrap")
+    return gaussian_filter(_ascent(result).reshape(volume.shape), 0.65, mode="wrap")
 
 
 def propose(
     current: ml.Design,
-    reference: ml.Design,
+    stiffness: np.ndarray,
     responses: list[Response],
     limit: float,
     *,
@@ -319,7 +320,6 @@ def propose(
     )
     capacity = np.array([r.loaded for r in responses])
     retained = capacity / np.array([r.unloaded for r in responses])
-    stiffness = np.log(current.moduli[selected] / reference.moduli[selected])
     slack = np.r_[
         0.0,
         stiffness / 2,
@@ -377,7 +377,11 @@ def improve(
         for attempt, limit in enumerate((0.075, 0.035, 0.015)):
             try:
                 change = propose(
-                    mechanics, study.reference, gradients, limit, full_space=full_space
+                    mechanics,
+                    current.stiffness_slack(study.limits),
+                    gradients,
+                    limit,
+                    full_space=full_space,
                 )
             except NoAscentError:
                 # A smaller box cannot restore feasibility or improve the optimum.
@@ -398,7 +402,11 @@ def improve(
                 proposal = study.evaluate(
                     field, anchor=current if reuse_wall or study.reuse_tets else None
                 )
-            if proposal is not None and better(proposal.trial, current.trial):
+            if (
+                proposal is not None
+                and better(proposal.trial, current.trial)
+                and study.verify(proposal)
+            ):
                 current = proposal
                 yield current
                 break

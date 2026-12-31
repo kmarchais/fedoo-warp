@@ -15,7 +15,14 @@ from scipy.sparse.linalg import spsolve
 
 from examples import multiload as ml
 from examples import periodic_topology as pt
-from examples.design import Limits, Transport, Trial, search, strongest_retention
+from examples.design import (
+    Limits,
+    Transport,
+    Trial,
+    moduli,
+    search,
+    strongest_retention,
+)
 from examples.flow_design import HydraulicReplay, improve
 from examples.level_set import Sheet
 from examples.mesh_jobs import schedule
@@ -165,6 +172,7 @@ class Measurement:
     fine: Sheet | None = None
     fine_cells: int | None = None
     reused: bool = False
+    quadratic_ratios: np.ndarray | None = None
 
     @property
     def trial(self) -> Trial:
@@ -173,10 +181,22 @@ class Measurement:
             self.sheet.design, float(ml.WEIGHTS @ self.stress[:, -1]), self.flow
         )
 
+    def stiffness_slack(self, limits: Limits) -> np.ndarray:
+        """Return the log surplus shared by both displacement orders."""
+        selected = list(limits.protected)
+        ratios = moduli(self.tensor)[selected] / moduli(limits.tensor)[selected]
+        if self.quadratic_ratios is not None:
+            ratios = np.minimum(ratios, self.quadratic_ratios[selected])
+        return np.log(ratios) - np.log1p(limits.margin)
+
     def save(self, path: Path) -> None:
         """Preserve the accepted design and the individual load measurements."""
+        extra = {}
+        if self.quadratic_ratios is not None:
+            extra["quadratic_ratios"] = self.quadratic_ratios
         np.savez(
             path,
+            allow_pickle=False,
             field=self.sheet.design,
             volume=self.sheet.volume,
             tensor=self.tensor,
@@ -188,6 +208,7 @@ class Measurement:
             closure=self.closure,
             solid_cells=self.solid_cells,
             fluid_cells=self.fluid_cells,
+            **extra,
         )
 
 
@@ -237,6 +258,18 @@ def _screened_fields(
     return tensor, elastic, expected_euler
 
 
+def quadratic_moduli(sheet: Sheet) -> np.ndarray:
+    """Use the independent CPU solver only for the optional acceptance check."""
+    from examples.gyroid.check_linear import stiffness as independent_stiffness  # ruff: ignore[import-outside-top-level] - Keep scikit-fem optional.
+
+    mesh = sheet.mesh
+    tensor = independent_stiffness(
+        mesh.nodes, np.asarray(mesh.elements), quadratic=True
+    )
+    np.linalg.cholesky((tensor + tensor.T) / 2)
+    return moduli(tensor)
+
+
 @dataclass
 class Study:
     """Fedoo and Meshers adapter for the retention search."""
@@ -252,11 +285,18 @@ class Study:
     # Only the main solid uses this factory. Workers stay independent of CUDA.
     spline_factory: pt.SplineFactory | None = None
     reuse_tets: bool = False
+    stiffness_margin: float | None = None
 
     def __post_init__(self) -> None:
         if self.reference.protected != ml.WITH_SHEAR:
             msg = "Expected five stiffness limits"
             raise ValueError(msg)
+        reference = self.reference.sheet
+        margin = self.stiffness_margin or 0.0
+        self.limits = Limits(
+            reference.volume, self.reference.tensor, ml.WITH_SHEAR, margin
+        )
+        self.quadratic_reference: np.ndarray | None = None
         if self.verify_cells is not None:
             if self.verify_cells <= self.cells:
                 msg = "Verification needs a finer solid mesh"
@@ -264,7 +304,32 @@ class Study:
             # Keep the physical level set fixed. Refitting either volume
             # would compare different geometries on the two grids.
             ref = pt.mesh_field(self.reference.sheet.design, self.verify_cells)
-            self.verification = Limits(ref.volume, stiffness(ref.mesh), ml.WITH_SHEAR)
+            self.verification = Limits(
+                ref.volume, stiffness(ref.mesh), ml.WITH_SHEAR, margin
+            )
+
+    def verify(self, result: Measurement) -> bool:
+        """Check the five floors again on a fresh mesh with quadratic displacements."""
+        if result.reused or result.solid_cells != self.cells:
+            msg = "Verification requires a fresh solid at the search resolution"
+            raise ValueError(msg)
+        if self.stiffness_margin is None:
+            return True
+        if self.quadratic_reference is None:
+            LOGGER.info("Quadratic stiffness of the reference")
+            self.quadratic_reference = quadratic_moduli(self.reference.sheet)
+        LOGGER.info("Quadratic stiffness of the candidate")
+        ratios = quadratic_moduli(result.sheet) / self.quadratic_reference
+        result.quadratic_ratios = ratios
+        accepted = bool(
+            np.all(ratios[list(ml.WITH_SHEAR)] >= 1 + self.stiffness_margin)
+        )
+        LOGGER.info(
+            "Quadratic margins in %%   Ex Ey Gxy Gxz Gyz   %s   %s",
+            np.round(100 * (ratios[list(ml.WITH_SHEAR)] - 1), 5),
+            "pass" if accepted else "reject",
+        )
+        return accepted
 
     def measure(self, sheet: Sheet | np.ndarray) -> Measurement | None:
         """Measure a fitted field or reuse the coarse mesh from volume fitting."""
@@ -304,7 +369,7 @@ class Study:
         # trial. Only an adjoint needs the fields after the plastic paths.
         tensor, elastic, characteristic = _screened_fields(
             sheet,
-            self.reference.limits,
+            self.limits,
             retain=self.retain_fields or bool(ml.grid_for(sheet.mesh)),
             expected_euler=expected,
         )

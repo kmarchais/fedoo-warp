@@ -15,10 +15,19 @@ from examples.periodic_topology import mesh_field
 LOGGER = logging.getLogger(__name__)
 
 
-def export(path: Path, design: str, solid: int, fluid: int | None) -> None:
+def export(
+    path: Path,
+    design: str,
+    solid: int,
+    fluid: int | None,
+    *,
+    candidate: Path | None = None,
+) -> None:
     """Keep the geometry, loading and reference outputs in separate arrays."""
     fd.ModelingSpace("3D")
-    field = fields(None)[design]
+    if candidate is not None:
+        design = "candidate"
+    field = fields(candidate)[design]
     if fluid is None:
         mesh = mesh_field(field, solid).mesh
         with path.open("xb") as stream:
@@ -63,8 +72,12 @@ def export(path: Path, design: str, solid: int, fluid: int | None) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--design", choices=("start", "step-2", "reference"), default="step-2"
+    )
+    source.add_argument(
+        "--candidate", type=Path, help="Rebuild the spline field from a saved step"
     )
     parser.add_argument("--solid", type=int, default=24)
     pore = parser.add_mutually_exclusive_group()
@@ -79,5 +92,9 @@ if __name__ == "__main__":
     if args.design == "reference" and not args.solid_only:
         parser.error("Use --solid-only for the reference with two pore networks")
     export(
-        args.output, args.design, args.solid, None if args.solid_only else args.fluid
+        args.output,
+        args.design,
+        args.solid,
+        None if args.solid_only else args.fluid,
+        candidate=args.candidate,
     )

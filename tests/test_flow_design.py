@@ -16,6 +16,8 @@ def test_smooth_joint_step_preserves_floor_and_volume() -> None:
         loads, modes, np.array([0.1, 0.0, 0.0]), np.array([0.0, 1.0, 1.0]), 0.25
     )
     np.testing.assert_allclose(result, [-0.1, 0.05, 0.05], atol=1.0e-10)
+    with pytest.raises(NoAscentError):
+        maximin(loads, modes, np.zeros(3), np.ones(3), 0.25)
     with pytest.raises(ValueError, match="move limit"):
         maximin(loads, modes, np.zeros(3), np.ones(3), 0.0)
 

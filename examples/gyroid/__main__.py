@@ -4,6 +4,7 @@ import argparse
 import logging
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
+from importlib.util import find_spec
 from pathlib import Path
 from time import perf_counter
 
@@ -30,17 +31,20 @@ def optimize(  # ruff: ignore[too-many-parameters] - Keep each independent CLI o
     reuse_wall: bool = False,
     reuse_tets: bool = False,
     pool: ProcessPoolExecutor | None = None,
+    stiffness_margin: float | None = None,
 ) -> None:
     """Rebuild the reference and the connected starting geometry from scratch."""
     fd.ModelingSpace("3D")
     if large:
         cells, verify_cells, fluid_cells = 32, 36, 24
-        # Refine the same physical cell without changing its level-set offset.
+    else:
+        cells, verify_cells, fluid_cells = 24, 28, 16
+    if large or stiffness_margin is not None:
+        # Compare with the same physical sheet used by the independent checks.
         with np.load(DATA / "reference.npz") as seed:
             sheet = periodic_topology.mesh_field(seed["field"], cells)
         reference = multiload.evaluate(sheet, multiload.WITH_SHEAR)
     else:
-        cells, verify_cells, fluid_cells = 24, 28, 16
         reference = multiload.remesh(
             periodic_topology.initial(), cells, 0.39, multiload.WITH_SHEAR
         )
@@ -60,12 +64,13 @@ def optimize(  # ruff: ignore[too-many-parameters] - Keep each independent CLI o
         retain_fields=steps > 0 or large,
         mesh_pool=pool,
         reuse_tets=reuse_tets,
+        stiffness_margin=stiffness_margin,
     )
     with np.load(DATA / "start.npz") as seed:
         field = seed["field"]
     started = perf_counter()
     start = study.measure(field)
-    if start is None:
+    if start is None or not study.verify(start):
         msg = "The starting sheet failed a geometry or stiffness check"
         raise ValueError(msg)
     LOGGER.info(
@@ -130,12 +135,26 @@ if __name__ == "__main__":
         action="store_true",
         help="Build verification and fluid meshes in two additional CPU processes",
     )
+    parser.add_argument(
+        "--stiffness-margin",
+        type=float,
+        metavar="PERCENT",
+        help="Verify all five floors with quadratic elements. Add this percentage "
+        "to each floor (0 enables verification alone).",
+    )
     args = parser.parse_args()
+    if args.stiffness_margin is not None:
+        if not np.isfinite(args.stiffness_margin) or args.stiffness_margin < 0:
+            parser.error("--stiffness-margin must be finite and nonnegative")
+        if find_spec("skfem") is None:
+            parser.error("--stiffness-margin needs scikit-fem (see the example README)")
+        args.stiffness_margin /= 100
     if args.steps < 0:
         parser.error("--steps must be nonnegative")
     if args.output.exists():
         parser.error(f"{args.output} already exists. Choose a new --output directory.")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logging.getLogger("skfem").setLevel(logging.WARNING)
     LOGGER.info("Preparing reference cell and stiffness limits")
     with mesh_pool() if args.parallel_mesh else nullcontext() as workers:
         optimize(
@@ -146,4 +165,5 @@ if __name__ == "__main__":
             reuse_wall=args.reuse_wall,
             reuse_tets=args.reuse_tets,
             pool=workers,
+            stiffness_margin=args.stiffness_margin,
         )

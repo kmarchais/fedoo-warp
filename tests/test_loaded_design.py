@@ -1,6 +1,8 @@
 """Check the checkpoint seam by comparing independent solver invocations."""
 
 from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import Mock
 
 import fedoo as fd
 import numpy as np
@@ -9,6 +11,7 @@ import warp as wp
 
 from examples import loaded_design as ld
 from examples import multiload as ml
+from examples.design import Limits, Transport
 from examples.gyroid.compare import DATA
 from examples.mesh_jobs import mesh_pool, schedule
 from fedoo_warp.periodic import periodic_rve_solve
@@ -49,6 +52,69 @@ def test_finer_mesh_checks_the_fitted_solid_again(
     np.testing.assert_array_equal(fields, [sheet.design, candidate.design])
     np.testing.assert_array_equal(screens, [candidate.design])
     assert len(list(tensors)) == int(veto != "shear")
+
+
+def test_quadratic_moduli_of_a_homogeneous_cell() -> None:
+    sk = pytest.importorskip("skfem")
+    fd.ModelingSpace("3D")
+    axis = np.linspace(0, 1, 4)
+    cube = sk.MeshTet.init_tensor(axis, axis, axis)
+    mesh = fd.Mesh(cube.p.T.copy(), cube.t.T.copy(), "tet4")
+    sheet = ld.Sheet(np.zeros((4, 4, 4)), mesh, 1.0)
+    np.testing.assert_allclose(
+        ld.quadratic_moduli(sheet), [70000.0] * 3 + [70000 / 2.6] * 3, rtol=1e-10
+    )
+
+
+def test_quadratic_reserve_and_backtracking(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fd.ModelingSpace("3D")
+    mesh = fd.Mesh(np.vstack((np.zeros(3), np.eye(3))), np.arange(4)[None, :], "tet4")
+    sheet = ld.Sheet(np.zeros((4, 4, 4)), mesh, 0.39)
+    stress = np.ones((3, 3))
+    ref = ml.Design(sheet, stress, np.eye(6), np.empty(0), ml.WITH_SHEAR)
+    flow = Transport(np.eye(3), np.tile(np.eye(3), (3, 3, 1, 1)))
+    candidate = ld.Measurement(
+        sheet, 1.003 * np.eye(6), stress, flow, np.zeros(3), 24, 16, Mock(), np.empty(0)
+    )
+    # Ez is not protected. Gyz clears 100% in both trials, but only
+    # the second one clears the reserve. Solve the reference just once.
+    ratios = np.array([1.004, 1.002, 0.9, 1.001, 1.003, 1.001])
+    first = ratios.copy()
+    first[-1] = 1.0004
+    solves = iter((2 * np.ones(6), 2 * first, 2 * ratios))
+    monkeypatch.setattr(ld, "quadratic_moduli", lambda _: next(solves))
+    assert ld.Study(ref, 24, 16).verify(candidate)
+    assert candidate.quadratic_ratios is None
+    study = ld.Study(ref, 24, 16, stiffness_margin=0.0005)
+    candidate.reused = True
+    with pytest.raises(ValueError, match="fresh"):
+        study.verify(candidate)
+    candidate.reused = False
+    assert not study.verify(candidate)
+    assert study.verify(candidate)
+    np.testing.assert_allclose(
+        candidate.stiffness_slack(study.limits),
+        np.log(np.array([1.003, 1.002, 1.001, 1.003, 1.001]) / 1.0005),
+    )
+    candidate.save(tmp_path / "accepted.npz")
+    with np.load(tmp_path / "accepted.npz") as saved:
+        np.testing.assert_array_equal(saved["quadratic_ratios"], ratios)
+
+
+def test_reserve_applies_only_to_protected_moduli() -> None:
+    for invalid in (-0.1, np.nan, np.inf):
+        with pytest.raises(ValueError, match="margin"):
+            Limits(0.39, np.eye(6), ml.WITH_SHEAR, invalid)
+    limits = Limits(0.39, np.eye(6), ml.WITH_SHEAR, 0.0005)
+    tensor = np.diag([1.001, 1.001, 0.9, 1.001, 1.001, 1.001])
+    assert limits.accepts(0.39, tensor)
+    assert not limits.accepts(0.391, tensor)
+    for index in ml.WITH_SHEAR:
+        deficient = tensor.copy()
+        deficient[index, index] = 1.0004
+        assert not limits.accepts(0.39, deficient)
 
 
 def test_predictor_requires_a_pinned_uniform_ramp() -> None:
