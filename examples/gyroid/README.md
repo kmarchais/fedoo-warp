@@ -12,6 +12,8 @@ uv run --isolated --no-project --with numpy -m examples.gyroid.compare
 
 Compare `start` with `reserve` on the same 28/24 grid. The original sheet (`reference`) sets the stiffness and volume limits but has two pore networks. The first search (`step-2`, illustrated above) missed the Gyz floor with [quadratic displacements](../../docs/independent.md#stiffness-floor). The second search checks all five moduli with a 0.05% reserve.
 
+[Watch the coupled optimization](https://kmarchais.github.io/fedoo-warp/examples.html#coupled-mechanical-and-hydraulic-optimization). Add `--coupled` to the comparison command to see the connected start and both accepted updates.
+
 ## With CUDA
 
 Start from a fresh checkout. The requirements pin the Fedoo integration revision, simcoon-warp, Meshers and the numerical dependencies.

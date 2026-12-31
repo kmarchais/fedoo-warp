@@ -21,6 +21,8 @@ All four rows use **28 solid and 24 fluid subdivisions per axis**. Compare each 
 
 The original search achieved the highest minimum permeability. Its Gyz fell below the reference in both [quadratic checks](independent.md#stiffness-floor). The [search with a reserve](validation.md#search-with-a-stiffness-reserve) gave up some of that gain to keep all five moduli above their floors.
 
+[Watch both accepted updates](examples.md#coupled-mechanical-and-hydraulic-optimization) or add `--coupled` to the comparison command to include the intermediate design and show only the stiffness-reserve search.
+
 ## Install the example
 
 Use a fresh checkout, Python 3.12 and an NVIDIA GPU with a driver compatible with Warp 1.20.1. The requirements pin the integration revisions of Fedoo and simcoon-warp, Simcoon 2.7.1 and Meshers 0.4.1.

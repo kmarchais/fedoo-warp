@@ -519,6 +519,38 @@ def retention_plot(
     draw.text((1238, 820), words["strain"], INK, font(23), anchor="mm")
 
 
+def coupled(frame: Image.Image, step: int, data: dict[str, np.ndarray]) -> Image.Image:
+    """Compare two fields at one load and the scores over every load."""
+    out = Image.new("RGB", (1440, 960), BACKGROUND)
+    out.paste(frame, (0, 0))
+    draw = ImageDraw.Draw(out)
+    words = TEXT["coupled"]
+    state = step // int(data["intervals"])
+    draw.text((40, 44), words["plastic"], INK, font(31, bold=True), anchor="lm")
+    draw.text((720, 44), words["load"], COLORS[0], font(26, bold=True), anchor="mm")
+    draw.text((1398, 44), words["flow"], INK, font(31, bold=True), anchor="rm")
+    for x, limit in [(128, f"{float(data['strain_cap']):.2%}"), (848, "100%")]:
+        draw.text((x, 668), "0", INK, font(23), anchor="rm")
+        bar(draw, x + 20, 659, data["palette"], 380)
+        draw.text((x + 420, 668), limit, INK, font(23), anchor="lm")
+    draw.text((45, 757), words["title"], INK, font(27, bold=True), anchor="lm")
+    for x, key in [(675, "stress"), (1030, "minimum"), (1390, "retention")]:
+        draw.text((x, 757), words[key], MUTED, font(24), anchor="rm")
+    for index in range(state + 1):
+        y = 810 + 54 * index
+        active = index == state
+        color = COLORS[0] if active else MUTED
+        text = font(26, bold=active)
+        stress, permeability, retention = data["metrics"][index]
+        draw.line((45, y - 27, 1390, y - 27), GRID, 1)
+        title = words["update"].format(index) if index else words["start"]
+        draw.text((45, y), title, color, text, anchor="lm")
+        draw.text((675, y), f"{stress:.4f} MPa", color, text, anchor="rm")
+        draw.text((1030, y), f"{permeability:.8f}", color, text, anchor="rm")
+        draw.text((1390, y), f"{retention:.5%}", color, text, anchor="rm")
+    return out
+
+
 def compose(
     case: str, folder: Path, step: int, data: dict[str, np.ndarray]
 ) -> Image.Image:
@@ -527,7 +559,13 @@ def compose(
         return plot(case, step, data)
     with Image.open(folder / f"frame_{step + 1:05d}.png") as raw:
         frame = raw.convert("RGB")
-    panels = {"chaboche": reversal, "pores": pores, "flow": flow, "gradient": gradient}
+    panels = {
+        "coupled": coupled,
+        "chaboche": reversal,
+        "pores": pores,
+        "flow": flow,
+        "gradient": gradient,
+    }
     if case in panels:
         return panels[case](frame, step, data)
     if case == "remesh":
@@ -556,6 +594,7 @@ def encode(case: str, folder: Path) -> None:
                 "force",
                 "palette",
                 "cap",
+                "strain_cap",
                 "history",
                 "intervals",
                 "metrics",
@@ -604,7 +643,7 @@ def encode(case: str, folder: Path) -> None:
             image = compose(case, folder, step, data)
             repeats = (
                 1
-                if case in {"topology", "remesh", "pores", "flow"}
+                if case in {"topology", "remesh", "pores", "flow", "coupled"}
                 else fps
                 if step == frames - 1
                 else fps // 3

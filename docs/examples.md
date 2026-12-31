@@ -424,6 +424,64 @@ uv run --no-project python -m examples.permeability
 
     [Streamline tracing](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/flow.py) · [Blender scene](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/scene.py) · [Plots and encoding](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/compose.py)
 
+## Coupled mechanical and hydraulic optimization
+
+Two wall updates raised compression resistance by **0.384%** and minimum permeability by **0.752%** at the same volume cap. Worst retention rose from 98.3457% to 98.3592%.
+
+<video controls muted playsinline preload="none" style="width:100%" aria-label="Equivalent plastic strain and flow through the same gyroid at each accepted optimization step" poster="assets/gallery/coupled.jpg" src="assets/gallery/coupled.mp4"></video>
+
+Both views show the same design under 0.6% compression along z. The left shows accumulated plastic strain. The right shows flow driven along z, with speed relative to the fastest sample across all three designs. The scores below the views cover **all three loading directions**.
+
+Peak equivalent plastic strain rose from 1.90% to 2.12% in the z test. This local maximum depends on the mesh. The optimizer constrains stiffness and volume but puts no limit on local strain.
+
+The baseline is the [connected start of the stiffness-reserve study](gyroid.md#compare-saved-designs). It differs from the gyroid in the preceding video.
+
+### Compare without a GPU
+
+```sh
+uv run --isolated --no-project --with numpy -m examples.gyroid.compare --coupled
+```
+
+[Optimization script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/gyroid/__main__.py) · [Update rule](https://github.com/kmarchais/fedoo-warp/blob/main/examples/flow_design.py) · [Download MP4](assets/gallery/coupled.mp4)
+
+??? example "Run the optimization"
+
+    Complete the [gyroid setup](gyroid.md#install-the-example) first. Use a new output directory for each search.
+
+    ```sh
+    uv pip install scikit-fem==13.1.0 pypardiso==0.4.7
+    uv run --no-sync python -m examples.gyroid --stiffness-margin 0.05 --parallel-mesh --reuse-tets --output verified
+    uv run --no-sync python -m examples.gyroid.compare verified
+    ```
+
+    The search uses 24 solid and 16 pore subdivisions per axis. The video replays the saved shapes on finer 28/24 meshes. [Repeat the refinement](gyroid.md#check-a-design-on-another-grid)
+
+??? example "Show the simulation code"
+
+    ```{.python}
+    --8<-- "examples/gyroid/__main__.py"
+    ```
+
+??? example "How the optimizer accepts a step"
+
+    The search combines mechanical and hydraulic shape derivatives. Each trial must increase minimum permeability and worst retention while maintaining weighted compressive stress. The stress weights are 20% x, 20% y and 60% z.
+
+    The pores must stay connected. The original gyroid sets the volume cap and the five stiffness floors. Both first proposals failed the quadratic stiffness check. Smaller moves kept Ex, Ey, Gxy, Gxz and Gyz at least 0.05% above their reference values.
+
+    The two flow scores take separate minima over 27 measurements. For the final design, the lowest absolute permeability occurs along y under y compression. The lowest fraction retained occurs along z under z compression. Pressure does not feed back into the solid.
+
+    [Model and constraints](model.md) · [Mesh sensitivity](validation.md#search-with-a-stiffness-reserve) · [Independent checks](independent.md#stiffness-reserve)
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) and [gyroid setup](gyroid.md#install-the-example). The recorder uses the three bundled spline fields. It solves the mechanical and flow problems again at each step.
+
+    ```sh
+    uv run --no-sync python -m videos.gallery.make coupled
+    ```
+
+    [Field recovery](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/coupled.py) · [Blender scene](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/scene.py) · [Plots and encoding](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/compose.py)
+
 ## Differentiable gyroid
 
 How much stiffness can the same mass provide? Moving material toward the thinner upper layer raises axial stiffness from **2,915 to 3,166 N/mm (+8.6%)**. The mesh stays fixed. The colors show relative density, with a volume-weighted mean of 65%.

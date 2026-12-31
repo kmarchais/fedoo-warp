@@ -29,6 +29,7 @@ uv run --no-project python -m videos.gallery.make shape
 uv run --no-project python -m videos.gallery.make remesh
 uv run --no-project python -m videos.gallery.make pores
 uv run --no-project python -m videos.gallery.make flow
+uv run --no-project python -m videos.gallery.make coupled
 uv run --no-project python -m videos.gallery.make topology
 ```
 
@@ -37,6 +38,8 @@ For `shape` and `remesh`, keep the section archive with the frames. It contains 
 For `pores`, the recording stores each tetrahedral mesh and a slice through the selected passage. Each color identifies one connected region of the full 3D periodic pore grid.
 
 For `flow`, the script reconstructs the interior velocity of each fluid tetrahedron and checks the integrated flux against the permeability tensor. It traces selected paths through the steady field. Pulse timing is illustrative. The deformation is shown at physical scale.
+
+For `coupled`, the recorder remeshes the connected start and both accepted updates. Simcoon-Warp replays all three increments along z. The recorder compares the volume integral of the axial stress with the periodic solver at every increment. Both color scales stay fixed between designs.
 
 Cycles renders on the CPU by default. Add `--device OPTIX` for a supported NVIDIA GPU. This selects the renderer only. The nonlinear simulations still use CUDA.
 
@@ -90,6 +93,12 @@ uv run --no-project python -m videos.gallery.make chaboche --stage compose
 
     ```{.python}
     --8<-- "videos/gallery/flow.py"
+    ```
+
+??? example "Recompute plastic strain and flow for each design"
+
+    ```{.python}
+    --8<-- "videos/gallery/coupled.py"
     ```
 
 ??? example "Build the Blender scene and render frames"

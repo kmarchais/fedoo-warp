@@ -331,17 +331,33 @@ def tubes(
     return obj
 
 
-def flow_scene(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
+def flow_scene(
+    data: np.lib.npyio.NpzFile, rig: bpy.types.Collection, *, coupled: bool
+) -> None:
     """Rotate the physical solid and current velocity field together."""
     shade = pulse_material()
     wall = material("Porous wall", (0.32, 0.5, 0.65))
     wall.node_tree.nodes["Principled BSDF"].inputs["Alpha"].default_value = 0.18
-    faces, _ = surface(data["cells"])
     intervals = int(data["intervals"])
-    for step in range(len(data["load"])):
+    frames = int(data["frames"])
+    for step in range(frames // intervals):
+        faces, owners = surface(data[f"cells_{step}"] if coupled else data["cells"])
         solid = mesh(
             "Gyroid", (data[f"nodes_{step}"] - 0.5).tolist(), faces.tolist(), rig, wall
         )
+        if coupled:
+            field = solid.copy()
+            field.data = solid.data.copy()
+            rig.objects.link(field)
+            field.data.materials[0] = strain_material(wire=False)
+            paint(
+                field,
+                data[f"plastic_{step}"][owners] / float(data["strain_cap"]),
+                3,
+                data["palette"],
+            )
+            field.location.x = -1.02
+            display_state(field, step, intervals, frames)
         paths = data[f"paths_{step}"]
         lines = tubes(paths, rig, shade)
         velocity = paths[:, :, 3]
@@ -350,7 +366,9 @@ def flow_scene(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
         lines.data.loops.foreach_get("vertex_index", indices)
         paint(lines, values[indices], 1, data["palette"])
         for obj in (solid, lines):
-            display_state(obj, step, intervals, int(data["frames"]))
+            if coupled:
+                obj.location.x = 1.02
+            display_state(obj, step, intervals, frames)
 
 
 def display_state(
@@ -431,12 +449,12 @@ def build(case: str, folder: Path, device: str) -> None:
         scene.frame_end = int(data["frames"])
         scene.render.fps = int(data["fps"])
         scene.render.resolution_x, scene.render.resolution_y = (
-            (1440, 720) if case == "topology" else (864, 864)
+            (1440, 720) if case in {"topology", "coupled"} else (864, 864)
         )
         if case == "topology":
             compare(data, rig)
-        elif case == "flow":
-            flow_scene(data, rig)
+        elif case in {"flow", "coupled"}:
+            flow_scene(data, rig, coupled=case == "coupled")
         elif case in {"remesh", "pores"}:
             remesh(data, rig, folder)
         elif case == "shape":
@@ -475,6 +493,7 @@ def build(case: str, folder: Path, device: str) -> None:
         "gyroid": ((-1.75, 5.5, 1.3), 2.0),
         "chaboche": ((2.6, -5.5, 2.1), 2.05),
         "topology": ((0, -6, 2.4), 4.08),
+        "coupled": ((0, -6, 2.4), 4.08),
     }[case]
     cam.rotation_euler = (-Vector(cam.location)).to_track_quat("-Z", "Y").to_euler()
     cam.data.type = "ORTHO"

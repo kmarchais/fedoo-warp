@@ -268,7 +268,11 @@ def save_pores(output: Path) -> None:
 
 def record(case: str, output: Path) -> None:
     """Run the same load path, quadrature and material as the example."""
-    if case == "flow":
+    if case == "coupled":
+        from .coupled import save_coupled
+
+        save_coupled(output, np.array(PALETTE))
+    elif case == "flow":
         from .flow import save_flow
 
         save_flow(output, np.array(PALETTE))

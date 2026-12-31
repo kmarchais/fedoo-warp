@@ -81,10 +81,33 @@ def save_flow(output: Path, palette: np.ndarray) -> None:
     record_flow(result, output, palette)
 
 
+def streamlines(
+    result: Measurement, index: int, *, lift: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Recover the z-driven velocity and deformed solid at one load state."""
+    motion = result.motion
+    fluid = motion.fluid
+    depth = DEPTHS[index - 1] if index else 0.0
+    scale = np.array([1.0, 1.0, 1 - depth])
+    nodes = fluid.grid.nodes * scale
+    wall = motion.solid.nodes * scale
+    target = result.flow.unloaded
+    if index:
+        delta = result.fluctuation[Z, index - 1]
+        nodes += motion.lift(delta) if lift is None else lift[index - 1]
+        wall += delta
+        target = result.flow.loaded[Z, index - 1]
+    _, fields = fluid.response(nodes, 1 - depth, WarpMinres())
+    velocity = Velocity(fluid, nodes, fields)
+    np.testing.assert_allclose(
+        velocity.flux / (1 - depth), target[:, Z], rtol=1e-6, atol=1e-11
+    )
+    return traces(velocity, 1 - depth), wall
+
+
 def record_flow(result: Measurement, output: Path, palette: np.ndarray) -> None:
     """Keep the original scale and a shared speed range across all load states."""
     motion = result.motion
-    fluid = motion.fluid
     lift = motion.lift(result.fluctuation[Z])
     tensors = np.vstack((result.flow.unloaded[None], result.flow.loaded[Z]))
     depths = np.r_[0.0, DEPTHS]
@@ -92,18 +115,7 @@ def record_flow(result: Measurement, output: Path, palette: np.ndarray) -> None:
     peak = 0.0
     for i, depth in enumerate(depths):
         LOGGER.info("Step %d: tracing z flow at %.1f%% compression", i, 100 * depth)
-        scale = np.array([1.0, 1.0, 1 - depth])
-        nodes = fluid.grid.nodes * scale
-        wall = motion.solid.nodes * scale
-        if i:
-            nodes += lift[i - 1]
-            wall += result.fluctuation[Z, i - 1]
-        _, fields = fluid.response(nodes, 1 - depth, WarpMinres())
-        velocity = Velocity(fluid, nodes, fields)
-        np.testing.assert_allclose(
-            velocity.flux / (1 - depth), tensors[i, :, Z], rtol=1e-6, atol=1e-11
-        )
-        paths = traces(velocity, 1 - depth)
+        paths, wall = streamlines(result, i, lift=lift)
         arrays[f"paths_{i}"] = paths
         arrays[f"nodes_{i}"] = wall
         peak = max(peak, float(paths[:, :, 3].max()))
