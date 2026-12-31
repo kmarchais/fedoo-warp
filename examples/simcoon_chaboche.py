@@ -1,5 +1,6 @@
 """Reverse the shear direction on a Hex8 cube with Chaboche hardening."""
 
+import argparse
 import logging
 
 import fedoo as fd
@@ -39,11 +40,21 @@ def reversal(law: fd.constitutivelaw.Simcoon, nodes: int = 5) -> fd.problem.NonL
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    law = fd.constitutivelaw.Simcoon("EPCHA", PROPS, tangent_mode=2, umat=sw.umat)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--max-equivalent-increment", type=float, help="Local deviatoric strain limit"
+    )
+    parser.add_argument("--steps-per-leg", type=int, default=1)
+    args = parser.parse_args()
+    if args.steps_per_leg <= 0:
+        parser.error("steps per leg must be positive")
+    limit = args.max_equivalent_increment
+    update = sw.umat if limit is None else sw.SubsteppedChaboche(limit)
+    law = fd.constitutivelaw.Simcoon("EPCHA", PROPS, tangent_mode=2, umat=update)
     problem = reversal(law)
     problem.set_nr_criterion("Force")
     problem.nlsolve(
-        dt=0.25,
+        dt=0.25 / args.steps_per_leg,
         tmax=1.0,
         tol_nr=1e-8,
         max_subiter=30,

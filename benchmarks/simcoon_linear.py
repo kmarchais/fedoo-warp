@@ -34,11 +34,18 @@ def solve(name: str, cells: int, mode: str) -> tuple[float, list[np.ndarray]]:
         if name == "EPCHA"
         else cube(law, cells + 1)
     )
+    return time_solve(problem, resident=resident)
+
+
+def time_solve(
+    problem: fd.problem.NonLinear, *, resident: bool, steps: int = 4
+) -> tuple[float, list[np.ndarray]]:
+    """Include the final field downloads and check that all loads were applied."""
     problem.set_nr_criterion("Force")
     wp.synchronize()
     start = perf_counter()
     problem.nlsolve(
-        dt=0.25,
+        dt=1.0 / steps,
         tmax=1.0,
         tol_nr=1e-8,
         max_subiter=30,

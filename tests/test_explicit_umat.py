@@ -22,24 +22,28 @@ from examples.simcoon_linear import MATERIALS
     reason="requires both Fedoo hooks and CUDA",
 )
 @pytest.mark.parametrize(
-    ("model", "name", "props"),
+    ("model", "name", "props", "limit"),
     [
-        (reversal, "EPCHA", PROPS),
-        (plate, "EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0]),
-        (cube, "EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 0.5]),
-        *((cube, name, props) for name, props in MATERIALS.items()),
+        (reversal, "EPCHA", PROPS, None),
+        (reversal, "EPCHA", PROPS, 0.002),
+        (plate, "EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0], None),
+        (cube, "EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 0.5], None),
+        *((cube, name, props, None) for name, props in MATERIALS.items()),
     ],
 )
 def test_explicit_umat_history(
     model: Callable[[fd.constitutivelaw.Simcoon], fd.problem.NonLinear],
     name: str,
     props: list[float],
+    limit: float | None,
 ) -> None:
     def run(*, resident: bool, batch: bool) -> list[tuple[np.ndarray, ...]]:
         fd.Assembly.delete_memory()
-        law = fd.constitutivelaw.Simcoon(
-            name, props, tangent_mode=2, umat=sw.umat if batch else None
-        )
+        update = sw.umat if batch else None
+        if limit is not None:
+            # Compare the same substeps under CPU and resident Newton.
+            update = sw.SubsteppedChaboche(limit)
+        law = fd.constitutivelaw.Simcoon(name, props, tangent_mode=2, umat=update)
         problem = model(law)
         problem.set_nr_criterion("Force")
         frames = []
@@ -74,7 +78,7 @@ def test_explicit_umat_history(
         assert reference[-1][2][1].max() > 0
     elif name != "ELISO":
         assert reference[-1][3][3].max() > 0
-    for resident in (False, True) if name == "EPCHA" else (True,):
+    for resident in (False, True) if name == "EPCHA" and limit is None else (True,):
         for actual, expected in zip(
             run(resident=resident, batch=True), reference, strict=True
         ):

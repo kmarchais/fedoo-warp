@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 from fedoo.core.newton import force_error, solve_equilibrium
 from fedoo.lib_elements.operators import reference_rule
+from simcoon_warp import chaboche as chaboche_law
 from simcoon_warp.chaboche import VoigtVector, epcha_point, load_voigt
 from simcoon_warp.hyperelastic import (
     hencky_log_strain,
@@ -31,6 +32,7 @@ from .solid_cg import SparseSolidCG, StructuredSolidCG, structured_hex8_colors
 from .solid_grid import grid_side, solid_bpx
 
 _ROOT_HARDENING_EXPONENT = 0.5
+_SUBSTEPPED_EPCHA_SIZE = 11
 Float64: Any = wp.float64
 Vector3D: Any = wp.vec3d
 Tensor3D: Any = wp.mat33d
@@ -845,10 +847,15 @@ def solid_kernel(integrate: Any) -> wp.Kernel:
 
 @lru_cache(maxsize=32)
 def _plastic_kernel(
-    law: str, point_function: wp.Function | None, pass_props: bool
+    law: str,
+    point_function: wp.Function | None,
+    pass_props: bool,
+    *,
+    substep: bool = False,
 ) -> wp.Kernel:
     """Specialize one strain, history and internal force kernel per plastic law."""
     chaboche = law == "EPCHA"
+    chaboche_update = chaboche_law.substepped_point if substep else epcha_point
     update: Any = point_function if point_function is not None else epicp_3d_point
     compile_point = wp.func(module="unique")
 
@@ -866,7 +873,7 @@ def _plastic_kernel(
         strain: ScalarField,
     ):
         if wp.static(chaboche):
-            ok, stress, tangent, energy = epcha_point(
+            ok, stress, tangent, energy = chaboche_update(
                 props,
                 previous,
                 current - previous,
@@ -1567,7 +1574,11 @@ class WarpSolidEngine:
             evaluate = _neohc_kernel()
         elif self.law_name in {"EPCHA", "EPICP"}:
             evaluate = _plastic_kernel(
-                self.law_name, self.epicp_point, self.epicp_pass_props
+                self.law_name,
+                self.epicp_point,
+                self.epicp_pass_props,
+                substep=self.law_name == "EPCHA"
+                and len(self.props) == _SUBSTEPPED_EPCHA_SIZE,
             )
         else:
             raise ValueError(self.law_name)

@@ -57,6 +57,18 @@ law = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2, umat=sw.umat)
 
 With `wp_newton`, the solver recognizes this function and uses the matching EPICP point update on the device. Run `uv run --no-project python -m examples.simcoon_linear` from the plugin checkout to try the same interface in 3D for `ELISO`, `ZENER_closed` and `PRONK_closed`. Use `uv run --no-project python -m examples.simcoon_chaboche` for 3D shear reversal with `EPCHA`. The material batch returns the full tangent. The resident solver uses its symmetric part for conjugate gradients. For a CPU reference, omit both `umat` and `increment_solver`.
 
+### Chaboche substeps
+
+```python
+update = sw.SubsteppedChaboche(max_equivalent_increment=0.004)
+law = fd.constitutivelaw.Simcoon("EPCHA", props, tangent_mode=2, umat=update)
+```
+
+Each Gauss point splits the local strain increment according to its equivalent deviatoric strain. The solver accumulates work along that straight path and uses the derivative of the complete update. It rejects trials that need more than 128 substeps.
+
+Keep every change of load direction in the global schedule. Substeps can improve dissipation estimates, but only a global step restores equilibrium at an intermediate load. Check both resolutions against the quantity you need. Use `sw.umat` for one material update per trial.
+
+
 ## Load stages and precision
 
 Use the same solver name and options for each stage. Fedoo checks the trial force and constraints before accepting the fields. With the new lifecycle hook, Warp advances its history after Fedoo publishes those fields. Reset before switching solvers.

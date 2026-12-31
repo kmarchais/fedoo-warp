@@ -173,3 +173,14 @@ def test_explicit_chaboche_requires_solid_history() -> None:
         _extract_plane_material(law)
     law.n_statev = 8
     assert _extract_solid_material(law, nlgeom=False) is None
+
+
+def test_substeps_require_chaboche() -> None:
+    update = sw.SubsteppedChaboche(0.002)
+    law = Simcoon("EPCHA", CHABOCHE, tangent_mode=2, umat=update)
+    material = _extract_solid_material(law, nlgeom=False)
+    assert material is not None
+    np.testing.assert_array_equal(material[1], [*CHABOCHE, 0.002])
+    other = Simcoon("EPICP", list(_PROPS), tangent_mode=2, umat=update)
+    with pytest.raises(UnsupportedModelError, match="Custom UMAT"):
+        _extract_solid_material(other, nlgeom=False)

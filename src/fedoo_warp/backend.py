@@ -181,7 +181,10 @@ def _check_simcoon_batch(law: MechanicalUMAT, *, solid: bool) -> None:
         # Earlier plugins exposed linear batches separately from EPICP.
         solids = getattr(adapter, "SOLID_LAWS", getattr(adapter, "LINEAR_LAWS", ()))
         compatible = name == "EPICP" or (solid and name in solids)
-        if compatible and law.umat is adapter.umat:
+        substepped = name == "EPCHA" and type(law.umat) is getattr(
+            adapter, "SubsteppedChaboche", None
+        )
+        if compatible and (law.umat is adapter.umat or substepped):
             check_simcoon_material(
                 law,
                 allow_custom_umat=True,
@@ -190,6 +193,19 @@ def _check_simcoon_batch(law: MechanicalUMAT, *, solid: bool) -> None:
             )
             return
     check_simcoon_material(law)
+
+
+def _chaboche_properties(law: Any, props: np.ndarray) -> tuple[str, np.ndarray] | None:
+    """Pack the optional local limit separately from Simcoon's ten properties."""
+    if len(props) != 10 or props[2] != 0.0 or props[3] <= 0 or law.n_statev != 33:
+        return None
+    provider = getattr(law, "umat", None)
+    if provider is not None:
+        from simcoon_warp import adapter
+
+        if provider is not adapter.umat:
+            return "EPCHA", np.append(props, provider.max_equivalent_increment)
+    return "EPCHA", props.copy()
 
 
 def _material_properties(
@@ -286,9 +302,7 @@ def _material_properties(
             return None
         return name, props.copy()
     if name == "EPCHA":
-        if len(props) != 10 or props[2] != 0.0 or props[3] <= 0 or law.n_statev != 33:
-            return None
-        return "EPCHA", props.copy()
+        return _chaboche_properties(law, props)
     if name in {"ZENER_closed", "PRONK_closed"}:
         if len(props) < 7 or props[2] != 0.0:
             return None

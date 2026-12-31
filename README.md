@@ -104,6 +104,7 @@ After the [nonlinear setup](#nonlinear-static-problems), run the [J2 plate and c
 ```sh
 uv run --no-project python -m examples.simcoon_j2
 uv run --no-project python -m examples.simcoon_chaboche
+uv run --no-project python -m examples.simcoon_chaboche --steps-per-leg 2 --max-equivalent-increment 0.004
 uv run --no-project python -m examples.simcoon_linear
 ```
 
@@ -120,7 +121,7 @@ material = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2, umat=sw.um
 
 For 3D solids the explicit batch supports `EPICP`, `EPCHA`, `ELISO`, `ZENER_closed` and `PRONK_closed` with homogeneous properties, zero thermal expansion and `tangent_mode=2`. Plane strain supports the explicit batch for linear-hardening `EPICP` only. Install both plugins from matching revisions.
 
-For `EPCHA`, the batch returns the full derivative of the cutting-plane update. The GPU solver uses its symmetric part for conjugate gradients.
+For `EPCHA`, the batch returns the full derivative of the cutting-plane update. The GPU solver uses its symmetric part for conjugate gradients. For [local material substeps](docs/solvers.md#chaboche-substeps), pass `umat=sw.SubsteppedChaboche(0.004)`.
 
 [Compare the solvers](benchmarks/simcoon_linear.py) on a cube with 24 elements per edge. Each run includes four increments and the final displacement, stress, state, work and reaction fields. Meshing and kernel warm-up are excluded. Add `--include-batch` to time the CPU solver with just the Warp material batch.
 
@@ -129,7 +130,13 @@ uv run --no-project python -m benchmarks.simcoon_linear --cells 24
 uv run --no-project python -m benchmarks.simcoon_linear --material EPCHA --cells 24
 ```
 
-Use the exact `sw.umat` function. The [Simcoon integration branch](https://github.com/kmarchais/simcoon/tree/feat/warp-tryout) also exposes it as `sim.get_umat("wp_umat")`. For a custom return map, pass a matching batch and point function together as `umat`.
+[Compare local and global refinement](benchmarks/chaboche_substeps.py) on the shear reversal. Each reported error is the largest final absolute difference divided by the peak magnitude of that field in a 128-increment solve on the same mesh. The 64-increment result shows how much the reference still changes.
+
+```sh
+uv run --no-project python -m benchmarks.chaboche_substeps --cells 16 --repeats 4
+```
+
+For the default batch, pass `sw.umat` directly. The [Simcoon integration branch](https://github.com/kmarchais/simcoon/tree/feat/warp-tryout) also exposes it as `sim.get_umat("wp_umat")`. For a custom return map, pass a matching batch and point function together as `umat`.
 
 | Problem | Pair | Warp point signature |
 | --- | --- | --- |
