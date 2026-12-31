@@ -92,6 +92,33 @@ def chaboche(output: Path) -> None:
     )
 
 
+def shape(output: Path) -> None:
+    """Save only accepted, unloaded geometries and their measured reactions."""
+    from examples.resident_shape import optimize
+
+    history: list[tuple[np.ndarray, float]] = []
+    mesh = optimize(12, 3, 7, history=history)
+    nodes = np.stack([xyz for xyz, _ in history])
+    force = np.array([reaction for _, reaction in history])
+    np.testing.assert_array_less(0.0, np.diff(force))
+    np.testing.assert_array_equal(nodes[-1], mesh.nodes)
+    fixed = (np.isclose(nodes[0], 0) | np.isclose(nodes[0], 1)).any(axis=1)
+    np.testing.assert_array_equal(np.diff(nodes[:, fixed], axis=0), 0.0)
+    # Interpolate coordinates for playback only. Each integer is one verified design.
+    intervals = 14
+    np.savez(
+        output,
+        nodes=nodes,
+        cells=mesh.elements,
+        force=force,
+        palette=PALETTE[2:],
+        cap=np.linalg.norm(nodes - nodes[0], axis=2).max(),
+        frames=1 + intervals * (len(nodes) - 1),
+        intervals=intervals,
+        fps=20,
+    )
+
+
 def gradient(output: Path) -> None:
     """Sample the fixed-mass path from uniform density to the optimum."""
     from examples.graded_gyroid import Gyroid, optimize
@@ -141,7 +168,9 @@ def topology(output: Path) -> None:
 
 def record(case: str, output: Path) -> None:
     """Run the same load path, quadrature and material as the example."""
-    if case == "gradient":
+    if case == "shape":
+        shape(output)
+    elif case == "gradient":
         gradient(output)
     elif case == "chaboche":
         chaboche(output)

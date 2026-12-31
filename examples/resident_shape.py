@@ -144,15 +144,20 @@ def improve(
     raise RuntimeError(msg)
 
 
-def optimize(
+def optimize(  # ruff: ignore[too-many-parameters] - Optional history keeps existing calls and VTU output intact.
     n: int,
     order: int,
     iterations: int,
     output: Path | None = None,
     *,
     law: str = "EPICP",
+    history: list[tuple[np.ndarray, float]] | None = None,
 ) -> fd.Mesh:
-    """Optimize one graded cell at constant volume and fixed exterior planes."""
+    """Optimize one graded cell at constant volume and fixed exterior planes.
+
+    If requested, save the unloaded nodes and final reaction of the initial
+    mesh and every accepted design. Rejected line search trials are excluded.
+    """
     fd.ModelingSpace("3D")
     grid = meshers.generate(
         surface,
@@ -167,6 +172,8 @@ def optimize(
     original = np.linalg.det(edges(mesh.nodes, cells))
     force, gradient = response(mesh, law)
     LOGGER.info("%d Tet4, %d modes, initial %.9g N", len(cells), 3 * order**3, force)
+    if history is not None:
+        history.append((mesh.nodes.copy(), force))
     for index in range(iterations):
         direction = Direction(mesh, gradient, order)
         if index == 0:
@@ -176,6 +183,8 @@ def optimize(
         np.testing.assert_allclose(
             abs(current).sum(), abs(original).sum(), rtol=1.0e-12, atol=0.0
         )
+        if history is not None:
+            history.append((mesh.nodes.copy(), force))
         LOGGER.info(
             "Update %d, %.9g N, min ratio %.6g",
             index + 1,

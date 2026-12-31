@@ -261,6 +261,73 @@ def gradient(frame: Image.Image, step: int, data: dict[str, np.ndarray]) -> Imag
     return out
 
 
+def shape(
+    frame: Image.Image, folder: Path, step: int, data: dict[str, np.ndarray]
+) -> Image.Image:
+    """Compare actual sections and update the force only on accepted designs."""
+    out = Image.new("RGB", (1536, 864), BACKGROUND)
+    out.paste(frame, (0, 0))
+    draw = ImageDraw.Draw(out)
+    words = TEXT["shape"]
+    force = data["force"]
+    design, offset = divmod(step, int(data["intervals"]))
+    draw.text((40, 45), words["title"], INK, font(34, bold=True), anchor="lm")
+    draw.text((821, 45), words["mesh"], MUTED, font(23), anchor="rm")
+    draw.text((40, 787), words["field"], INK, font(24, bold=True), anchor="lm")
+    bar(draw, 40, 817, data["palette"], 460)
+    draw.text(
+        (517, 825),
+        f"0 - {1000 * float(data['cap']):.1f} μm",
+        INK,
+        font(23),
+        anchor="lm",
+    )
+    draw.text((918, 52), words["model"], INK, font(36, bold=True), anchor="lm")
+    draw.text((918, 100), words["meta"], MUTED, font(24), anchor="lm")
+
+    with np.load(folder / "sections.npz") as cuts:
+        # Draw at double resolution so short triangle edges join cleanly.
+        panel = Image.new("RGB", (680, 680), BACKGROUND)
+        lines = ImageDraw.Draw(panel)
+        for index, color in [(0, COLORS[1]), (step, COLORS[0])]:
+            segments = cuts[str(index)] * [668, -668] + [6, 674]
+            for segment in segments:
+                lines.line(segment.ravel().tolist(), color, 6)
+        height = float(cuts["height"])
+    out.paste(panel.resize((340, 340), Image.Resampling.LANCZOS), (915, 153))
+    draw.text((1285, 218), words["section"], INK, font(26, bold=True), anchor="lm")
+    draw.text((1285, 260), f"z = {height:g} mm", MUTED, font(24), anchor="lm")
+    for row, label, color in [(350, "start", COLORS[1]), (395, "now", COLORS[0])]:
+        draw.line((1285, row, 1318, row), color, 5)
+        draw.text((1335, row), words[label], color, font(24), anchor="lm")
+
+    draw.text((918, 552), words["force"], INK, font(25, bold=True), anchor="lm")
+    draw.text(
+        (1480, 552),
+        f"{force[design]:.2f} N",
+        COLORS[0],
+        font(32, bold=True),
+        anchor="rm",
+    )
+    for tick in range(36, 43, 2):
+        row = 734 - (tick - 36) * 22
+        draw.line((972, row, 1478, row), GRID, 2)
+        draw.text((956, row), str(tick), MUTED, font(22), anchor="rm")
+    points = [(983 + 69 * i, 734 - 22 * (value - 36)) for i, value in enumerate(force)]
+    for i, (x, _) in enumerate(points):
+        draw.text(
+            (x, 770), str(i), INK if i == design else MUTED, font(22), anchor="mm"
+        )
+    draw.line(points[: design + 1], COLORS[0], 4)
+    for point in points[: design + 1]:
+        draw.circle(point, 6, COLORS[0])
+    draw.circle(points[design], 10, COLORS[0], INK, 2)
+    draw.text((1225, 818), words["axis"], INK, font(23), anchor="mm")
+    if offset:
+        draw.text((825, 825), words["between"], MUTED, font(19), anchor="rm")
+    return out
+
+
 def compose(
     case: str, folder: Path, step: int, data: dict[str, np.ndarray]
 ) -> Image.Image:
@@ -271,6 +338,8 @@ def compose(
         frame = raw.convert("RGB")
     if case == "chaboche":
         return reversal(frame, step, data)
+    if case == "shape":
+        return shape(frame, folder, step, data)
     if case == "gradient":
         return gradient(frame, step, data)
     return caption(case, frame, step, data)
@@ -296,6 +365,7 @@ def encode(case: str, folder: Path) -> None:
                 "palette",
                 "cap",
                 "history",
+                "intervals",
                 "extension",
                 "limits",
             }
@@ -346,6 +416,8 @@ def encode(case: str, folder: Path) -> None:
                 if not step
                 else 1
             )
+            if case == "shape" and step % int(data["intervals"]) == 0:
+                repeats = max(repeats, fps // 2)
             encoder.stdin.write(image.tobytes() * repeats)
             if step == frames - 1:
                 image.thumbnail((720, 850))

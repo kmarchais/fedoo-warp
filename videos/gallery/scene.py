@@ -141,7 +141,7 @@ def strain_material(*, wire: bool) -> bpy.types.Material:
 def paint(
     obj: bpy.types.Object, values: np.ndarray, corners: int, palette: np.ndarray
 ) -> None:
-    """Repeat one cell mean on all corners of its visible faces."""
+    """Assign a value per face or, with corners=1, per vertex of each face."""
     rgb = (
         np.stack(
             [
@@ -202,6 +202,45 @@ def show_step(obj: bpy.types.Object, step: int) -> None:
         obj.hide_render = obj.hide_viewport = frame != step + 1
         obj.keyframe_insert("hide_render", frame=frame)
         obj.keyframe_insert("hide_viewport", frame=frame)
+
+
+def section(triangles: np.ndarray, height: float) -> np.ndarray:
+    """Intersect the displayed surface with a horizontal plane, one segment per face."""
+    start = triangles
+    end = np.roll(start, -1, axis=1)
+    crosses = (start[:, :, 2] < height) != (end[:, :, 2] < height)
+    origin = start[crosses]
+    edge = end[crosses] - origin
+    t = (height - origin[:, 2]) / edge[:, 2]
+    return (origin[:, :2] + t[:, None] * edge[:, :2]).reshape(-1, 2, 2)
+
+
+def shape_sweep(
+    data: np.lib.npyio.NpzFile, rig: bpy.types.Collection, folder: Path
+) -> None:
+    """Keep the camera fixed while the unloaded mesh changes at true scale."""
+    faces, _ = surface(data["cells"])
+    designs = data["nodes"]
+    field = strain_material(wire=False)
+    field.name = "Node motion from initial design"
+    height = 0.85
+    sections = {}
+    palette = data["palette"]
+    cap = float(data["cap"])
+    intervals = int(data["intervals"])
+    for frame in range(int(data["frames"])):
+        step, offset = divmod(frame, intervals)
+        nodes = designs[step].copy()
+        if offset:
+            nodes += (offset / intervals) * (designs[step + 1] - nodes)
+        distance = np.linalg.norm(nodes - designs[0], axis=1)
+        obj = mesh(
+            f"Shape {frame:03}", (nodes - 0.5).tolist(), faces.tolist(), rig, field
+        )
+        paint(obj, distance[faces].ravel() / cap, 1, palette)
+        show_step(obj, frame)
+        sections[str(frame)] = section(nodes[faces], height)
+    np.savez(folder / "sections.npz", height=height, allow_pickle=False, **sections)
 
 
 def density_sweep(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
@@ -265,6 +304,8 @@ def build(case: str, folder: Path, device: str) -> None:
         )
         if case == "topology":
             compare(data, rig)
+        elif case == "shape":
+            shape_sweep(data, rig, folder)
         elif case == "gradient":
             density_sweep(data, rig)
         else:
@@ -291,6 +332,7 @@ def build(case: str, folder: Path, device: str) -> None:
 
     cam.location, cam.data.ortho_scale = {
         "plate": ((0.45, -1.7, 7), 1.57),
+        "shape": ((-3.8, 3.8, 2.2), 2.0),
         "gradient": ((-1.75, 5.5, 2.75), 1.94),
         "gyroid": ((-1.75, 5.5, 1.3), 2.0),
         "chaboche": ((2.6, -5.5, 2.1), 2.05),

@@ -25,8 +25,11 @@ uv run --no-project python -m videos.gallery.make chaboche
 uv pip install meshers==0.4.1
 uv run --no-project python -m videos.gallery.make gyroid
 uv run --no-project python -m videos.gallery.make gradient
+uv run --no-project python -m videos.gallery.make shape
 uv run --no-project python -m videos.gallery.make topology
 ```
+
+For `shape`, keep the section archive with the frames. It contains the plane intersections used to draw the two outlines. The initial mesh and seven accepted designs are in the data archive.
 
 Cycles renders on the CPU by default. Add `--device OPTIX` for a supported NVIDIA GPU. This selects the renderer only. The nonlinear simulations still use CUDA.
 

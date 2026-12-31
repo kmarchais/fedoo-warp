@@ -198,6 +198,63 @@ uv run --no-project python -m examples.fields gyroid gyroid.npz
 
 
 
+## Nonlinear shape optimization
+
+At 0.6% compression, the reaction of a 1 mm gyroid rose from **36.17 to 42.17 N (+16.6%)** at constant solid volume. The walls moved inside the unit cell. Nodes on the six outer planes stayed fixed, and the 12,912 tetrahedra kept the same connectivity.
+
+<video controls muted playsinline preload="none" style="width:100%" aria-label="Gyroid shape updates, cross section and measured compression force" poster="assets/gallery/shape.jpg" src="assets/gallery/shape.mp4"></video>
+
+The 3D view shows the **unloaded geometry** at true scale. Color measures how far each node moved from its initial position. At z = 0.85 mm, orange traces the original walls and teal traces the current walls. Only the geometry interpolates between updates. The graph shows the last accepted force.
+
+After the [Fedoo with Simcoon setup](#fedoo-with-simcoon), run the seven updates on CUDA.
+
+```sh
+uv pip install meshers==0.4.1
+uv run --no-project python -m examples.resident_shape --cells 12 --order 3 --iterations 7
+```
+
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/resident_shape.py) · [Nonlinear adjoint](https://github.com/kmarchais/fedoo-warp/blob/main/examples/resident_adjoint.py) · [Download MP4](assets/gallery/shape.mp4)
+
+??? example "Show the simulation code"
+
+    ```{.python}
+    --8<-- "examples/resident_shape.py"
+    ```
+
+??? example "Check the force and the shape derivative"
+
+    Each design starts from virgin J2 material and undergoes three equal compression increments. Newton uses mixed precision. The FP64 adjoint differentiates the final reaction through all three increments. A centered finite difference checks the first search direction.
+
+    The two endpoint reactions agreed with a separate Fedoo and Simcoon CPU solve to within 1.6 × 10⁻¹² relative error. The smallest element volume ratio reached 0.60003 after seven updates. An eighth search found no improving step within the quality limits. This result applies to this discretization and loading path.
+
+    To compare the two endpoint reactions with Fedoo’s direct CPU solver and the Simcoon C++ law, run this from the same checkout.
+
+    ```python
+    import fedoo as fd
+
+    from examples.gyroid_shape import DEPTHS, STRENGTH
+    from examples.nonlinear_adjoint import reference
+    from examples.resident_shape import optimize
+
+    history = []
+    mesh = optimize(12, 3, 7, history=history)
+    for nodes, reaction in (history[0], history[-1]):
+        design = fd.Mesh(nodes, mesh.elements, "tet4")
+        cpu = reference(design, DEPTHS, STRENGTH)[-1]
+        print(reaction, cpu, abs(reaction / cpu - 1))
+    ```
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) for Blender, Pillow and FFmpeg.
+
+    ```sh
+    uv pip install meshers==0.4.1
+    uv run --no-project python -m videos.gallery.make shape
+    ```
+
+    [Recording script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/record.py) · [Blender scene](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/scene.py) · [Plots and encoding](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/compose.py)
+
 ## Differentiable gyroid
 
 How much stiffness can the same mass provide? Moving material toward the thinner upper layer raises axial stiffness from **2,915 to 3,166 N/mm (+8.6%)**. The mesh stays fixed. The colors show relative density, with a volume-weighted mean of 65%.
