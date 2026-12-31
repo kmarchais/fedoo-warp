@@ -9,6 +9,8 @@ import fedoo as fd
 import pytest
 import warp as wp
 
+from benchmarks.upstream import upstream
+
 
 def test_installed_solvers() -> None:
     points = distribution("fedoo-warp").entry_points
@@ -96,3 +98,30 @@ assert "fedoo_warp.solid_kernels" not in sys.modules
         ],
         check=True,
     )
+
+
+@pytest.mark.skipif(
+    not hasattr(fd.Problem, "constraints") or not wp.is_cuda_available(),
+    reason="requires the Fedoo plugin lifecycle and CUDA",
+)
+def test_named_stages_validate_material() -> None:
+    problem, assembly = upstream(9)
+
+    def advance(start: float) -> None:
+        problem.nlsolve(
+            t0=start,
+            dt=0.2,
+            tmax=start + 1.0,
+            tol_nr=1e-8,
+            max_subiter=30,
+            update_dt=False,
+            increment_solver="wp_newton",
+        )
+
+    advance(0.0)
+    resident = problem.assembly
+    advance(1.0)
+    assert problem.assembly is resident
+    assembly.weakform.constitutivelaw.props[3, 0] += 1
+    with pytest.raises(RuntimeError, match="Reset"):
+        advance(2.0)

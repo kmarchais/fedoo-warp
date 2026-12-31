@@ -10,6 +10,17 @@
 
 The [gyroid example](gyroid.md) calls specialized periodic solvers directly. Selecting `wp_newton` on an arbitrary Fedoo problem does not enable the design search or the Stokes model.
 
+## Multiple loads on a fixed matrix
+
+With a Fedoo build that supports prepared solvers, enable reuse once before the load loop.
+
+```python
+problem.set_solver("wp_cg", device="cuda:0", rtol=1e-11)
+problem.set_reuse_factorization(True)
+```
+
+Warp uploads the reduced matrix and builds the diagonal preconditioner on the first solve. Fedoo discards both when the matrix or constraint projection changes. After an in-place matrix edit, call `problem.invalidate_factorization()`. Leave reuse off if the matrix changes every time.
+
 ## Plane strain with Simcoon
 
 Use the [pinned environment](gyroid.md#install-the-example) for this script. It includes a Fedoo revision with solver discovery, the released Simcoon wheel and the Warp material kernels. The example uses small-strain J2 plasticity with linear isotropic hardening.
@@ -33,6 +44,12 @@ print(np.max(np.abs(problem.get_disp())))
 ```
 
 For the CPU comparison, build a fresh problem and omit `increment_solver="wp_newton"`. To check trial forces with a CPU material evaluation during the GPU run, pass `increment_solver_options={"verify": "cpu"}`.
+
+## Load stages and precision
+
+Use the same solver name and options for each stage. Fedoo checks the trial force and constraints before accepting the fields. With the new lifecycle hook, Warp advances its history after Fedoo publishes those fields. Reset before switching solvers.
+
+Structured Tri3 uses FP32 corrections with FP64 equilibrium checks. Unstructured Tri3 and solid solves default to FP64. For supported mixed solves, pass `increment_solver_options={"mixed_precision": True}`.
 
 ## Scope
 

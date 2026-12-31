@@ -14,6 +14,10 @@ if TYPE_CHECKING:
     import numpy as np
 
 
+# Older Fedoo releases require the plugin to install and commit its own assembly.
+_HOST_FINALIZES = hasattr(IncrementAssembly, "finalize_accept")
+
+
 class _ResidentAssembly(IncrementAssembly):
     """Expose device forces and history to Fedoo's checked increment solver."""
 
@@ -42,8 +46,18 @@ class _ResidentAssembly(IncrementAssembly):
             key: FieldLoader(load, cache=not (plane and key == "Statev"))
             for key, load in backend.output_fields().items()
         }
-        self.trial.commit(pb)
+        if not _HOST_FINALIZES:
+            self.trial.commit(pb)
         return fields
+
+    @override
+    def finalize_accept(self, pb: Any) -> None:
+        """Promote device history only after Fedoo publishes all fields."""
+        self.trial.commit(pb)
+
+    def validate_reuse(self, problem: Any) -> None:
+        """Check mesh and material dependencies before a new load stage."""
+        self.trial.validate_reuse(problem)
 
     @override
     def rollback(self, pb: Any) -> None:
@@ -73,6 +87,26 @@ def resident_solver(
     Set aggregate_size in mesh units for two-level mixed Tet4 preconditioning.
     Reset the problem before switching back to ordinary CPU assembly.
     """
+    assembly = _build_resident(
+        problem,
+        device=device,
+        fallback=fallback,
+        mixed_precision=mixed_precision,
+        aggregate_size=aggregate_size,
+    )
+    if assembly is not None:
+        problem.change_assembly(assembly, update=False)
+    return assembly
+
+
+def _build_resident(
+    problem: Any,
+    *,
+    device: str,
+    fallback: Literal["raise", "cpu"],
+    mixed_precision: bool,
+    aggregate_size: float | None,
+) -> _ResidentAssembly | None:
     if aggregate_size is not None and (
         not mixed_precision
         or not math.isfinite(aggregate_size)
@@ -91,9 +125,7 @@ def resident_solver(
             msg = "Aggregate preconditioning requires a solid"
             raise ValueError(msg)
         trial.backend.engine.aggregation = (trial.backend.mesh.nodes, aggregate_size)
-    assembly = _ResidentAssembly(trial)
-    problem.change_assembly(assembly, update=False)
-    return assembly
+    return _ResidentAssembly(trial)
 
 
 def newton_solver(  # ruff: ignore[too-many-parameters] - Fedoo forwards named solver options.
@@ -110,7 +142,8 @@ def newton_solver(  # ruff: ignore[too-many-parameters] - Fedoo forwards named s
         msg = "aggregate_size requires device verification"
         raise ValueError(msg)
     if verify == "device":
-        return resident_solver(
+        build = _build_resident if _HOST_FINALIZES else resident_solver
+        return build(
             problem,
             device=device,
             fallback=fallback,
