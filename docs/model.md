@@ -45,7 +45,15 @@ The search requires higher minimum permeability and higher worst retention witho
 - One connected periodic pore network. The code tests lattice connectivity at 96³ and 128³ samples, the fitted interface and the pore mesh.
 - A sampled wall-thickness test with diameter 0.06 L on the 128³ lattice. The filter allows one voxel of radial discrepancy. This does not certify a manufacturing tolerance.
 
-The verification mesh checks geometry and elastic constraints. It does not repeat the nonlinear histories or flow solves. Use [independent remeshing](gyroid.md#check-a-design-on-another-grid) to evaluate those scores again.
+The second solid mesh checks geometry and elastic constraints. Use [independent remeshing](gyroid.md#check-a-design-on-another-grid) to repeat the nonlinear histories and flow solves.
+
+### Stiffness reserve
+
+With `--stiffness-margin 0.05`, each of the five ratios must reach **1.0005** in three calculations. Warp checks linear displacements on both solid grids. For designs that improve the scores, scikit-fem checks quadratic displacements on the freshly fitted search mesh. Each check uses the reference modulus at the same resolution and displacement order. The connected start must pass too.
+
+The optimizer uses the smaller of the linear and quadratic ratios on the search grid for each modulus. It can spend half the remaining logarithmic surplus above the requested floor in a proposed step. The final decision uses recomputed stiffness. If a trial fails, the search tries a smaller move.
+
+The reserve is a design constraint. It does not bound discretization error. Only elastic stiffness uses quadratic displacements. The plasticity and flow calculations keep their original elements and solver tolerances.
 
 ## Derivatives and reuse
 

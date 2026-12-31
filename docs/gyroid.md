@@ -14,11 +14,12 @@ uv run --isolated --no-project --with numpy -m examples.gyroid.compare
 | --- | ---: | ---: | ---: |
 | Reference | 62.0536 | 0.00119363 | 98.33982% |
 | Connected start | 60.8524 | 0.00116420 | 98.34571% |
-| After two updates | 61.0694 | 0.00117714 | 98.36694% |
+| Original search (`step-2`) | 61.0694 | 0.00117714 | 98.36694% |
+| With reserve (`reserve`) | 61.0860 | 0.00117295 | 98.35916% |
 
-These scores use **28 solid and 24 fluid subdivisions per axis**. Compare the last two rows. The reference sets the volume and stiffness limits, but its two separate pore networks disqualify it from the search.
+All four rows use **28 solid and 24 fluid subdivisions per axis**. Compare each update with the connected start. The reference sets the volume and stiffness limits, but its two separate pore networks disqualify it from the search.
 
-The second update passed the linear tetrahedron checks used in the search. It fell short of the required Gyz in the [independent quadratic check](independent.md#stiffness-floor). Treat it as a candidate.
+The original search achieved the highest minimum permeability. Its Gyz fell below the reference in both [quadratic checks](independent.md#stiffness-floor). The [search with a reserve](validation.md#search-with-a-stiffness-reserve) gave up some of that gain to keep all five moduli above their floors.
 
 ## Install the example
 
@@ -45,6 +46,7 @@ The default search uses 24 solid and 16 fluid subdivisions. A second solid mesh 
 
 | Option | Effect |
 | --- | --- |
+| `--stiffness-margin 0.05` | Require an extra 0.05% on each protected modulus and [check quadratic stiffness](#quadratic-verification). |
 | `--steps 0` | Solve only the starting design. |
 | `--output run-2` | Use a new directory. Existing runs are protected. |
 | `--large` | Use 32 solid, 36 verification and 24 fluid subdivisions. |
@@ -55,18 +57,32 @@ The default search uses 24 solid and 16 fluid subdivisions. A second solid mesh 
 
 A preview can miss a marginal improvement. Omit both reuse options when comparing search paths against the original fitting procedure.
 
+## Quadratic verification
+
+Install the optional CPU solver in the example environment. PyPardiso uses MKL. If MKL is unavailable, omit PyPardiso. The solver then uses SciPy SuperLU, which can be much slower.
+
+```sh
+uv pip install scikit-fem==13.1.0 pypardiso==0.4.7
+uv run --no-sync python -m examples.gyroid --stiffness-margin 0.05 --parallel-mesh --reuse-tets --output verified
+uv run --no-sync python -m examples.gyroid.compare verified
+```
+
+The option takes a **percentage**. Use `0` to enforce the original 100% floors with quadratic verification. Omit the option for the original linear search. Verification uses the bundled reference field on both solid grids so that a later check uses the same geometry. The reference solve runs once per search.
+
+Each verified step stores `quadratic_ratios` in the order Ex, Ey, Ez, Gxy, Gxz, Gyz. Ez is recorded but unconstrained. The log shows margins for the five protected moduli. A rejected trial leaves the previous accepted step intact. [Acceptance rules](model.md#stiffness-reserve)
+
 ## Check a design on another grid
 
 ```sh
-uv run --no-sync python -m examples.gyroid.refine --grid 28 24 --candidate gyroid-results/step-1.npz --output check-1
+uv run --no-sync python -m examples.gyroid.refine --grid 28 24 --candidate examples/gyroid/data/reserve.npz --output check-1
 uv run --no-sync python -m examples.gyroid.compare check-1/28-24
 ```
 
-Choose an existing step. The command reads only its spline coefficients and recomputes the reference, starting design and candidate on the requested grid. It does not refit the volume. The reference is the bundled sheet, which can differ slightly from the volume fit used during a search.
+To check your own search, replace the bundled design with a saved step. The command reads only its spline coefficients and recomputes the reference, starting design and candidate on the requested grid. It does not refit the volume. The reference is the bundled sheet, which can differ slightly from the volume fit used during a search.
 
-Open `check-1/summary.csv` for mesh sizes, scores, pore networks, volume, five modulus ratios and volume closure. Check both `geometry_ok` and `limits_ok`. A saved row can document a failed constraint.
+Open `check-1/summary.csv` for mesh sizes, scores, pore networks, volume, five modulus ratios and volume closure. Check both `geometry_ok` and `limits_ok`. The latter tests the volume cap and 100% linear stiffness floors. For a 0.05% reserve, also check that the five modulus ratios reach 1.0005 and [repeat the quadratic comparison](independent.md#verify-a-saved-geometry).
 
-To repeat the [four-grid study](validation.md#mesh-sensitivity) with the bundled designs, run the following command in a fresh output directory.
+To repeat the [four-grid study](validation.md#mesh-sensitivity) with the original three designs, run the following command in a fresh output directory.
 
 ```sh
 uv run --no-sync python -m examples.gyroid.refine

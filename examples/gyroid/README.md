@@ -10,9 +10,7 @@ Compare the saved designs with NumPy, or run the optimization on an NVIDIA GPU. 
 uv run --isolated --no-project --with numpy -m examples.gyroid.compare
 ```
 
-Read the connected start and second update together. The original sheet has two pore networks. It supplies the stiffness and volume limits but fails the connectivity test.
-
-The second update improves the scores, but misses the Gyz floor with [quadratic displacements](../../docs/independent.md#stiffness-floor). The search uses linear tetrahedra.
+Compare `start` with `reserve` on the same 28/24 grid. The original sheet (`reference`) sets the stiffness and volume limits but has two pore networks. The first search (`step-2`, illustrated above) missed the Gyz floor with [quadratic displacements](../../docs/independent.md#stiffness-floor). The second search checks all five moduli with a 0.05% reserve.
 
 ## With CUDA
 
@@ -27,10 +25,17 @@ uv run --no-sync python -m examples.gyroid.compare gyroid-results
 
 The [driver](__main__.py) saves the starting point and each accepted step. Choose a new `--output` directory for another run. Use `--steps 0` to evaluate only the start.
 
+For [quadratic verification](../../docs/gyroid.md#quadratic-verification), add the optional CPU solver. The example below requires 100.05% of each reference modulus on both linear grids and in a quadratic solve on the search grid. Use `--stiffness-margin 0` for exactly 100%.
+
+```sh
+uv pip install scikit-fem==13.1.0 pypardiso==0.4.7
+uv run --no-sync python -m examples.gyroid --stiffness-margin 0.05 --parallel-mesh --reuse-tets --output verified
+```
+
 The archived scores use a finer mesh than the default search. To [repeat the comparison](../../docs/gyroid.md#check-a-design-on-another-grid) on a saved step, use the same solid and fluid subdivisions for each design.
 
 ```sh
-uv run --no-sync python -m examples.gyroid.refine --grid 28 24 --candidate gyroid-results/step-1.npz --output check-1
+uv run --no-sync python -m examples.gyroid.refine --grid 28 24 --candidate examples/gyroid/data/reserve.npz --output check-1
 uv run --no-sync python -m examples.gyroid.compare check-1/28-24 --csv
 ```
 

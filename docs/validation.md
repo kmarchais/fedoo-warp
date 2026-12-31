@@ -2,9 +2,24 @@
 
 Two checks address different questions. [Independent solvers](independent.md) test the equations on identical meshes. Refinement tests how the results change when the same shapes are meshed more finely.
 
+## Search with a stiffness reserve
+
+The [search with quadratic verification](gyroid.md#quadratic-verification) used the same connected start, 20/20/60 stress weights and volume cap. All five moduli had to reach **100.05%** of their reference values. On both iterations, the first proposed move passed linear screening and failed quadratic verification. A smaller move passed.
+
+Changes from the connected start to the second accepted design follow. Each row compares two geometries at the same resolution.
+
+| Solid / fluid | Weighted stress | Minimum K/L² | Worst retention | Lowest linear margin |
+| --- | ---: | ---: | ---: | ---: |
+| 24 / 16 | +0.332% | +0.794% | +0.01306 percentage points | Gxy +0.1186% |
+| 28 / 24 | +0.384% | +0.752% | +0.01344 percentage points | Gxy +0.1178% |
+
+On the finer grid, the new design kept 68% of the original search's gain in minimum permeability. Its weighted stress was slightly higher (61.0860 versus 61.0694 MPa). Both gains are measured from the connected start. The original search missed the Gyz floor.
+
+At 28/24 the new cell had 129,982 solid and 121,289 fluid tetrahedra, one connected pore network and a solid fraction of 38.9763% against a 38.9896% cap. The sampled wall and periodicity checks passed. [Quadratic margins by direction](independent.md#stiffness-reserve)
+
 ## Mesh sensitivity
 
-The second update improved all three scores relative to the connected start on each of four mesh pairs. **It failed the Gyz floor in both [quadratic checks](independent.md#stiffness-floor).** The linear tetrahedra used for the search gave a small positive margin even at 48 subdivisions.
+In the original search without a reserve, the second update improved all three scores relative to the connected start on each of four mesh pairs. **It failed the Gyz floor in both [quadratic checks](independent.md#stiffness-floor).** The linear tetrahedra used for the search gave a small positive margin even at 48 subdivisions.
 
 ![Stress, permeability and retention for the connected start and the second update at four mesh resolutions](assets/refinement.png)
 
@@ -90,7 +105,7 @@ Halving the mesh spacing reduced the permeability error by a factor of four on t
 
 The [plane-strain example](solvers.md#plane-strain-with-simcoon) produced a maximum normalized displacement difference of 1.63 × 10⁻¹¹ or less between Fedoo's CPU solve and Warp. This compares the entire displacement field.
 
-Recomputing the bundled 28/24 measurements with the [pinned environment](gyroid.md#install-the-example) reproduced volume, stiffness, stress histories and unloaded and loaded permeability tensors within 3.0 × 10⁻¹⁰. Each difference uses the largest absolute discrepancy divided by the largest absolute archived value in the same quantity.
+Recomputing the original three 28/24 measurements with the [pinned environment](gyroid.md#install-the-example) reproduced volume, stiffness, stress histories and unloaded and loaded permeability tensors within 3.0 × 10⁻¹⁰. Each difference uses the largest absolute discrepancy divided by the largest absolute archived value in the same quantity.
 
 Run the checks from that environment on a CUDA machine.
 
