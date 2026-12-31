@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import fedoo as fd
 import numpy as np
 import pytest
+import simcoon_warp as sw
 from fedoo.constitutivelaw.simcoon_umat import Simcoon
 from fedoo.core.increment import UnsupportedModelError
 from fedoo.core.mechanical3d import MechanicalUMAT
@@ -35,6 +36,33 @@ def test_native_options(option: str, value: object, reason: str) -> None:
         _extract_solid_material(law, nlgeom=False)
     with pytest.raises(UnsupportedModelError, match=reason):
         _extract_plane_material(law)
+
+
+def test_explicit_warp_batch_uses_builtin_j2_points() -> None:
+    law = Simcoon("EPICP", list(_PROPS), tangent_mode=2, umat=sw.umat)
+    assert _extract_plane_material(law) == (False, 210000.0, 0.3, 250.0, 1000.0)
+    material = _extract_solid_material(law, nlgeom=False)
+    assert material is not None
+    assert material[0] == "EPICP"
+    np.testing.assert_array_equal(material[1], _PROPS)
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "reason"),
+    [
+        ("tangent_mode", "auto", "tangent_mode"),
+        ("integrator", "cutting_plane", "integrator"),
+        ("ncp", "other", "complementarity"),
+        ("umat_name", "EPCHA", "Custom UMAT"),
+    ],
+)
+def test_explicit_batch_requires_matching_options(
+    option: str, value: object, reason: str
+) -> None:
+    law = Simcoon("EPICP", list(_PROPS), tangent_mode=2, umat=sw.umat)
+    setattr(law, option, value)
+    with pytest.raises(UnsupportedModelError, match=reason):
+        _extract_solid_material(law, nlgeom=False)
 
 
 def test_native_subclasses_and_spatial_elasticity() -> None:

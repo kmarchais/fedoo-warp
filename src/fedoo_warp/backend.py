@@ -172,6 +172,22 @@ def _extract_solid_material(law: Any, nlgeom: Any) -> tuple[str, np.ndarray] | N
     return _material_properties(law, nlgeom, SolidJ2)
 
 
+def _check_simcoon_batch(law: MechanicalUMAT) -> None:
+    """Only the EPICP batch shares its point update with the resident kernels."""
+    if getattr(law, "umat_name", None) == "EPICP" and law.umat is not None:
+        from simcoon_warp.adapter import umat
+
+        if law.umat is umat:
+            check_simcoon_material(
+                law,
+                allow_custom_umat=True,
+                allowed_integrators=(None, "default"),
+                allowed_tangent_modes=(2,),
+            )
+            return
+    check_simcoon_material(law)
+
+
 def _material_properties(
     law: Any, nlgeom: Any, paired_type: type[PlaneJ2 | SolidJ2]
 ) -> tuple[str, np.ndarray] | None:
@@ -209,7 +225,7 @@ def _material_properties(
                 law, MechanicalUMAT
             ):
                 return None
-            check_simcoon_material(law)
+            _check_simcoon_batch(law)
             if name == "J2":
                 return None
         if paired_type is PlaneJ2 and name not in {"ELISO", "EPICP"}:
