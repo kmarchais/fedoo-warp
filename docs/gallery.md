@@ -27,10 +27,13 @@ uv run --no-project python -m videos.gallery.make gyroid
 uv run --no-project python -m videos.gallery.make gradient
 uv run --no-project python -m videos.gallery.make shape
 uv run --no-project python -m videos.gallery.make remesh
+uv run --no-project python -m videos.gallery.make pores
 uv run --no-project python -m videos.gallery.make topology
 ```
 
 For `shape` and `remesh`, keep the section archive with the frames. It contains the plane intersections used to draw the outlines. The `shape` archive stores eight sets of nodes with shared connectivity. The `remesh` archive stores a separate mesh and level set for each design.
+
+For `pores`, the recording stores each tetrahedral mesh and a slice through the selected passage. Each color identifies one connected region of the full 3D periodic pore grid.
 
 Cycles renders on the CPU by default. Add `--device OPTIX` for a supported NVIDIA GPU. This selects the renderer only. The nonlinear simulations still use CUDA.
 

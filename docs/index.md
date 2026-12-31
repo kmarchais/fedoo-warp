@@ -8,6 +8,7 @@ Use Fedoo to define a simulation in Python. Choose a Warp solver for a supported
 | Watch the load history | [Simulation examples](examples.md) | Video playback |
 | Watch the walls move | [Nonlinear shape optimization](examples.md#nonlinear-shape-optimization) | Video playback |
 | Follow a topology change | [Remeshing a gyroid](examples.md#topology-optimization-with-remeshing) | Video playback |
+| Join two pore networks | [Automatic nucleation](examples.md#automatic-nucleation-with-connected-porosity) | Video playback |
 | Watch a stiffness gradient | [Fixed-mass gyroid](examples.md#differentiable-gyroid) | Video playback |
 | Make a video | [Rendering scripts](gallery.md) | FFmpeg, Blender for 3D |
 | Inspect four measured designs | [Compare results](gyroid.md#compare-saved-designs) | NumPy |

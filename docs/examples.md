@@ -321,6 +321,55 @@ uv run --no-project python -m examples.periodic_topology --cells 16 --iterations
 
     [Recording script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/record.py) · [Blender scene](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/scene.py) · [Plots and encoding](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/compose.py)
 
+## Automatic nucleation with connected porosity
+
+The optimizer opens a passage between the gyroid’s two pore networks. Four wall updates recover **57% of the lost compressive stress** on the design mesh. The passage stays open through all four updates.
+
+<video controls muted playsinline preload="none" style="width:100%" aria-label="Two pore networks join at a new opening in a periodic gyroid. The plot tracks weighted compressive stress through four wall updates." poster="assets/gallery/pores.jpg" src="assets/gallery/pores.mp4"></video>
+
+The circle marks the same spot in each horizontal slice. Dark blue is solid. Orange and teal identify separate pores in 3D. A single color means the pores connect across the periodic cell.
+
+| Weighted stress at 0.6% compression | Original | Passage opened | Final |
+| --- | ---: | ---: | ---: |
+| Design, 16 subdivisions per axis | 63.52 MPa | 61.66 MPa | 62.72 MPa |
+| Verification, 24 subdivisions per axis | 62.32 MPa | 60.21 MPa | 61.34 MPa |
+
+The finer mesh gives **53% recovery**. The final stress is 1.6% below the disconnected original. The solid volume stays within budget and all five protected elastic moduli meet their original values.
+
+After the [Fedoo with Simcoon setup](#fedoo-with-simcoon), run the search and finer check together.
+
+```sh
+uv pip install meshers==0.4.1
+uv run --no-project python -m examples.pore_nucleation
+```
+
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/pore_nucleation.py) · [Download MP4](assets/gallery/pores.mp4) · [Video setup](gallery.md)
+
+??? example "Show the simulation code"
+
+    ```{.python}
+    --8<-- "examples/pore_nucleation.py"
+    ```
+
+??? example "Selection and checks"
+
+    The search ranks potential opening sites on the wall using the constrained adjoint direction. It tries up to five sites with a fixed opening profile and keeps the first feasible one. Here it selected (0, 0, 0.75) mm, on a periodic edge. The solid’s periodic Euler characteristic changed from −8 to −9.
+
+    Each trial gets a new tetrahedral mesh. The pore space must form one network spanning x, y and z on both 96³ and 128³ grids and pass a periodic interface check on the mesh. The 0.06 mm wall screen is sampled. Connectivity alone gives no permeability estimate.
+
+    Three independent periodic FP64 J2 solves compress the cell along x, y and z with zero transverse average strains. The score weights the final compressive stresses by 20%, 20% and 60%. Each mesh resolution uses its own original gyroid for the volume cap and the floors on Ex, Ey, Gxy, Gxz and Gyz.
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) for Blender, Pillow and FFmpeg.
+
+    ```sh
+    uv pip install meshers==0.4.1
+    uv run --no-project python -m videos.gallery.make pores
+    ```
+
+    [Recording script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/record.py) · [Blender scene](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/scene.py) · [Plots and encoding](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/compose.py)
+
 ## Differentiable gyroid
 
 How much stiffness can the same mass provide? Moving material toward the thinner upper layer raises axial stiffness from **2,915 to 3,166 N/mm (+8.6%)**. The mesh stays fixed. The colors show relative density, with a volume-weighted mean of 65%.

@@ -265,7 +265,7 @@ def remesh(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection, folder: Path) 
     intervals = int(data["intervals"])
     height = 0.125
     sections = {}
-    for step in range(len(data["force"])):
+    for step in range(int(data["frames"]) // intervals):
         xyz = data[f"nodes_{step}"]
         cells = data[f"cells_{step}"]
         faces, _ = surface(cells)
@@ -279,12 +279,15 @@ def remesh(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection, folder: Path) 
             fraction = (frame - 1) / (int(data["frames"]) - 1)
             obj.rotation_euler.z = math.radians(24 * math.cos(math.pi * fraction))
             obj.keyframe_insert("rotation_euler", frame=frame)
+        if "slices" in data:
+            continue
         # Reorder axes to intersect y = 0.125 and retain the x-z coordinates.
         points = xyz[:, [0, 2, 1]]
         sides = cells[:, [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]]
         sections[f"edges_{step}"] = section(points[sides.reshape(-1, 3)], height)
         sections[str(step)] = section(points[faces], height)
-    np.savez(folder / "sections.npz", height=height, allow_pickle=False, **sections)
+    if sections:
+        np.savez(folder / "sections.npz", height=height, allow_pickle=False, **sections)
 
 
 def compare(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
@@ -332,7 +335,7 @@ def build(case: str, folder: Path, device: str) -> None:
         )
         if case == "topology":
             compare(data, rig)
-        elif case == "remesh":
+        elif case in {"remesh", "pores"}:
             remesh(data, rig, folder)
         elif case == "shape":
             shape_sweep(data, rig, folder)
@@ -362,6 +365,7 @@ def build(case: str, folder: Path, device: str) -> None:
 
     cam.location, cam.data.ortho_scale = {
         "plate": ((0.45, -1.7, 7), 1.57),
+        "pores": ((-4.0, -5.5, 3.2), 2.0),
         "remesh": ((-4.0, -5.5, 3.2), 2.0),
         "shape": ((-3.8, 3.8, 2.2), 2.0),
         "gradient": ((-1.75, 5.5, 2.75), 1.94),

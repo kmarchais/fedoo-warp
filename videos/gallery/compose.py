@@ -301,35 +301,36 @@ def shape(
         draw.line((1285, row, 1318, row), color, 5)
         draw.text((1335, row), words[label], color, font(24), anchor="lm")
 
-    reaction_plot(draw, force, design, "shape")
+    response_plot(draw, force, design, "shape")
     if offset:
         draw.text((825, 825), words["between"], MUTED, font(19), anchor="rm")
     return out
 
 
-def reaction_plot(
-    draw: ImageDraw.ImageDraw, force: np.ndarray, design: int, case: str
+def response_plot(
+    draw: ImageDraw.ImageDraw, values: np.ndarray, design: int, case: str
 ) -> None:
-    """Plot only measured reactions, holding the last value between designs."""
+    """Plot only measured responses, holding the last value between designs."""
     words = TEXT[case]
+    unit = "MPa" if case == "pores" else "N"
     draw.text((918, 552), words["force"], INK, font(25, bold=True), anchor="lm")
     draw.text(
         (1480, 552),
-        f"{force[design]:.2f} N",
+        f"{values[design]:.2f} {unit}",
         COLORS[0],
         font(32, bold=True),
         anchor="rm",
     )
-    low = int(force[0])
-    spacing = max(1, round((force[-1] - low) / 3))
+    low = int(min(values))
+    spacing = max(1, int(np.ceil((max(values) - low) / 3)))
     scale = 132 / (3 * spacing)
     for tick in range(low, low + 4 * spacing, spacing):
         row = 734 - (tick - low) * scale
         draw.line((972, row, 1478, row), GRID, 2)
         draw.text((956, row), str(tick), MUTED, font(22), anchor="rm")
     points = [
-        (983 + 483 * i / (len(force) - 1), 734 - scale * (value - low))
-        for i, value in enumerate(force)
+        (983 + 483 * i / (len(values) - 1), 734 - scale * (value - low))
+        for i, value in enumerate(values)
     ]
     for i, (x, _) in enumerate(points):
         draw.text(
@@ -342,16 +343,15 @@ def reaction_plot(
     draw.text((1225, 818), words["axis"], INK, font(23), anchor="mm")
 
 
-def remesh(
-    frame: Image.Image, folder: Path, step: int, data: dict[str, np.ndarray]
+def gyroid_panel(
+    frame: Image.Image, case: str, design: int, data: dict[str, np.ndarray]
 ) -> Image.Image:
-    """Compare the current Tet4 section with the initial outline."""
+    """Label the mesh and solid fraction of the displayed design."""
     out = Image.new("RGB", (1536, 864), BACKGROUND)
     out.paste(frame, (0, 0))
     draw = ImageDraw.Draw(out)
-    words = TEXT["remesh"]
-    design = step // int(data["intervals"])
-    count, volume, characteristic = data["metrics"][design]
+    words = TEXT[case]
+    count, volume, _ = data["metrics"][design]
     draw.text((40, 46), words["title"], INK, font(34, bold=True), anchor="lm")
     draw.text(
         (822, 46), f"{int(count):,} Tet4", COLORS[0], font(26, bold=True), anchor="rm"
@@ -361,12 +361,24 @@ def remesh(
         if not design
         else words["bridge"]
         if design == 1
-        else words["refine"]
+        else words["refine"].format(design - 1)
     )
     draw.text((40, 811), stage, INK, font(27, bold=True), anchor="lm")
     draw.text(
         (823, 811), f"{words['solid']}   {volume:.2%}", MUTED, font(24), anchor="rm"
     )
+    return out
+
+
+def remesh(
+    frame: Image.Image, folder: Path, step: int, data: dict[str, np.ndarray]
+) -> Image.Image:
+    """Compare the current Tet4 section with the initial outline."""
+    design = step // int(data["intervals"])
+    out = gyroid_panel(frame, "remesh", design, data)
+    draw = ImageDraw.Draw(out)
+    words = TEXT["remesh"]
+    characteristic = data["metrics"][design, 2]
     draw.text((918, 52), words["model"], INK, font(36, bold=True), anchor="lm")
     draw.text((918, 100), words["meta"], MUTED, font(24), anchor="lm")
     with np.load(folder / "sections.npz") as cuts:
@@ -394,7 +406,42 @@ def remesh(
         font(23),
         anchor="lm",
     )
-    reaction_plot(draw, data["force"], design, "remesh")
+    response_plot(draw, data["force"], design, "remesh")
+    return out
+
+
+def pores(frame: Image.Image, step: int, data: dict[str, np.ndarray]) -> Image.Image:
+    """Compare the same periodic slice before and after the wall opens."""
+    design = step // int(data["intervals"])
+    out = gyroid_panel(frame, "pores", design, data)
+    draw = ImageDraw.Draw(out)
+    words = TEXT["pores"]
+    draw.text(
+        (918, 52),
+        words["joined" if design else "separate"],
+        INK,
+        font(36, bold=True),
+        anchor="lm",
+    )
+    draw.text(
+        (918, 102),
+        f"{words['slice']}   z = {data['center'][2]:g} mm",
+        MUTED,
+        font(24),
+        anchor="lm",
+    )
+    for x, index, label in [(918, 0, "before"), (1224, design, "now")]:
+        section = data["slices"][index, 32:96, 32:96]
+        palette = np.array(
+            [[48, 68, 90], [121, 239, 226], [255, 189, 96]], dtype=np.uint8
+        )
+        tile = Image.fromarray(palette[section]).resize(
+            (256, 256), Image.Resampling.NEAREST
+        )
+        out.paste(tile, (x, 167))
+        draw.circle((x + 130, 293), 50, outline=INK, width=3)
+        draw.text((x + 128, 463), words[label], INK, font(24), anchor="mm")
+    response_plot(draw, data["metrics"][:, 2], design, "pores")
     return out
 
 
@@ -406,14 +453,13 @@ def compose(
         return plot(case, step, data)
     with Image.open(folder / f"frame_{step + 1:05d}.png") as raw:
         frame = raw.convert("RGB")
-    if case == "chaboche":
-        return reversal(frame, step, data)
+    panels = {"chaboche": reversal, "pores": pores, "gradient": gradient}
+    if case in panels:
+        return panels[case](frame, step, data)
     if case == "remesh":
         return remesh(frame, folder, step, data)
     if case == "shape":
         return shape(frame, folder, step, data)
-    if case == "gradient":
-        return gradient(frame, step, data)
     return caption(case, frame, step, data)
 
 
@@ -439,6 +485,8 @@ def encode(case: str, folder: Path) -> None:
                 "history",
                 "intervals",
                 "metrics",
+                "slices",
+                "center",
                 "extension",
                 "limits",
             }
@@ -482,7 +530,7 @@ def encode(case: str, folder: Path) -> None:
             image = compose(case, folder, step, data)
             repeats = (
                 1
-                if case in {"topology", "remesh"}
+                if case in {"topology", "remesh", "pores"}
                 else fps
                 if step == frames - 1
                 else fps // 3

@@ -213,9 +213,64 @@ def topology(output: Path) -> None:
     np.savez(output, frames=85, fps=15, allow_pickle=False, **arrays)
 
 
+def pore_slice(field: np.ndarray, center: np.ndarray) -> tuple[int, np.ndarray]:
+    """Colour a horizontal slice by connected components of the 3D periodic void."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    from examples.periodic_topology import phase_samples
+    from examples.porosity import pore_patches
+
+    size = 128
+    patches, count, seams = pore_patches(phase_samples(field, size) > 0)
+    links = csr_matrix(
+        (np.ones(len(seams)), (seams[:, 0], seams[:, 1])), shape=(count, count)
+    )
+    networks, labels = connected_components(links, directed=False)
+    x, y, z = np.rint(center * size).astype(int)
+    section = np.r_[0, labels + 1][patches[:, :, z]]
+    half = size // 2
+    return networks, np.roll(section, (half - x, half - y), axis=(0, 1)).T[::-1]
+
+
+def save_pores(output: Path) -> None:
+    """Archive each remesh and its pore labels at the chosen opening."""
+    from examples.pore_nucleation import optimize
+
+    fd.ModelingSpace("3D")
+    center, designs = optimize()
+    arrays = {}
+    slices = []
+    metrics = []
+    for index, design in enumerate(designs):
+        sheet = design.sheet
+        count, section = pore_slice(sheet.design, center)
+        np.testing.assert_equal(count, 1 if index else 2)
+        arrays[f"nodes_{index}"] = sheet.mesh.nodes
+        arrays[f"cells_{index}"] = sheet.mesh.elements
+        arrays[f"field_{index}"] = sheet.design
+        slices.append(section)
+        metrics.append((sheet.mesh.n_elements, sheet.volume, design.objective))
+        logging.getLogger(__name__).info("Step %d: %s", index, metrics[-1])
+    intervals = 30
+    np.savez(
+        output,
+        metrics=metrics,
+        slices=slices,
+        center=center,
+        frames=intervals * len(designs),
+        intervals=intervals,
+        fps=18,
+        allow_pickle=False,
+        **arrays,
+    )
+
+
 def record(case: str, output: Path) -> None:
     """Run the same load path, quadrature and material as the example."""
-    if case == "remesh":
+    if case == "pores":
+        save_pores(output)
+    elif case == "remesh":
         remesh(output)
     elif case == "shape":
         shape(output)
