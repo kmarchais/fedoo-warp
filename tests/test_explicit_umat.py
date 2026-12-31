@@ -11,6 +11,7 @@ import warp as wp
 from fedoo.core.increment import IncrementAssembly
 
 from examples.simcoon_j2 import cube, plate
+from examples.simcoon_linear import MATERIALS
 
 
 @pytest.mark.skipif(
@@ -19,15 +20,23 @@ from examples.simcoon_j2 import cube, plate
     or not wp.is_cuda_available(),
     reason="requires both Fedoo hooks and CUDA",
 )
-@pytest.mark.parametrize(("model", "exponent"), [(plate, 1.0), (cube, 0.5)])
+@pytest.mark.parametrize(
+    ("model", "name", "props"),
+    [
+        (plate, "EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0]),
+        (cube, "EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 0.5]),
+        *((cube, name, props) for name, props in MATERIALS.items()),
+    ],
+)
 def test_explicit_umat_history(
-    model: Callable[[fd.constitutivelaw.Simcoon], fd.problem.NonLinear], exponent: float
+    model: Callable[[fd.constitutivelaw.Simcoon], fd.problem.NonLinear],
+    name: str,
+    props: list[float],
 ) -> None:
     def run(*, resident: bool) -> list[tuple[np.ndarray, ...]]:
         fd.Assembly.delete_memory()
-        props = [210000.0, 0.3, 0.0, 250.0, 1000.0, exponent]
         law = fd.constitutivelaw.Simcoon(
-            "EPICP", props, tangent_mode=2, umat=sw.umat if resident else None
+            name, props, tangent_mode=2, umat=sw.umat if resident else None
         )
         problem = model(law)
         problem.set_nr_criterion("Force")
@@ -59,7 +68,10 @@ def test_explicit_umat_history(
 
     reference = run(resident=False)
     assert len(reference) == 4
-    assert reference[-1][2][1].max() > 0
+    if name == "EPICP":
+        assert reference[-1][2][1].max() > 0
+    elif name != "ELISO":
+        assert reference[-1][3][3].max() > 0
     for actual, expected in zip(run(resident=True), reference, strict=True):
         for value, ref in zip(actual, expected, strict=True):
             np.testing.assert_allclose(

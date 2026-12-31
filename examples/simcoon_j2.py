@@ -18,10 +18,10 @@ def plate(law: fd.constitutivelaw.Simcoon) -> fd.problem.NonLinear:
     return problem
 
 
-def cube(law: fd.constitutivelaw.Simcoon) -> fd.problem.NonLinear:
-    """Shear a Hex8 cube with square-root hardening."""
+def cube(law: fd.constitutivelaw.Simcoon, nodes: int = 5) -> fd.problem.NonLinear:
+    """Shear a Hex8 cube with the supplied material."""
     fd.ModelingSpace("3D")
-    mesh = fd.mesh.box_mesh(nx=5, ny=5, nz=5, elm_type="hex8")
+    mesh = fd.mesh.box_mesh(nx=nodes, ny=nodes, nz=nodes, elm_type="hex8")
     weak_form = fd.weakform.StressEquilibrium(law)
     problem = fd.problem.NonLinear(fd.Assembly.create(weak_form, mesh))
     problem.bc.add("Dirichlet", mesh.node_sets["bottom"], "Disp", 0.0)
