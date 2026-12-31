@@ -25,7 +25,7 @@ The [Fedoo integration branch](https://github.com/kmarchais/fedoo/tree/feat/warp
 
 ```sh
 uv venv --python 3.12
-uv pip install "fedoo @ git+https://github.com/kmarchais/fedoo.git@feat/warp-tryout" "simcoon==2.7.1" "simcoon-warp @ git+https://github.com/kmarchais/simcoon-warp.git@main" "fedoo-warp[plasticity] @ git+https://github.com/kmarchais/fedoo-warp.git@feat/plugin-contract"
+uv pip install "fedoo @ git+https://github.com/kmarchais/fedoo.git@feat/warp-tryout" "simcoon==2.7.1" "simcoon-warp @ git+https://github.com/kmarchais/simcoon-warp.git@main" "fedoo-warp[plasticity] @ git+https://github.com/kmarchais/fedoo-warp.git@main"
 ```
 
 Run the next two blocks together in that environment. The first run compiles the kernels. For timing, repeat the calculation on a fresh problem in the same process.
