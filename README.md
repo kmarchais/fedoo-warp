@@ -99,10 +99,11 @@ Fedoo looks up `wp_cg` in the `fedoo.linear_solvers` entry point group and `wp_n
 
 ## Pair a Simcoon batch with a resident point law
 
-After the [nonlinear setup](#nonlinear-static-problems), run the [J2 plate and cube](examples/simcoon_j2.py) or the [elastic and viscoelastic cubes](examples/simcoon_linear.py) from this checkout.
+After the [nonlinear setup](#nonlinear-static-problems), run the [J2 plate and cube](examples/simcoon_j2.py), the [Chaboche shear reversal](examples/simcoon_chaboche.py) or the [elastic and viscoelastic cubes](examples/simcoon_linear.py) from this checkout.
 
 ```sh
 uv run --no-project python -m examples.simcoon_j2
+uv run --no-project python -m examples.simcoon_chaboche
 uv run --no-project python -m examples.simcoon_linear
 ```
 
@@ -117,12 +118,15 @@ material = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2, umat=sw.um
 - With ordinary Fedoo Newton iterations, each batch returns arrays to the CPU.
 - With `increment_solver="wp_newton"`, Fedoo initializes the material through the batch. The solver then uses the matching Warp point update on the GPU. You can omit `umat` to initialize through CPU Simcoon instead. Both routes use the same GPU point update during the solve.
 
-For 3D solids the explicit batch supports `EPICP`, `ELISO`, `ZENER_closed` and `PRONK_closed` with homogeneous properties, zero thermal expansion and `tangent_mode=2`. Plane strain supports the explicit batch for linear-hardening `EPICP` only. Install both plugins from matching revisions.
+For 3D solids the explicit batch supports `EPICP`, `EPCHA`, `ELISO`, `ZENER_closed` and `PRONK_closed` with homogeneous properties, zero thermal expansion and `tangent_mode=2`. Plane strain supports the explicit batch for linear-hardening `EPICP` only. Install both plugins from matching revisions.
+
+For `EPCHA`, the batch returns the full derivative of the cutting-plane update. The GPU solver uses its symmetric part for conjugate gradients.
 
 [Compare the solvers](benchmarks/simcoon_linear.py) on a cube with 24 elements per edge. Each run includes four increments and the final displacement, stress, state, work and reaction fields. Meshing and kernel warm-up are excluded. Add `--include-batch` to time the CPU solver with just the Warp material batch.
 
 ```sh
 uv run --no-project python -m benchmarks.simcoon_linear --cells 24
+uv run --no-project python -m benchmarks.simcoon_linear --material EPCHA --cells 24
 ```
 
 Use the exact `sw.umat` function. The [Simcoon integration branch](https://github.com/kmarchais/simcoon/tree/feat/warp-tryout) also exposes it as `sim.get_umat("wp_umat")`. For a custom return map, pass a matching batch and point function together as `umat`.

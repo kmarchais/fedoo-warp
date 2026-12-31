@@ -55,7 +55,7 @@ import simcoon_warp as sw
 law = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2, umat=sw.umat)
 ```
 
-With `wp_newton`, the solver recognizes this function and uses the matching EPICP point update on the device. Run `uv run --no-project python -m examples.simcoon_linear` from the plugin checkout to try the same interface in 3D for `ELISO`, `ZENER_closed` and `PRONK_closed`. For a CPU reference, omit both `umat` and `increment_solver`.
+With `wp_newton`, the solver recognizes this function and uses the matching EPICP point update on the device. Run `uv run --no-project python -m examples.simcoon_linear` from the plugin checkout to try the same interface in 3D for `ELISO`, `ZENER_closed` and `PRONK_closed`. Use `uv run --no-project python -m examples.simcoon_chaboche` for 3D shear reversal with `EPCHA`. The material batch returns the full tangent. The resident solver uses its symmetric part for conjugate gradients. For a CPU reference, omit both `umat` and `increment_solver`.
 
 ## Load stages and precision
 

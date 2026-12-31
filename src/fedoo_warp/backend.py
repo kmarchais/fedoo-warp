@@ -178,10 +178,9 @@ def _check_simcoon_batch(law: MechanicalUMAT, *, solid: bool) -> None:
         from simcoon_warp import adapter
 
         name = getattr(law, "umat_name", None)
-        # Older installations only implement the EPICP batch.
-        compatible = name == "EPICP" or (
-            solid and name in getattr(adapter, "LINEAR_LAWS", ())
-        )
+        # Earlier plugins exposed linear batches separately from EPICP.
+        solids = getattr(adapter, "SOLID_LAWS", getattr(adapter, "LINEAR_LAWS", ()))
+        compatible = name == "EPICP" or (solid and name in solids)
         if compatible and law.umat is adapter.umat:
             check_simcoon_material(
                 law,
@@ -287,7 +286,7 @@ def _material_properties(
             return None
         return name, props.copy()
     if name == "EPCHA":
-        if len(props) != 10 or props[2] != 0.0:
+        if len(props) != 10 or props[2] != 0.0 or props[3] <= 0 or law.n_statev != 33:
             return None
         return "EPCHA", props.copy()
     if name in {"ZENER_closed", "PRONK_closed"}:

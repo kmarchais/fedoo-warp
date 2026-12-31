@@ -10,6 +10,7 @@ from fedoo.constitutivelaw.simcoon_umat import Simcoon
 from fedoo.core.increment import UnsupportedModelError
 from fedoo.core.mechanical3d import MechanicalUMAT
 
+from examples.simcoon_chaboche import PROPS as CHABOCHE
 from examples.solid_voce import voce_material
 from fedoo_warp.backend import (
     _extract_plane_material,
@@ -53,7 +54,7 @@ def test_explicit_warp_batch_uses_builtin_j2_points() -> None:
         ("tangent_mode", "auto", "tangent_mode"),
         ("integrator", "cutting_plane", "integrator"),
         ("ncp", "other", "complementarity"),
-        ("umat_name", "EPCHA", "Custom UMAT"),
+        ("umat_name", "EPCHA_closed", "Custom UMAT"),
     ],
 )
 def test_explicit_batch_requires_matching_options(
@@ -163,3 +164,12 @@ def test_explicit_elastic_batch_needs_solid_history_outputs() -> None:
     law.umat = np.sum
     with pytest.raises(UnsupportedModelError, match="Custom UMAT"):
         _extract_solid_material(law, nlgeom=False)
+
+
+def test_explicit_chaboche_requires_solid_history() -> None:
+    law = Simcoon("EPCHA", CHABOCHE, tangent_mode=2, umat=sw.umat)
+    assert _extract_solid_material(law, nlgeom=False) is not None
+    with pytest.raises(UnsupportedModelError, match="Custom UMAT"):
+        _extract_plane_material(law)
+    law.n_statev = 8
+    assert _extract_solid_material(law, nlgeom=False) is None

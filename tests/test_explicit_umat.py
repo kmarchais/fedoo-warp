@@ -10,6 +10,7 @@ import simcoon_warp as sw
 import warp as wp
 from fedoo.core.increment import IncrementAssembly
 
+from examples.simcoon_chaboche import PROPS, reversal
 from examples.simcoon_j2 import cube, plate
 from examples.simcoon_linear import MATERIALS
 
@@ -23,6 +24,7 @@ from examples.simcoon_linear import MATERIALS
 @pytest.mark.parametrize(
     ("model", "name", "props"),
     [
+        (reversal, "EPCHA", PROPS),
         (plate, "EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0]),
         (cube, "EPICP", [210000.0, 0.3, 0.0, 250.0, 1000.0, 0.5]),
         *((cube, name, props) for name, props in MATERIALS.items()),
@@ -33,10 +35,10 @@ def test_explicit_umat_history(
     name: str,
     props: list[float],
 ) -> None:
-    def run(*, resident: bool) -> list[tuple[np.ndarray, ...]]:
+    def run(*, resident: bool, batch: bool) -> list[tuple[np.ndarray, ...]]:
         fd.Assembly.delete_memory()
         law = fd.constitutivelaw.Simcoon(
-            name, props, tangent_mode=2, umat=sw.umat if resident else None
+            name, props, tangent_mode=2, umat=sw.umat if batch else None
         )
         problem = model(law)
         problem.set_nr_criterion("Force")
@@ -66,14 +68,17 @@ def test_explicit_umat_history(
         )
         return frames
 
-    reference = run(resident=False)
+    reference = run(resident=False, batch=False)
     assert len(reference) == 4
-    if name == "EPICP":
+    if name in {"EPICP", "EPCHA"}:
         assert reference[-1][2][1].max() > 0
     elif name != "ELISO":
         assert reference[-1][3][3].max() > 0
-    for actual, expected in zip(run(resident=True), reference, strict=True):
-        for value, ref in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(
-                value, ref, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(ref)))
-            )
+    for resident in (False, True) if name == "EPCHA" else (True,):
+        for actual, expected in zip(
+            run(resident=resident, batch=True), reference, strict=True
+        ):
+            for value, ref in zip(actual, expected, strict=True):
+                np.testing.assert_allclose(
+                    value, ref, rtol=0, atol=max(1e-12, 1e-6 * np.max(abs(ref)))
+                )
