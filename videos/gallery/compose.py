@@ -301,6 +301,17 @@ def shape(
         draw.line((1285, row, 1318, row), color, 5)
         draw.text((1335, row), words[label], color, font(24), anchor="lm")
 
+    reaction_plot(draw, force, design, "shape")
+    if offset:
+        draw.text((825, 825), words["between"], MUTED, font(19), anchor="rm")
+    return out
+
+
+def reaction_plot(
+    draw: ImageDraw.ImageDraw, force: np.ndarray, design: int, case: str
+) -> None:
+    """Plot only measured reactions, holding the last value between designs."""
+    words = TEXT[case]
     draw.text((918, 552), words["force"], INK, font(25, bold=True), anchor="lm")
     draw.text(
         (1480, 552),
@@ -309,11 +320,17 @@ def shape(
         font(32, bold=True),
         anchor="rm",
     )
-    for tick in range(36, 43, 2):
-        row = 734 - (tick - 36) * 22
+    low = int(force[0])
+    spacing = max(1, round((force[-1] - low) / 3))
+    scale = 132 / (3 * spacing)
+    for tick in range(low, low + 4 * spacing, spacing):
+        row = 734 - (tick - low) * scale
         draw.line((972, row, 1478, row), GRID, 2)
         draw.text((956, row), str(tick), MUTED, font(22), anchor="rm")
-    points = [(983 + 69 * i, 734 - 22 * (value - 36)) for i, value in enumerate(force)]
+    points = [
+        (983 + 483 * i / (len(force) - 1), 734 - scale * (value - low))
+        for i, value in enumerate(force)
+    ]
     for i, (x, _) in enumerate(points):
         draw.text(
             (x, 770), str(i), INK if i == design else MUTED, font(22), anchor="mm"
@@ -323,8 +340,61 @@ def shape(
         draw.circle(point, 6, COLORS[0])
     draw.circle(points[design], 10, COLORS[0], INK, 2)
     draw.text((1225, 818), words["axis"], INK, font(23), anchor="mm")
-    if offset:
-        draw.text((825, 825), words["between"], MUTED, font(19), anchor="rm")
+
+
+def remesh(
+    frame: Image.Image, folder: Path, step: int, data: dict[str, np.ndarray]
+) -> Image.Image:
+    """Compare the current Tet4 section with the initial outline."""
+    out = Image.new("RGB", (1536, 864), BACKGROUND)
+    out.paste(frame, (0, 0))
+    draw = ImageDraw.Draw(out)
+    words = TEXT["remesh"]
+    design = step // int(data["intervals"])
+    count, volume, characteristic = data["metrics"][design]
+    draw.text((40, 46), words["title"], INK, font(34, bold=True), anchor="lm")
+    draw.text(
+        (822, 46), f"{int(count):,} Tet4", COLORS[0], font(26, bold=True), anchor="rm"
+    )
+    stage = (
+        words["start"]
+        if not design
+        else words["bridge"]
+        if design == 1
+        else words["refine"]
+    )
+    draw.text((40, 811), stage, INK, font(27, bold=True), anchor="lm")
+    draw.text(
+        (823, 811), f"{words['solid']}   {volume:.2%}", MUTED, font(24), anchor="rm"
+    )
+    draw.text((918, 52), words["model"], INK, font(36, bold=True), anchor="lm")
+    draw.text((918, 100), words["meta"], MUTED, font(24), anchor="lm")
+    with np.load(folder / "sections.npz") as cuts:
+        panel = Image.new("RGB", (1020, 1020), BACKGROUND)
+        lines = ImageDraw.Draw(panel)
+        for key, color, width in [
+            (f"edges_{design}", "#36978f", 3),
+            ("0", COLORS[1], 9),
+            (str(design), COLORS[0], 7),
+        ]:
+            segments = cuts[key] * [996, -996] + [12, 1008]
+            for segment in segments:
+                lines.line(segment.ravel().tolist(), color, width)
+        height = float(cuts["height"])
+    out.paste(panel.resize((340, 340), Image.Resampling.LANCZOS), (915, 153))
+    draw.text((1285, 190), words["section"], INK, font(25, bold=True), anchor="lm")
+    draw.text((1285, 230), f"y = {height:g} mm", MUTED, font(23), anchor="lm")
+    for row, label, color in [(300, "outline", COLORS[1]), (342, "current", COLORS[0])]:
+        draw.line((1285, row, 1318, row), color, 5)
+        draw.text((1335, row), words[label], color, font(24), anchor="lm")
+    draw.text(
+        (1285, 434),
+        f"{words['euler']}   {int(characteristic)}",
+        INK,
+        font(23),
+        anchor="lm",
+    )
+    reaction_plot(draw, data["force"], design, "remesh")
     return out
 
 
@@ -338,6 +408,8 @@ def compose(
         frame = raw.convert("RGB")
     if case == "chaboche":
         return reversal(frame, step, data)
+    if case == "remesh":
+        return remesh(frame, folder, step, data)
     if case == "shape":
         return shape(frame, folder, step, data)
     if case == "gradient":
@@ -366,6 +438,7 @@ def encode(case: str, folder: Path) -> None:
                 "cap",
                 "history",
                 "intervals",
+                "metrics",
                 "extension",
                 "limits",
             }
@@ -409,7 +482,7 @@ def encode(case: str, folder: Path) -> None:
             image = compose(case, folder, step, data)
             repeats = (
                 1
-                if case == "topology"
+                if case in {"topology", "remesh"}
                 else fps
                 if step == frames - 1
                 else fps // 3

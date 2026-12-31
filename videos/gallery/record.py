@@ -15,6 +15,8 @@ from examples.simcoon_chaboche import PROPS, reversal
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from examples.level_set import Sheet
+
 PALETTE = [
     [68, 1, 84],
     [71, 44, 122],
@@ -151,6 +153,51 @@ def gradient(output: Path) -> None:
     )
 
 
+def remesh(output: Path) -> None:
+    """Archive each accepted mesh separately and verify the change in topology."""
+    from examples.periodic_topology import optimize
+
+    fd.ModelingSpace("3D")
+    history = []
+    optimize(16, 5, "EPICP", 0.06, history=history)
+    save_remesh(output, history)
+
+
+def save_remesh(output: Path, history: list[tuple[Sheet, float]]) -> None:
+    """Check the periodic solid on a second grid before exporting its meshes."""
+    from examples.periodic_topology import euler, mesh_euler, raster, seed
+
+    arrays = {}
+    counts = []
+    for index, (sheet, _) in enumerate(history):
+        arrays[f"nodes_{index}"] = sheet.mesh.nodes
+        arrays[f"cells_{index}"] = sheet.mesh.elements
+        arrays[f"field_{index}"] = sheet.design
+        characteristic = mesh_euler(sheet.mesh)
+        np.testing.assert_equal(characteristic, euler(raster(sheet.design, 128) < 0))
+        counts.append((sheet.mesh.n_elements, sheet.volume, characteristic))
+    force = np.array([reaction for _, reaction in history])
+    np.testing.assert_array_less(0.0, np.diff(force))
+    if len(counts) <= 1 or counts[0][2] == counts[1][2]:
+        msg = "The proposed bridge did not change the periodic topology"
+        raise RuntimeError(msg)
+    # Volume fitting may shift the seed by a constant. A rejected seed must
+    # never give the first accepted surface update the bridge caption.
+    shift = history[1][0].design - seed(history[0][0].design)
+    np.testing.assert_allclose(shift, shift.flat[0], atol=1e-14, rtol=0)
+    intervals = 24
+    np.savez(
+        output,
+        force=force,
+        metrics=counts,
+        frames=intervals * len(history),
+        intervals=intervals,
+        fps=18,
+        allow_pickle=False,
+        **arrays,
+    )
+
+
 def topology(output: Path) -> None:
     """Rebuild the two saved designs at 28 subdivisions without rerunning the search."""
     from examples.gyroid.compare import DATA
@@ -168,7 +215,9 @@ def topology(output: Path) -> None:
 
 def record(case: str, output: Path) -> None:
     """Run the same load path, quadrature and material as the example."""
-    if case == "shape":
+    if case == "remesh":
+        remesh(output)
+    elif case == "shape":
         shape(output)
     elif case == "gradient":
         gradient(output)

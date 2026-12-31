@@ -410,8 +410,19 @@ def report(sheet: Sheet, force: float) -> None:
     )
 
 
-def optimize(n: int, iterations: int, law: str, diameter: float) -> Sheet:
-    """Try a topology seed, then use local ascent with independent trial solves."""
+def optimize(
+    n: int,
+    iterations: int,
+    law: str,
+    diameter: float,
+    *,
+    history: list[tuple[Sheet, float]] | None = None,
+) -> Sheet:
+    """Try a topology seed, then use local ascent with independent trial solves.
+
+    Optional history keeps the original mesh and each accepted remesh with
+    its final reaction. Node numbers do not correspond across designs.
+    """
     current = fit(initial(), n, 0.39, diameter)
     if current is None:
         msg = "Starting sheet violates the sampled wall or volume constraint"
@@ -419,6 +430,8 @@ def optimize(n: int, iterations: int, law: str, diameter: float) -> Sheet:
     value, gradient = response(current.mesh, law)
     budget = current.volume
     report(current, value)
+    if history is not None:
+        history.append((current, value))
     for index in range(iterations + 1):
         field = current.design
         step = (
@@ -432,6 +445,8 @@ def optimize(n: int, iterations: int, law: str, diameter: float) -> Sheet:
             report(candidate, force)
             if force > value:
                 current, value, gradient = candidate, force, change
+                if history is not None:
+                    history.append((current, value))
                 break
         else:
             if index:

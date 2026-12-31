@@ -86,6 +86,27 @@ def test_wall_prediction_requires_fresh_volume_or_restarts_original_fit(
     np.testing.assert_array_equal(fitted.design, original if miss else calls[0])
 
 
+def test_history_excludes_rejected_remesh(monkeypatch: pytest.MonkeyPatch) -> None:
+    fd.ModelingSpace("3D")
+    mesh = fd.Mesh(np.vstack((np.zeros(3), np.eye(3))), np.arange(4)[None, :], "tet4")
+    start = Sheet(initial(), mesh, 0.39)
+    rejected = Sheet(initial(), mesh, 0.38)
+    accepted = Sheet(initial(), mesh, 0.37)
+    trials = iter([start, rejected, accepted])
+    forces = iter([10.0, 9.0, 11.0])
+    monkeypatch.setattr(periodic_topology, "fit", lambda *_: next(trials))
+    monkeypatch.setattr(periodic_topology, "response", lambda *_: (next(forces), None))
+    monkeypatch.setattr(periodic_topology, "report", lambda *_: None)
+    monkeypatch.setattr(periodic_topology, "direction", lambda *_: initial())
+
+    history = []
+    result = periodic_topology.optimize(16, 1, "EPICP", 0.06, history=history)
+    assert result is accepted
+    assert [force for _, force in history] == [10.0, 11.0]
+    assert history[0][0] is start
+    assert history[1][0] is accepted
+
+
 def test_periodic_opening() -> None:
     slab = np.zeros((32,) * 3, dtype=bool)
     slab[:2] = True

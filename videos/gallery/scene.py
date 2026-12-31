@@ -259,6 +259,34 @@ def density_sweep(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None
         show_step(obj, step)
 
 
+def remesh(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection, folder: Path) -> None:
+    """Switch complete meshes at a shared viewing angle and cut through the bridge."""
+    shade = material("Gyroid", (0.055, 0.47, 0.45), 0.42)
+    intervals = int(data["intervals"])
+    height = 0.125
+    sections = {}
+    for step in range(len(data["force"])):
+        xyz = data[f"nodes_{step}"]
+        cells = data[f"cells_{step}"]
+        faces, _ = surface(cells)
+        obj = mesh(f"Remesh {step}", (xyz - 0.5).tolist(), faces.tolist(), rig, shade)
+        first = 1 + step * intervals
+        for frame in sorted({1, first, first + intervals}):
+            obj.hide_render = obj.hide_viewport = frame != first
+            obj.keyframe_insert("hide_render", frame=frame)
+            obj.keyframe_insert("hide_viewport", frame=frame)
+        for frame in range(first, first + intervals):
+            fraction = (frame - 1) / (int(data["frames"]) - 1)
+            obj.rotation_euler.z = math.radians(24 * math.cos(math.pi * fraction))
+            obj.keyframe_insert("rotation_euler", frame=frame)
+        # Reorder axes to intersect y = 0.125 and retain the x-z coordinates.
+        points = xyz[:, [0, 2, 1]]
+        sides = cells[:, [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]]
+        sections[f"edges_{step}"] = section(points[sides.reshape(-1, 3)], height)
+        sections[str(step)] = section(points[faces], height)
+    np.savez(folder / "sections.npz", height=height, allow_pickle=False, **sections)
+
+
 def compare(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
     """Rotate two independently meshed periodic cells at the same rate."""
     for i, name in enumerate(["reference", "reserve"]):
@@ -304,6 +332,8 @@ def build(case: str, folder: Path, device: str) -> None:
         )
         if case == "topology":
             compare(data, rig)
+        elif case == "remesh":
+            remesh(data, rig, folder)
         elif case == "shape":
             shape_sweep(data, rig, folder)
         elif case == "gradient":
@@ -332,6 +362,7 @@ def build(case: str, folder: Path, device: str) -> None:
 
     cam.location, cam.data.ortho_scale = {
         "plate": ((0.45, -1.7, 7), 1.57),
+        "remesh": ((-4.0, -5.5, 3.2), 2.0),
         "shape": ((-3.8, 3.8, 2.2), 2.0),
         "gradient": ((-1.75, 5.5, 2.75), 1.94),
         "gyroid": ((-1.75, 5.5, 1.3), 2.0),

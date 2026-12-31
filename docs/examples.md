@@ -255,6 +255,72 @@ uv run --no-project python -m examples.resident_shape --cells 12 --order 3 --ite
 
     [Recording script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/record.py) · [Blender scene](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/scene.py) · [Plots and encoding](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/compose.py)
 
+## Topology optimization with remeshing
+
+A vertical bridge forms in the gyroid, then five wall updates redistribute the material. At 0.6% compression, the reaction rose from **38.63 to 51.74 N (+33.9%)**. Every design stayed within the initial solid volume.
+
+<video controls muted playsinline preload="none" style="width:100%" aria-label="Seven independently meshed gyroids with an axial section and measured reactions" poster="assets/gallery/remesh.jpg" src="assets/gallery/remesh.mp4"></video>
+
+The section cuts through the bridge at y = 0.125 mm. Orange traces the original walls. Teal shows the current tetrahedral mesh. Each update switches to a new mesh with its own nodes and connectivity.
+
+After the [Fedoo with Simcoon setup](#fedoo-with-simcoon), run the search and check the endpoints on a finer mesh.
+
+```sh
+uv pip install meshers==0.4.1
+uv run --no-project python -m examples.periodic_topology --cells 16 --iterations 5 --verify-cells 24
+```
+
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/periodic_topology.py) · [Download MP4](assets/gallery/remesh.mp4) · [Video setup](gallery.md)
+
+??? example "Show the simulation code"
+
+    ```{.python}
+    --8<-- "examples/periodic_topology.py"
+    ```
+
+??? example "Check topology and force"
+
+    The bridge location is prescribed. A nonlinear adjoint guides the next five steps. Meshers rebuilds every trial from a periodic spline. Each mesh starts a fresh three-increment J2 simulation between compression platens. Newton uses mixed precision and the adjoint uses FP64.
+
+    The periodic Euler characteristic (χ) changed from −8 to −9 at update 1 and returned to −8 at update 5. Counts on the tetrahedral mesh and a 128³ grid agreed at all seven designs. The pore space remained disconnected. This example optimizes the reaction of a single specimen.
+
+    | Mesh | Initial | Final | Gain |
+    | --- | ---: | ---: | ---: |
+    | Design, 16 subdivisions per axis | 38.63 N | 51.74 N | 33.9% |
+    | Verification, 24 subdivisions per axis | 37.11 N | 50.24 N | 35.4% |
+
+    At the design resolution, a separate Fedoo and Simcoon CPU solve matched both endpoint reactions within 3.9 × 10⁻¹² relative error. This checks solver agreement on the same meshes.
+
+    The finer check refits the level threshold to the material budget. It uses 85,856 and 84,595 tetrahedra. Both endpoints passed the sampled 0.06 mm wall screen. This screen can miss thin features between samples.
+
+    ```python
+    import fedoo as fd
+
+    from examples.gyroid_shape import DEPTHS, STRENGTH
+    from examples.nonlinear_adjoint import reference
+    from examples.periodic_topology import mesh_euler, optimize
+
+    fd.ModelingSpace("3D")
+    history = []
+    optimize(16, 5, "EPICP", 0.06, history=history)
+    for sheet, reaction in history:
+        print(sheet.mesh.n_elements, mesh_euler(sheet.mesh), reaction)
+    for sheet, reaction in (history[0], history[-1]):
+        cpu = reference(sheet.mesh, DEPTHS, STRENGTH)[-1]
+        print(reaction, cpu, abs(reaction / cpu - 1))
+    ```
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) for Blender, Pillow and FFmpeg.
+
+    ```sh
+    uv pip install meshers==0.4.1
+    uv run --no-project python -m videos.gallery.make remesh
+    ```
+
+    [Recording script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/record.py) · [Blender scene](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/scene.py) · [Plots and encoding](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/compose.py)
+
 ## Differentiable gyroid
 
 How much stiffness can the same mass provide? Moving material toward the thinner upper layer raises axial stiffness from **2,915 to 3,166 N/mm (+8.6%)**. The mesh stays fixed. The colors show relative density, with a volume-weighted mean of 65%.
