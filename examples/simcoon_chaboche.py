@@ -44,14 +44,19 @@ if __name__ == "__main__":
     parser.add_argument(
         "--max-equivalent-increment", type=float, help="Local deviatoric strain limit"
     )
-    parser.add_argument("--steps-per-leg", type=int, default=1)
+    parser.add_argument("--nodes", type=int, default=5, help="Nodes per cube edge")
+    parser.add_argument(
+        "--steps-per-leg", type=int, default=1, help="Global increments per shear leg"
+    )
     args = parser.parse_args()
+    if args.nodes <= 1:
+        parser.error("each edge needs at least two nodes")
     if args.steps_per_leg <= 0:
         parser.error("steps per leg must be positive")
     limit = args.max_equivalent_increment
     update = sw.umat if limit is None else sw.SubsteppedChaboche(limit)
     law = fd.constitutivelaw.Simcoon("EPCHA", PROPS, tangent_mode=2, umat=update)
-    problem = reversal(law)
+    problem = reversal(law, nodes=args.nodes)
     problem.set_nr_criterion("Force")
     problem.nlsolve(
         dt=0.25 / args.steps_per_leg,

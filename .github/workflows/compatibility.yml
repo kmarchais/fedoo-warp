@@ -1,0 +1,43 @@
+name: Host compatibility
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [release, integration]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv --python 3.12
+      - name: Install with released Fedoo
+        if: matrix.host == 'release'
+        run: uv pip install . pytest "fedoo==1.3.0" "simcoon==2.7.1"
+      - name: Install with Fedoo solver hooks
+        if: matrix.host == 'integration'
+        run: |
+          uv pip install ".[plasticity]" pytest "simcoon==2.7.1" \
+            "fedoo @ git+https://github.com/kmarchais/fedoo.git@feat/warp-tryout" \
+            "simcoon-warp @ git+https://github.com/kmarchais/simcoon-warp.git@main"
+      - name: Check both loads against Hooke's law and read saved designs
+        run: |
+          uv run --no-sync python -m examples.linear --device cpu
+          uv run --no-sync python -m examples.gyroid.compare
+          uv run --no-sync python -m pytest -q tests/test_solver.py tests/test_optional.py tests/test_discovery.py tests/test_examples.py tests/test_gyroid_demo.py
+      - name: Check matrix reuse and material selection
+        if: matrix.host == 'integration'
+        run: |
+          uv run --no-sync python -m examples.linear --device cpu --reuse
+          uv run --no-sync python -m pytest -q tests/test_material_safety.py

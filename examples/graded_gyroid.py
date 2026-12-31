@@ -18,20 +18,25 @@ def surface(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
     )
 
 
+def mesh_sheet(subdivisions: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return nodes and Tet4 connectivity for the graded unit cell."""
+    grid = meshers.generate(
+        surface,
+        bounds=(0, 1, 0, 1, 0, 1),
+        cells=(subdivisions,) * 3,
+        band=(-1.0, 1.0),
+        geometry_tolerance=0.02,
+        expected_components=1,
+    )
+    return grid.points, grid.tetrahedra
+
+
 class Gyroid:
     """Vary the relative densities of two layers on one fixed Tet4 mesh."""
 
     def __init__(self) -> None:
         fd.ModelingSpace("3D")
-        grid = meshers.generate(
-            surface,
-            bounds=(0, 1, 0, 1, 0, 1),
-            cells=(10, 10, 10),
-            band=(-1.0, 1.0),
-            geometry_tolerance=0.02,
-            expected_components=1,
-        )
-        nodes, cells = grid.points, grid.tetrahedra
+        nodes, cells = mesh_sheet(10)
         vertices = nodes[cells]
         midplane = 0.5
         lower = vertices[:, :, 2].mean(axis=1) < midplane
