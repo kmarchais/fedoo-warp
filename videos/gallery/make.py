@@ -19,6 +19,7 @@ SCENES = (
     "shape",
     "remesh",
     "pores",
+    "flow",
 )
 MATERIALS = ("elastic", "cyclic", "tangent", "calibration")
 PLOTS = ("linear", "j2", "visco", *MATERIALS)

@@ -259,6 +259,115 @@ def density_sweep(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None
         show_step(obj, step)
 
 
+def pulse_material() -> bpy.types.Material:
+    """Pass light along the streamline according to the integrated travel time."""
+    shade = strain_material(wire=False)
+    shade.name = "Flow speed"
+    tree = shade.node_tree
+    travel = tree.nodes.new("ShaderNodeAttribute")
+    travel.attribute_name = "Travel"
+    delay = tree.nodes.new("ShaderNodeMath")
+    delay.operation = "SUBTRACT"
+    tree.links.new(travel.outputs["Fac"], delay.inputs[0])
+    delay.inputs[1].driver_add("default_value").driver.expression = "frame / 24"
+    phase = tree.nodes.new("ShaderNodeMath")
+    phase.operation = "FRACT"
+    tree.links.new(delay.outputs[0], phase.inputs[0])
+    pulse = tree.nodes.new("ShaderNodeMath")
+    pulse.operation = "POWER"
+    pulse.inputs[1].default_value = 12
+    tree.links.new(phase.outputs[0], pulse.inputs[0])
+    brightness = tree.nodes.new("ShaderNodeMath")
+    brightness.operation = "MULTIPLY_ADD"
+    brightness.inputs[1].default_value = 5
+    brightness.inputs[2].default_value = 0.55
+    tree.links.new(pulse.outputs[0], brightness.inputs[0])
+    tree.links.new(
+        brightness.outputs[0], tree.nodes["Principled BSDF"].inputs["Emission Strength"]
+    )
+    return shade
+
+
+def rings(points: np.ndarray, angles: np.ndarray) -> np.ndarray:
+    """Orient the cross section normal to the local streamline tangent."""
+    tangent = np.gradient(points, axis=0)
+    tangent /= np.linalg.norm(tangent, axis=1, keepdims=True)
+    normal = np.cross(tangent, [1.0, 0.0, 0.0])
+    normal[np.linalg.norm(normal, axis=1) == 0] = [0, 1, 0]
+    normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+    other = np.cross(normal, tangent)
+    disk = (
+        normal[:, None] * np.cos(angles)[:, None]
+        + other[:, None] * np.sin(angles)[:, None]
+    )
+    return (points[:, None] + 0.004 * disk).reshape(-1, 3)
+
+
+def tubes(
+    paths: np.ndarray, rig: bpy.types.Collection, shade: bpy.types.Material
+) -> bpy.types.Object:
+    """Sweep thin rings along the sampled velocities, with a phase per seed."""
+    sides = 6
+    angles = np.arange(sides) * (2 * np.pi / sides)
+    ring = np.arange(sides)
+    pair = np.column_stack((ring, np.roll(ring, -1)))
+    quads = np.column_stack((pair, pair[:, ::-1] + sides))
+    verts = []
+    faces = []
+    travel = []
+    start = 0
+    for index, path in enumerate(paths):
+        points = path[path[:, 3] > 0, :3] - 0.5
+        verts.append(rings(points, angles))
+        base = start + sides * np.arange(len(points) - 1)
+        faces.append((quads + base[:, None, None]).reshape(-1, 4))
+        travel.append(np.arange(len(points)) / 250 + (index * 0.618) % 1)
+        start += len(points) * sides
+    obj = mesh(
+        "Streamlines", np.vstack(verts).tolist(), np.vstack(faces).tolist(), rig, shade
+    )
+    attr = obj.data.attributes.new("Travel", "FLOAT", "POINT")
+    attr.data.foreach_set("value", np.repeat(np.concatenate(travel), sides).astype("f"))
+    return obj
+
+
+def flow_scene(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
+    """Rotate the physical solid and current velocity field together."""
+    shade = pulse_material()
+    wall = material("Porous wall", (0.32, 0.5, 0.65))
+    wall.node_tree.nodes["Principled BSDF"].inputs["Alpha"].default_value = 0.18
+    faces, _ = surface(data["cells"])
+    intervals = int(data["intervals"])
+    for step in range(len(data["load"])):
+        solid = mesh(
+            "Gyroid", (data[f"nodes_{step}"] - 0.5).tolist(), faces.tolist(), rig, wall
+        )
+        paths = data[f"paths_{step}"]
+        lines = tubes(paths, rig, shade)
+        velocity = paths[:, :, 3]
+        values = np.repeat(velocity[velocity > 0] / float(data["cap"]), 6)
+        indices = np.empty(len(lines.data.loops), dtype=np.int32)
+        lines.data.loops.foreach_get("vertex_index", indices)
+        paint(lines, values[indices], 1, data["palette"])
+        for obj in (solid, lines):
+            display_state(obj, step, intervals, int(data["frames"]))
+
+
+def display_state(
+    obj: bpy.types.Object, step: int, intervals: int, frames: int
+) -> None:
+    """Hold each measured mesh for a block of frames during a continuous orbit."""
+    first = 1 + step * intervals
+    for frame in sorted({1, first, first + intervals}):
+        obj.hide_render = obj.hide_viewport = frame != first
+        obj.keyframe_insert("hide_render", frame=frame)
+        obj.keyframe_insert("hide_viewport", frame=frame)
+    for frame in range(first, first + intervals):
+        fraction = (frame - 1) / (frames - 1)
+        obj.rotation_euler.z = math.radians(24 * math.cos(math.pi * fraction))
+        obj.keyframe_insert("rotation_euler", frame=frame)
+
+
 def remesh(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection, folder: Path) -> None:
     """Switch complete meshes at a shared viewing angle and cut through the bridge."""
     shade = material("Gyroid", (0.055, 0.47, 0.45), 0.42)
@@ -270,15 +379,7 @@ def remesh(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection, folder: Path) 
         cells = data[f"cells_{step}"]
         faces, _ = surface(cells)
         obj = mesh(f"Remesh {step}", (xyz - 0.5).tolist(), faces.tolist(), rig, shade)
-        first = 1 + step * intervals
-        for frame in sorted({1, first, first + intervals}):
-            obj.hide_render = obj.hide_viewport = frame != first
-            obj.keyframe_insert("hide_render", frame=frame)
-            obj.keyframe_insert("hide_viewport", frame=frame)
-        for frame in range(first, first + intervals):
-            fraction = (frame - 1) / (int(data["frames"]) - 1)
-            obj.rotation_euler.z = math.radians(24 * math.cos(math.pi * fraction))
-            obj.keyframe_insert("rotation_euler", frame=frame)
+        display_state(obj, step, intervals, int(data["frames"]))
         if "slices" in data:
             continue
         # Reorder axes to intersect y = 0.125 and retain the x-z coordinates.
@@ -309,7 +410,6 @@ def build(case: str, folder: Path, device: str) -> None:
     rig = scene.collection
     scene.render.engine = "CYCLES"
     scene.render.resolution_percentage = 100
-    scene.view_settings.view_transform = "Standard"
     scene.world = bpy.data.worlds.new("Studio")
     scene.render.use_persistent_data = True
     scene.cycles.samples = 16
@@ -335,6 +435,8 @@ def build(case: str, folder: Path, device: str) -> None:
         )
         if case == "topology":
             compare(data, rig)
+        elif case == "flow":
+            flow_scene(data, rig)
         elif case in {"remesh", "pores"}:
             remesh(data, rig, folder)
         elif case == "shape":
@@ -365,6 +467,7 @@ def build(case: str, folder: Path, device: str) -> None:
 
     cam.location, cam.data.ortho_scale = {
         "plate": ((0.45, -1.7, 7), 1.57),
+        "flow": ((-3.8, -5.8, 2.4), 1.94),
         "pores": ((-4.0, -5.5, 3.2), 2.0),
         "remesh": ((-4.0, -5.5, 3.2), 2.0),
         "shape": ((-3.8, 3.8, 2.2), 2.0),

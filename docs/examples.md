@@ -370,6 +370,60 @@ uv run --no-project python -m examples.pore_nucleation
 
     [Recording script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/record.py) · [Blender scene](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/scene.py) · [Plots and encoding](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/compose.py)
 
+## Permeability under compression
+
+At 0.6% compression along z, the [connected gyroid](#automatic-nucleation-with-connected-porosity) retains **98.34% of its permeability along z**. It retains 99.23% along x and 99.24% along y.
+
+<video controls muted playsinline preload="none" style="width:100%" aria-label="Steady flow through a compressed gyroid with directional permeability and a plot of retention along z" poster="assets/gallery/flow.jpg" src="assets/gallery/flow.mp4"></video>
+
+The streamlines show flow driven along z. Color gives speed relative to the fastest sample across all four states. The pulses show direction. Each load step is a separate steady flow solution. The video shows the actual deformation without magnification.
+
+| Compression at 0.6% | Flow along x | Flow along y | Flow along z |
+| --- | ---: | ---: | ---: |
+| Along x | 98.36% | 99.20% | 99.24% |
+| Along y | 99.21% | 98.35% | 99.24% |
+| Along z | 99.23% | 99.24% | 98.34% |
+
+Each column uses that direction’s unloaded permeability as its baseline. The script reruns the opening and four wall updates, then tests the final design along each axis.
+
+Complete the [Fedoo with Simcoon setup](#fedoo-with-simcoon) first.
+
+```sh
+uv pip install meshers==0.4.1
+uv run --no-project python -m examples.permeability
+```
+
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/permeability.py) · [Download MP4](assets/gallery/flow.mp4) · [Video setup](gallery.md)
+
+??? example "Show the simulation code"
+
+    ```{.python}
+    --8<-- "examples/permeability.py"
+    ```
+
+??? example "Flow model and mesh checks"
+
+    Each axis starts from virgin material. The FP64 periodic J2 solver imposes 0.2%, 0.4% and 0.6% compression at zero transverse mean strain. The wall displacement moves the pore mesh. Three no-slip Stokes solves per state give the permeability tensor. Fluid pressure does not load the solid. [Model and assumptions](model.md#from-displacement-to-flow)
+
+    The video uses 129,621 solid and 121,103 fluid tetrahedra. The table compares two mesh pairs for the same spline. L is the original cell length.
+
+    | Solid / pore subdivisions | Unloaded Kzz/L² | At 0.6% along z | Retained |
+    | --- | ---: | ---: | ---: |
+    | 24 / 16 | 0.00115021 | 0.00113127 | 98.353% |
+    | 28 / 24 | 0.00118254 | 0.00116296 | 98.345% |
+
+    Refinement shifts absolute permeability by about 2.8%. Retention changes by 0.008 percentage points. The optimizer targeted compression with a connectivity constraint. Permeability was measured afterward.
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) for Blender, Pillow and FFmpeg.
+
+    ```sh
+    uv run --no-project python -m videos.gallery.make flow
+    ```
+
+    [Streamline tracing](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/flow.py) · [Blender scene](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/scene.py) · [Plots and encoding](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/compose.py)
+
 ## Differentiable gyroid
 
 How much stiffness can the same mass provide? Moving material toward the thinner upper layer raises axial stiffness from **2,915 to 3,166 N/mm (+8.6%)**. The mesh stays fixed. The colors show relative density, with a volume-weighted mean of 65%.

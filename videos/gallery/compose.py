@@ -445,6 +445,80 @@ def pores(frame: Image.Image, step: int, data: dict[str, np.ndarray]) -> Image.I
     return out
 
 
+def flow(frame: Image.Image, step: int, data: dict[str, np.ndarray]) -> Image.Image:
+    """Pair the current z streamlines with all three directional measurements."""
+    out = Image.new("RGB", (1536, 864), BACKGROUND)
+    out.paste(frame, (0, 0))
+    draw = ImageDraw.Draw(out)
+    words = TEXT["flow"]
+    state = step // int(data["intervals"])
+    load = data["load"]
+    values = data["metrics"]
+    retained = values / values[0]
+    draw.text((40, 46), words["title"], INK, font(34, bold=True), anchor="lm")
+    draw.text(
+        (822, 46),
+        f"{load[state]:.1%}   {words['strain']}",
+        COLORS[0],
+        font(26, bold=True),
+        anchor="rm",
+    )
+    draw.text((40, 811), words["speed"], INK, font(24), anchor="lm")
+    bar(draw, 344, 803, data["palette"], 396)
+    draw.text((324, 811), "0", MUTED, font(22), anchor="rm")
+    draw.text((755, 811), "100%", MUTED, font(22), anchor="lm")
+    draw.text((918, 52), words["model"], INK, font(35, bold=True), anchor="lm")
+    draw.text((918, 103), words["meta"], MUTED, font(24), anchor="lm")
+    for x, label in [(967, "axis"), (1230, "k"), (1470, "ratio")]:
+        draw.text((x, 186), words[label], MUTED, font(24), anchor="rm")
+    for axis, name in enumerate("xyz"):
+        y = 247 + 75 * axis
+        color = COLORS[0] if name == "z" else INK
+        draw.line((918, y - 37, 1473, y - 37), GRID, 2)
+        draw.text((945, y), name, color, font(30, bold=True), anchor="mm")
+        draw.text(
+            (1230, y), f"{1000 * values[state, axis]:.5f}", color, font(29), anchor="rm"
+        )
+        draw.text(
+            (1470, y),
+            f"{retained[state, axis]:.2%}",
+            color,
+            font(29, bold=True),
+            anchor="rm",
+        )
+    draw.text((918, 505), words["plot"], INK, font(27, bold=True), anchor="lm")
+    retention_plot(draw, load, retained[:, 2], state)
+    return out
+
+
+def retention_plot(
+    draw: ImageDraw.ImageDraw, load: np.ndarray, ratios: np.ndarray, state: int
+) -> None:
+    """Compare measured z permeability with its own unloaded value."""
+    words = TEXT["flow"]
+    for tick in range(98, 101):
+        y = 735 - 95 * (tick - 98)
+        draw.line((1005, y, 1473, y), GRID, 2)
+        draw.text((990, y), f"{tick}%", MUTED, font(22), anchor="rm")
+    points = []
+    for i, depth in enumerate(load):
+        x = 1015 + 445 * depth / load[-1]
+        draw.text(
+            (x, 772),
+            f"{depth:.1%}",
+            INK if i == state else MUTED,
+            font(22),
+            anchor="mm",
+        )
+        if i <= state:
+            points.append((x, 545 + 9500 * (1 - ratios[i])))
+    draw.line(points, COLORS[0], 4)
+    for point in points:
+        draw.circle(point, 6, COLORS[0])
+    draw.circle(points[-1], 10, COLORS[0], INK, 2)
+    draw.text((1238, 820), words["strain"], INK, font(23), anchor="mm")
+
+
 def compose(
     case: str, folder: Path, step: int, data: dict[str, np.ndarray]
 ) -> Image.Image:
@@ -453,7 +527,7 @@ def compose(
         return plot(case, step, data)
     with Image.open(folder / f"frame_{step + 1:05d}.png") as raw:
         frame = raw.convert("RGB")
-    panels = {"chaboche": reversal, "pores": pores, "gradient": gradient}
+    panels = {"chaboche": reversal, "pores": pores, "flow": flow, "gradient": gradient}
     if case in panels:
         return panels[case](frame, step, data)
     if case == "remesh":
@@ -530,7 +604,7 @@ def encode(case: str, folder: Path) -> None:
             image = compose(case, folder, step, data)
             repeats = (
                 1
-                if case in {"topology", "remesh", "pores"}
+                if case in {"topology", "remesh", "pores", "flow"}
                 else fps
                 if step == frames - 1
                 else fps // 3
