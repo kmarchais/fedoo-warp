@@ -172,12 +172,17 @@ def _extract_solid_material(law: Any, nlgeom: Any) -> tuple[str, np.ndarray] | N
     return _material_properties(law, nlgeom, SolidJ2)
 
 
-def _check_simcoon_batch(law: MechanicalUMAT) -> None:
-    """Only the EPICP batch shares its point update with the resident kernels."""
-    if getattr(law, "umat_name", None) == "EPICP" and law.umat is not None:
-        from simcoon_warp.adapter import umat
+def _check_simcoon_batch(law: MechanicalUMAT, *, solid: bool) -> None:
+    """Admit only exact batches with matching point updates and history outputs."""
+    if law.umat is not None:
+        from simcoon_warp import adapter
 
-        if law.umat is umat:
+        name = getattr(law, "umat_name", None)
+        # Older installations only implement the EPICP batch.
+        compatible = name == "EPICP" or (
+            solid and name in getattr(adapter, "LINEAR_LAWS", ())
+        )
+        if compatible and law.umat is adapter.umat:
             check_simcoon_material(
                 law,
                 allow_custom_umat=True,
@@ -225,7 +230,7 @@ def _material_properties(
                 law, MechanicalUMAT
             ):
                 return None
-            _check_simcoon_batch(law)
+            _check_simcoon_batch(law, solid=paired_type is SolidJ2)
             if name == "J2":
                 return None
         if paired_type is PlaneJ2 and name not in {"ELISO", "EPICP"}:
@@ -621,6 +626,7 @@ class WarpSolidExecutionBackend(_Execution):
 
         super().__init__(problem, device, verify)
         self.law_name, props = material
+        self.has_material_state = isinstance(law, MechanicalUMAT)
         from .solid_kernels import WarpSolidEngine
 
         provider = getattr(law, "umat", None)
@@ -653,7 +659,7 @@ class WarpSolidExecutionBackend(_Execution):
             "Strain": lambda: StrainTensorList(engine.download_strain()),
             "Wm": engine.download_wm,
         }
-        if self.law_name != "ELISO" or self.verify_cpu:
+        if self.has_material_state or self.verify_cpu:
             fields["Statev"] = engine.download_statev
         if self.law_name == "NEOHC":
             fields["F"] = engine.download_F

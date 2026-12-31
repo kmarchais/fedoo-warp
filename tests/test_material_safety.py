@@ -153,3 +153,13 @@ def test_validate_reuse(change: str, monkeypatch: pytest.MonkeyPatch) -> None:
         law.tangent_mode = 1
     with pytest.raises(RuntimeError, match="Reset"):
         trial.validate_reuse(problem)
+
+
+def test_explicit_elastic_batch_needs_solid_history_outputs() -> None:
+    law = Simcoon("ELISO", [3000.0, 0.3, 0.0], tangent_mode=2, umat=sw.umat)
+    assert _extract_solid_material(law, nlgeom=False) is not None
+    with pytest.raises(UnsupportedModelError, match="Custom UMAT"):
+        _extract_plane_material(law)
+    law.umat = np.sum
+    with pytest.raises(UnsupportedModelError, match="Custom UMAT"):
+        _extract_solid_material(law, nlgeom=False)
