@@ -1,5 +1,6 @@
 [project]
 site_name = "fedoo-warp"
+site_url = "https://kmarchais.github.io/fedoo-warp/"
 site_description = "Fedoo solvers and a periodic gyroid design study with Warp"
 repo_url = "https://github.com/kmarchais/fedoo-warp"
 use_directory_urls = false

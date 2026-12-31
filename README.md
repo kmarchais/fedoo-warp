@@ -2,13 +2,13 @@
 
 Build the mesh, material, loads and boundary conditions in Fedoo. Choose a Warp solver on the same Fedoo problem. Fedoo controls the load steps and provides the results.
 
-[Examples and videos](docs/examples.md) · [Make a video](docs/gallery.md) · [Solver guide](docs/solvers.md) · [Design and gradients](ADVANCED.md)
+[Examples and videos](https://kmarchais.github.io/fedoo-warp/examples.html) · [Make a video](https://kmarchais.github.io/fedoo-warp/gallery.html) · [Solver guide](https://kmarchais.github.io/fedoo-warp/solvers.html) · [Design and gradients](ADVANCED.md)
 
 | Start with | What to check |
 | --- | --- |
 | [Linear tension](examples/linear.py) | Two loads, one square. Check every displacement against Hooke’s law on CPU or CUDA. |
 | [Plasticity](examples/simcoon_j2.py) · [Reversal](examples/simcoon_chaboche.py) · [Viscoelasticity](examples/simcoon_linear.py) | Select a Simcoon material and run the nonlinear solve in Fedoo. |
-| [Gyroid design](examples/gyroid/README.md) | Compare four saved cells with NumPy. Check the [stiffness and flow results](docs/validation.md) before running a new search. |
+| [Gyroid design](examples/gyroid/README.md) | Compare four saved cells with NumPy. Check the [stiffness and flow results](https://kmarchais.github.io/fedoo-warp/validation.html) before running a new search. |
 
 Build the documentation locally with `uvx zensical@0.1.8 build --strict`. Open `site/index.html` to read it. Zensical is only needed to build the site.
 
@@ -107,7 +107,7 @@ problem.nlsolve(dt=0.25, tmax=1.0, increment_solver="wp_newton")
 
 By default, Fedoo checks the residual using internal forces computed on the device. To have Fedoo recompute the material response on the CPU, pass `increment_solver_options={"verify": "cpu"}` to the same call. The Newton iterations still run on the GPU.
 
-For repeated loads on a fixed matrix, call `problem.set_reuse_factorization(True)` after selecting `wp_cg`. See [matrix reuse and invalidation](docs/solvers.md#multiple-loads-on-a-fixed-matrix).
+For repeated loads on a fixed matrix, call `problem.set_reuse_factorization(True)` after selecting `wp_cg`. See [matrix reuse and invalidation](https://kmarchais.github.io/fedoo-warp/solvers.html#multiple-loads-on-a-fixed-matrix).
 
 Fedoo looks up `wp_cg` in the `fedoo.linear_solvers` entry point group and `wp_newton` in `fedoo.increment_solvers`. It loads only the requested solver. The linear callable also works with released Fedoo. Nonlinear providers require the increment hook even when passed as callables.
 
@@ -135,7 +135,7 @@ material = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2, umat=sw.um
 
 For 3D solids the explicit batch supports `EPICP`, `EPCHA`, `ELISO`, `ZENER_closed` and `PRONK_closed` with homogeneous properties, zero thermal expansion and `tangent_mode=2`. Plane strain supports the explicit batch for linear-hardening `EPICP` only. Install both plugins from matching revisions.
 
-For `EPCHA`, the batch returns the full derivative of the cutting-plane update. The GPU solver uses its symmetric part for conjugate gradients. For [local material substeps](docs/solvers.md#chaboche-substeps), pass `umat=sw.SubsteppedChaboche(0.004)`.
+For `EPCHA`, the batch returns the full derivative of the cutting-plane update. The GPU solver uses its symmetric part for conjugate gradients. For [local material substeps](https://kmarchais.github.io/fedoo-warp/solvers.html#chaboche-substeps), pass `umat=sw.SubsteppedChaboche(0.004)`.
 
 [Compare the solvers](benchmarks/simcoon_linear.py) on a cube with 24 elements per edge. Each run includes four increments and the final displacement, stress, state, work and reaction fields. Meshing and kernel warm-up are excluded. Add `--include-batch` to time the CPU solver with just the Warp material batch.
 
