@@ -1,9 +1,14 @@
 """Reproduce the example's refined scores without a GPU or a mesh generator."""
 
+import csv
+from pathlib import Path
+from shutil import copyfile
+
 import numpy as np
+import pytest
 
 from examples.design import Limits, load_trials
-from examples.gyroid.compare import DATA
+from examples.gyroid.compare import DATA, compare, measurements
 
 
 def test_connected_design_improves_both_flow_scores_within_stiffness_limits() -> None:
@@ -23,3 +28,36 @@ def test_connected_design_improves_both_flow_scores_within_stiffness_limits() ->
         < reference.flow.capacity.min()
     )
     assert selected.flow.worst > start.flow.worst
+
+
+def test_search_directory_and_csv(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for index, design in [(10, "step-2"), (2, "start")]:
+        copyfile(DATA / f"{design}.npz", tmp_path / f"step-{index}.npz")
+    compare([tmp_path], as_csv=True)
+    rows = list(csv.DictReader(capsys.readouterr().out.splitlines()))
+    assert [row["design"] for row in rows] == ["step-2", "step-10"]
+    assert rows[0]["solid"] == "28"
+    assert rows[0]["fluid"] == "24"
+    assert float(rows[1]["retention"]) == pytest.approx(0.9836694)
+    assert measurements([DATA]) == measurements([])
+
+
+def test_compare_rejects_empty_and_mixed_grids(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="No steps"):
+        compare([tmp_path])
+    with np.load(DATA / "start.npz") as data:
+        np.savez(
+            tmp_path / "step-1.npz",
+            field=data["field"],
+            stress=data["stress"],
+            compression=data["compression"],
+            weights=data["weights"],
+            loaded=data["loaded"],
+            darcy=data["darcy"],
+            solid_cells=data["solid_cells"],
+            fluid_cells=16,
+        )
+    with pytest.raises(ValueError, match="mesh resolutions"):
+        compare([DATA / "start.npz", tmp_path / "step-1.npz"])

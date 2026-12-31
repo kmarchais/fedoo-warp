@@ -44,6 +44,12 @@ def optimize(  # ruff: ignore[too-many-parameters] - Keep each independent CLI o
         reference = multiload.remesh(
             periodic_topology.initial(), cells, 0.39, multiload.WITH_SHEAR
         )
+    LOGGER.info(
+        "Subdivisions per axis   solid %d   verification %d   fluid %d",
+        cells,
+        verify_cells,
+        fluid_cells,
+    )
     study = Study(
         reference,
         cells,
@@ -81,11 +87,18 @@ def optimize(  # ruff: ignore[too-many-parameters] - Keep each independent CLI o
 
     output.mkdir(parents=True, exist_ok=False)
     save(0, start)
+    accepted = 0
     for index, result in enumerate(
         improve(study, start, steps, full_space=full_space, reuse_wall=reuse_wall),
         start=1,
     ):
         save(index, result)
+        accepted = index
+    if accepted < steps:
+        LOGGER.info("No further step passed the constraints and improvement checks.")
+    LOGGER.info(
+        "Accepted %d of %d requested steps. Results in %s", accepted, steps, output
+    )
 
 
 if __name__ == "__main__":
@@ -118,9 +131,12 @@ if __name__ == "__main__":
         help="Build verification and fluid meshes in two additional CPU processes",
     )
     args = parser.parse_args()
-    if args.steps < 0 or args.output.exists():
-        parser.error("Use a nonnegative step count and a new output directory")
+    if args.steps < 0:
+        parser.error("--steps must be nonnegative")
+    if args.output.exists():
+        parser.error(f"{args.output} already exists. Choose a new --output directory.")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    LOGGER.info("Preparing reference cell and stiffness limits")
     with mesh_pool() if args.parallel_mesh else nullcontext() as workers:
         optimize(
             args.output,
