@@ -13,6 +13,7 @@ from examples.design import load_trials
 LOGGER = logging.getLogger(__name__)
 DATA = Path(__file__).with_name("data")
 DESIGNS = ("reference", "start", "step-2")
+COUPLED = ("start", "reserve-1", "reserve")
 
 
 def measurements(paths: list[Path]) -> list[Path]:
@@ -104,7 +105,16 @@ if __name__ == "__main__":
         action="store_true",
         help="Write CSV to stdout with retention as a fraction",
     )
+    parser.add_argument(
+        "--coupled",
+        action="store_true",
+        help="Show both accepted updates from the connected start with reserve",
+    )
     args = parser.parse_args()
+    if args.coupled:
+        if args.paths:
+            parser.error("--coupled selects the archived steps and takes no paths")
+        args.paths = [DATA / f"{name}.npz" for name in COUPLED]
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
         compare(args.paths, as_csv=args.csv)

@@ -1,6 +1,7 @@
 """Reproduce the example's refined scores without a GPU or a mesh generator."""
 
 import csv
+from itertools import pairwise
 from pathlib import Path
 from shutil import copyfile
 
@@ -8,7 +9,7 @@ import numpy as np
 import pytest
 
 from examples.design import Limits, load_trials
-from examples.gyroid.compare import DATA, compare, measurements
+from examples.gyroid.compare import COUPLED, DATA, compare, measurements
 
 
 def test_connected_design_improves_both_flow_scores_within_stiffness_limits() -> None:
@@ -43,6 +44,22 @@ def test_reserve_clears_all_five_floors_on_the_finer_mesh() -> None:
         )
         assert limits.accepts(float(design["volume"]), design["tensor"])
         assert np.all(design["quadratic_ratios"][list(protected)] >= 1.0005)
+
+
+def test_coupled_history() -> None:
+    paths = [DATA / f"{name}.npz" for name in COUPLED]
+    trials = load_trials(paths)
+    with np.load(DATA / "reference.npz") as reference:
+        limits = Limits(
+            float(reference["volume"]), reference["tensor"], (0, 1, 3, 4, 5), 0.0005
+        )
+    for path in paths:
+        with np.load(path) as design:
+            assert limits.accepts(float(design["volume"]), design["tensor"])
+    for before, after in pairwise(trials):
+        assert after.stress > before.stress
+        assert after.flow.worst > before.flow.worst
+        assert after.flow.capacity.min() > before.flow.capacity.min()
 
 
 def test_search_directory_and_csv(
