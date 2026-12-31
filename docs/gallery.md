@@ -1,56 +1,94 @@
-# Simulation gallery
+# Making the videos
 
-The first three films replay converged load steps. Color shows accumulated equivalent plastic strain. The displacement scale affects the display only. [Install the two plugins](examples.md#fedoo-with-simcoon) to run the models.
+[Watch the simulations and read their code](examples.md) · [Download the renderer source](https://github.com/kmarchais/fedoo-warp/tree/main/videos/gallery)
 
-## Perforated plate
+Run from the fedoo-warp checkout. The renderer writes a folder per case under `videos/gallery/build`. The plugin itself has no video dependencies.
 
-<video controls muted playsinline preload="none" style="width:100%;max-width:520px" aria-label="Plastic strain around the hole" poster="assets/gallery/plate.jpg" src="assets/gallery/plate.mp4"></video>
+## Setup
 
-[Play MP4](assets/gallery/plate.mp4)
-
-The left edge is fixed. The right edge moves 0.3 mm. Plastic strain concentrates above and below the hole. The film shows 9,216 plane-strain triangles and magnifies displacement 25 times.
+Install [the example you want to run](examples.md) and FFmpeg with libx264. Install Pillow for the labels. For 3D, put Blender on your PATH or pass `--blender` with its executable path. The scenes were tested in Blender 5.3.
 
 ```sh
-uv run --no-project python -m examples.fields plate plate.npz
+uv pip install "pillow>=11"
+uv run --no-project python -m videos.gallery.make linear
 ```
 
-## Chaboche reversal
+## Fedoo models
 
-<video controls muted playsinline preload="none" style="width:100%;max-width:860px" aria-label="Plastic strain and shear stress during load reversal" poster="assets/gallery/chaboche.jpg" src="assets/gallery/chaboche.mp4"></video>
-
-[Play MP4](assets/gallery/chaboche.mp4)
-
-The curves track the two shear reactions divided by the top area. Color shows the element mean. The peak at an individual integration point reaches **0.050456** on this 4,096-element mesh.
+Choose one command. The first two clips plot results at the four accepted increments. The others use Blender.
 
 ```sh
-uv run --no-project python -m examples.simcoon_chaboche --nodes 17 --steps-per-leg 32 --max-equivalent-increment 0.004
-```
-
-## Gyroid compression
-
-<video controls muted playsinline preload="none" style="width:100%;max-width:520px" aria-label="Plastic strain under the top platen of a graded gyroid" poster="assets/gallery/gyroid.jpg" src="assets/gallery/gyroid.mp4"></video>
-
-[Play MP4](assets/gallery/gyroid.mp4)
-
-The top face moves down by 0.6% of the cell height. Each of the 12,912 tetrahedra displays the mean of four integration points. The plates illustrate the imposed boundary conditions. The model has no contact law.
-
-```sh
+uv run --no-project python -m videos.gallery.make j2
+uv run --no-project python -m videos.gallery.make visco
+uv run --no-project python -m videos.gallery.make plate
+uv run --no-project python -m videos.gallery.make chaboche
 uv pip install meshers==0.4.1
-uv run --no-project python -m examples.fields gyroid gyroid.npz
+uv run --no-project python -m videos.gallery.make gyroid
+uv run --no-project python -m videos.gallery.make topology
 ```
 
-[Field export](https://github.com/kmarchais/fedoo-warp/blob/main/examples/fields.py) saves the plate and gyroid histories as NumPy archives. Both start at zero load and contain 48 increments. Use a new output name for each run.
+Cycles renders on the CPU by default. Add `--device OPTIX` for a supported NVIDIA GPU. This selects the renderer only. The nonlinear simulations still use CUDA.
 
-| Array | Meaning |
-| --- | --- |
-| `nodes`, `cells` | Undeformed coordinates and zero-based element connectivity |
-| `displacement` | Nodal displacement by step, node and component |
-| `plastic` | Dimensionless equivalent plastic strain by step and element |
+Each scene keeps its measured arrays, editable Blender file, PNG frames, poster and MP4 together. You can resume an interrupted render with the same command. **Use a fresh output directory after changing the model or camera** so the renderer cannot reuse old data or frames.
 
-## Periodic design
+```sh
+uv run --no-project python -m videos.gallery.make plate --output build/second-run
+```
 
-<video controls muted playsinline preload="none" style="width:100%;max-width:860px" aria-label="Reference and optimized gyroids rotating together" poster="assets/gallery/topology.jpg" src="assets/gallery/topology.mp4"></video>
+## Material plots
 
-[Play MP4](assets/gallery/topology.mp4)
+Run the first command in the simcoon-warp checkout with the [material example dependencies](https://github.com/kmarchais/simcoon-warp#material-examples). Use a new archive name each time. The commands assume neighboring checkouts.
 
-These are two saved shapes viewed from matching angles. The reference has two pore networks. The optimized design has one. The search began from a separate connected cell. [Compare designs](gyroid.md#compare-saved-designs) · [Check all five stiffness floors](independent.md#stiffness-reserve)
+```sh
+uv run --no-project python -m examples.measurements materials.npz
+cd ../fedoo-warp
+uv run --isolated --no-project --with numpy --with "pillow>=11" python -m videos.gallery.make calibration --materials ../simcoon-warp/materials.npz
+```
+
+Replace `calibration` with `elastic`, `cyclic` or `tangent`. The plot uses the saved measurements and needs no GPU. Points mark the sampled states. The lines guide the eye between samples.
+
+## Edit labels
+
+Change [the captions](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/texts.toml), then rebuild the MP4 from the saved frames. Keep the strain limits and displacement scales consistent with the data.
+
+```sh
+uv run --no-project python -m videos.gallery.make chaboche --stage compose
+```
+
+## Video source
+
+??? example "Run one case"
+
+    ```{.python}
+    --8<-- "videos/gallery/make.py"
+    ```
+
+??? example "Collect Fedoo curves"
+
+    ```{.python}
+    --8<-- "videos/gallery/curves.py"
+    ```
+
+??? example "Export Blender input"
+
+    ```{.python}
+    --8<-- "videos/gallery/record.py"
+    ```
+
+??? example "Build the Blender scene and render frames"
+
+    ```{.python}
+    --8<-- "videos/gallery/scene.py"
+    ```
+
+??? example "Draw labels and plots and encode with FFmpeg"
+
+    ```{.python}
+    --8<-- "videos/gallery/compose.py"
+    ```
+
+??? example "Edit titles, units and labels"
+
+    ```{.toml}
+    --8<-- "videos/gallery/texts.toml"
+    ```

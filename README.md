@@ -2,7 +2,7 @@
 
 Build the mesh, material, loads and boundary conditions in Fedoo. Choose a Warp solver on the same Fedoo problem. Fedoo controls the load steps and provides the results.
 
-[Run the examples](docs/examples.md) · [Watch the simulations](docs/gallery.md) · [Solver guide](docs/solvers.md) · [Design and gradients](ADVANCED.md)
+[Examples and videos](docs/examples.md) · [Make a video](docs/gallery.md) · [Solver guide](docs/solvers.md) · [Design and gradients](ADVANCED.md)
 
 | Start with | What to check |
 | --- | --- |
@@ -241,10 +241,10 @@ The standalone transient and static research solvers moved to `benchmarks.experi
 
 ## Local checks
 
-Use the Fedoo integration branch with callable solver annotations. To type-check all examples, install Meshers and PhysicsNeMo as shown below. The optional CPU benchmark group supplies PyPardiso on x86-64 Windows and Linux.
+Use the Fedoo integration branch with callable solver annotations. To type-check the examples and rendering tools, install Meshers, PhysicsNeMo and Pillow as shown below. The optional CPU benchmark group supplies PyPardiso on x86-64 Windows and Linux.
 
 ```sh
-uv pip install --group dev --group cpu meshers==0.4.1 nvidia-physicsnemo==2.3.0
+uv pip install --group dev --group cpu "pillow>=11" meshers==0.4.1 nvidia-physicsnemo==2.3.0
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
 uv run --no-sync ty check .

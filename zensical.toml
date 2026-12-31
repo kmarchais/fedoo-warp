@@ -6,7 +6,7 @@ use_directory_urls = false
 nav = [
   { "Start here" = "index.md" },
   { "Examples" = "examples.md" },
-  { "Simulation gallery" = "gallery.md" },
+  { "Making the videos" = "gallery.md" },
   { "Fedoo solvers" = "solvers.md" },
   { "Gyroid example" = "gyroid.md" },
   { "Model and constraints" = "model.md" },
@@ -32,3 +32,16 @@ primary = "teal"
 accent = "teal"
 toggle.icon = "lucide/sun"
 toggle.name = "Light mode"
+
+[project.markdown_extensions.pymdownx.snippets]
+base_path = ["."]
+check_paths = true
+
+[project.markdown_extensions.pymdownx.details]
+[project.markdown_extensions.pymdownx.superfences]
+[project.markdown_extensions.pymdownx.highlight]
+anchor_linenums = true
+line_spans = "__span"
+pygments_lang_class = true
+[project.markdown_extensions.toc]
+permalink = true

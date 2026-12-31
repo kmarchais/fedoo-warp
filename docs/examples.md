@@ -1,78 +1,237 @@
-# Examples
+# Simulation examples
 
-Run the commands from a **fedoo-warp checkout**. The wheel contains the solvers. The checkout also includes the scripts and saved designs.
-
-## Linear tension
-
-[Source](https://github.com/kmarchais/fedoo-warp/blob/main/examples/linear.py) · Released Fedoo · CPU or CUDA
+Run from the fedoo-warp checkout. Each clip uses the settings in its command. Expand **Show the simulation code** to read the script.
 
 ```sh
 uv venv --python 3.12
 uv pip install . "fedoo==1.3.0"
+```
+
+## Linear tension
+
+A 1 mm square stretches under 100 and 200 MPa. The right edge moves **0.47619 and 0.95238 µm**. The script checks both displacement components at every node against Hooke’s law.
+
+<video controls muted playsinline preload="none" style="width:100%;max-width:840px" aria-label="Linear tension" poster="assets/gallery/linear.jpg" src="assets/gallery/linear.mp4"></video>
+
+```sh
 uv run --no-project python -m examples.linear --device cpu
 ```
 
-A 1 mm square in plane stress carries 100 MPa, then 200 MPa. Hooke’s law gives extensions of **0.00047619 mm** and **0.00095238 mm**. The script checks both displacement components at every node. Omit `--device cpu` for CUDA.
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/linear.py) · [Download MP4](assets/gallery/linear.mp4) · [Video setup](gallery.md)
+
+??? example "Show the simulation code"
+
+    ```{.python}
+    --8<-- "examples/linear.py"
+    ```
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) once, then run this command.
+
+    ```sh
+    uv run --no-project python -m videos.gallery.make linear
+    ```
+
+    [Video script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/make.py)
+
+Omit `--device cpu` to run on CUDA. The dots mark the two solves and the unloaded state.
 
 ## Fedoo with Simcoon
 
-Use this setup for the remaining finite element examples. It replaces released Fedoo in the local environment with the [integration branch](https://github.com/kmarchais/fedoo/tree/feat/warp-tryout). Simcoon stays at 2.7.1. You need Git and a CUDA device for the nonlinear solves.
+The nonlinear examples use CUDA, [Fedoo’s proposed solver hooks](https://github.com/kmarchais/fedoo/tree/feat/warp-tryout) and released Simcoon. Run once in the same environment.
 
 ```sh
-uv venv --python 3.12 --allow-existing
 uv pip install ".[plasticity]" "fedoo @ git+https://github.com/kmarchais/fedoo.git@feat/warp-tryout" "simcoon==2.7.1" "simcoon-warp @ git+https://github.com/kmarchais/simcoon-warp.git@main"
 ```
 
-Repeat the tension test with `uv run --no-project python -m examples.linear --reuse`. Fedoo finds `wp_cg` by name. Both loads use one prepared matrix. [When to invalidate it](solvers.md#multiple-loads-on-a-fixed-matrix)
+To reuse one prepared matrix for the two tension solves, run `uv run --no-project python -m examples.linear --reuse`. [Matrix reuse](solvers.md#multiple-loads-on-a-fixed-matrix)
 
-### J2 plasticity
+## J2 plasticity
 
-[Source](https://github.com/kmarchais/fedoo-warp/blob/main/examples/simcoon_j2.py) · Plane strain and 3D
+Compare a stretched plane-strain plate with a sheared cube. After four increments the peak plastic strains are **0.002735** and **0.003312**.
+
+<video controls muted playsinline preload="none" style="width:100%;max-width:840px" aria-label="J2 plasticity" poster="assets/gallery/j2.jpg" src="assets/gallery/j2.mp4"></video>
 
 ```sh
 uv run --no-project python -m examples.simcoon_j2
 ```
 
-The plate stretches and the cube shears. Look for peak equivalent plastic strains near **0.002735** and **0.003312**, respectively. The material uses `umat=sw.umat`. Fedoo selects the GPU solver with `increment_solver="wp_newton"`. Omit both arguments on a fresh model to run CPU Simcoon and Fedoo.
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/simcoon_j2.py) · [Download MP4](assets/gallery/j2.mp4) · [Video setup](gallery.md)
 
-### Chaboche reversal
+??? example "Show the simulation code"
 
-[Source](https://github.com/kmarchais/fedoo-warp/blob/main/examples/simcoon_chaboche.py) · [Watch the reversal](gallery.md#chaboche-reversal)
+    ```{.python}
+    --8<-- "examples/simcoon_j2.py"
+    ```
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) once, then run this command.
+
+    ```sh
+    uv run --no-project python -m videos.gallery.make j2
+    ```
+
+    [Video script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/make.py)
+
+The batch uses `umat=sw.umat`. Fedoo finds the installed solver by name with `increment_solver="wp_newton"`. Omit both arguments on a fresh model to run the CPU reference.
+
+## Perforated plate
+
+The right edge moves 0.3 mm. Plastic strain concentrates above and below the hole. The film magnifies displacements 25 times.
+
+<video controls muted playsinline preload="none" style="width:100%;max-width:440px" aria-label="Perforated plate" poster="assets/gallery/plate.jpg" src="assets/gallery/plate.mp4"></video>
 
 ```sh
-uv run --no-project python -m examples.simcoon_chaboche --steps-per-leg 8 --max-equivalent-increment 0.004
+uv run --no-project python -m examples.fields plate plate.npz
 ```
 
-The top face moves along x, turns towards y and reverses. Fedoo takes 32 global increments. The material can subdivide each increment locally. This run gives a peak equivalent plastic strain near **0.024051**. Changing the mesh or load steps changes the peak.
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/fields.py) · [Download MP4](assets/gallery/plate.mp4) · [Video setup](gallery.md)
 
-### Elasticity and viscoelasticity
+??? example "Show the simulation code"
 
-[Source](https://github.com/kmarchais/fedoo-warp/blob/main/examples/simcoon_linear.py) · Same displacement history, three materials
+    ```{.python}
+    --8<-- "examples/fields.py"
+    ```
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) once, then run this command.
+
+    ```sh
+    uv run --no-project python -m videos.gallery.make plate
+    ```
+
+    [Video script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/make.py)
+
+The archive contains undeformed nodes, connectivity, nodal displacements and equivalent plastic strain for the unloaded state and 48 increments. Choose a new filename on each run.
+
+## Chaboche reversal
+
+The top face changes direction twice. The curves show mean shear stress in x and y. Colors show element averages. The peak plastic strain at a single integration point reaches **0.050456**.
+
+<video controls muted playsinline preload="none" style="width:100%;max-width:840px" aria-label="Chaboche reversal" poster="assets/gallery/chaboche.jpg" src="assets/gallery/chaboche.mp4"></video>
+
+```sh
+uv run --no-project python -m examples.simcoon_chaboche --nodes 17 --steps-per-leg 32 --max-equivalent-increment 0.004
+```
+
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/simcoon_chaboche.py) · [Download MP4](assets/gallery/chaboche.mp4) · [Video setup](gallery.md)
+
+??? example "Show the simulation code"
+
+    ```{.python}
+    --8<-- "examples/simcoon_chaboche.py"
+    ```
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) once, then run this command.
+
+    ```sh
+    uv run --no-project python -m videos.gallery.make chaboche
+    ```
+
+    [Video script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/make.py)
+
+This replay uses 4,096 Hex8 elements and 128 global increments. [Local substeps](solvers.md#chaboche-substeps) refine the constitutive update within an increment.
+
+## Elasticity and viscoelasticity
+
+Shear the same cube with three materials. The final peak absolute xz stresses are **7.150 MPa** for the elastic solid, **2.148 MPa** for Zener and **4.846 MPa** for the two-branch Prony model.
+
+<video controls muted playsinline preload="none" style="width:100%;max-width:840px" aria-label="Elasticity and viscoelasticity" poster="assets/gallery/visco.jpg" src="assets/gallery/visco.mp4"></video>
 
 ```sh
 uv run --no-project python -m examples.simcoon_linear
 ```
 
-At the end of the ramp, compare the largest absolute xz shear stress. The elastic solid gives **7.150 MPa**, the Zener solid **2.148 MPa** and the two-branch Prony model **4.846 MPa**.
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/simcoon_linear.py) · [Download MP4](assets/gallery/visco.mp4) · [Video setup](gallery.md)
 
-## Material calibration
+??? example "Show the simulation code"
 
-[Source and setup](https://github.com/kmarchais/simcoon-warp#differentiable-material-calibration) · Run from the **simcoon-warp checkout** with CUDA
+    ```{.python}
+    --8<-- "examples/simcoon_linear.py"
+    ```
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) once, then run this command.
+
+    ```sh
+    uv run --no-project python -m videos.gallery.make visco
+    ```
+
+    [Video script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/make.py)
+
+
+
+## Gyroid compression
+
+The top face moves down by 0.6% of the cell height. Each Tet4 displays the mean plastic strain at four integration points. The plates illustrate the displacement constraints. The model has no contact law.
+
+<video controls muted playsinline preload="none" style="width:100%;max-width:440px" aria-label="Gyroid compression" poster="assets/gallery/gyroid.jpg" src="assets/gallery/gyroid.mp4"></video>
 
 ```sh
-uv venv --python 3.12
-uv pip install . scipy
-uv run --no-project python -m examples.calibration
+uv pip install meshers==0.4.1
+uv run --no-project python -m examples.fields gyroid gyroid.npz
 ```
 
-Fit the yield stress to synthetic measurements. The script compares a Warp gradient with centered differences and recovers **200 MPa** for J2 and Chaboche.
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/fields.py) · [Download MP4](assets/gallery/gyroid.mp4) · [Video setup](gallery.md)
+
+??? example "Show the simulation code"
+
+    ```{.python}
+    --8<-- "examples/fields.py"
+    ```
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) once, then run this command.
+
+    ```sh
+    uv run --no-project python -m videos.gallery.make gyroid
+    ```
+
+    [Video script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/make.py)
+
+
 
 ## Periodic gyroid
 
-Back in the **fedoo-warp checkout**, compare four saved designs using NumPy alone.
+Two saved geometries rotate at the same angle. The reference has two pore networks, the optimized cell has one. The search started from a separate connected cell.
+
+<video controls muted playsinline preload="none" style="width:100%;max-width:840px" aria-label="Periodic gyroid" poster="assets/gallery/topology.jpg" src="assets/gallery/topology.mp4"></video>
 
 ```sh
 uv run --isolated --no-project --with numpy -m examples.gyroid.compare
 ```
 
-Compare `start` with `reserve` to see the effect of optimization. The original `reference` sheet sets the stiffness floors. [Run the search](gyroid.md) · [Independent verification](independent.md#stiffness-reserve)
+[Simulation script](https://github.com/kmarchais/fedoo-warp/blob/main/examples/gyroid/compare.py) · [Download MP4](assets/gallery/topology.mp4) · [Video setup](gallery.md)
+
+??? example "Show the simulation code"
+
+    ```{.python}
+    --8<-- "examples/gyroid/compare.py"
+    ```
+
+??? example "Recreate this video"
+
+    Follow the [video setup](gallery.md) once, then run this command.
+
+    ```sh
+    uv run --no-project python -m videos.gallery.make topology
+    ```
+
+    [Video script](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/make.py)
+
+Compare `start` with `reserve` using NumPy alone. The reference sets the stiffness floors. [Run the search](gyroid.md) · [Quadratic verification](independent.md#stiffness-reserve)
+
+## Material calibration
+
+[Fit a yield stress with simcoon-warp](https://github.com/kmarchais/simcoon-warp/blob/main/docs/index.md#material-calibration). Both laws recover 200 MPa. The video plots error against the synthetic target. Values below 10⁻⁸ MPa share the bottom of the scale.
+
+<video controls muted playsinline preload="none" style="width:100%" aria-label="Yield stress calibration" poster="assets/gallery/calibration.jpg" src="assets/gallery/calibration.mp4"></video>
+
+[Calibration script](https://github.com/kmarchais/simcoon-warp/blob/main/examples/calibration.py) · [Download MP4](assets/gallery/calibration.mp4) · [Video script and commands](gallery.md#material-plots)
