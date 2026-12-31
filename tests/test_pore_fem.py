@@ -187,6 +187,29 @@ def test_motion_pullback_with_independent_walls() -> None:
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_gpu_slit_converges_to_poiseuille_under_compression() -> None:
+    """The current cell volume makes the retention equal to the squared gap ratio."""
+    height = 0.5
+    scale = 1 - 0.006
+    exact = height**3 / 12
+    errors = []
+    retention_errors = []
+    for n in (4, 8, 16, 32):
+        grid = slit(n)
+        fluid = WarpPores(grid)
+        solve = WarpMinres()
+        unloaded = fluid.permeability(grid.nodes, 1, solve)
+        loaded = fluid.permeability(grid.nodes * [1, scale, 1], scale, solve)
+        errors.append(abs(unloaded[0, 0] / exact - 1))
+        retention_errors.append(abs(loaded[0, 0] / unloaded[0, 0] - scale**2))
+    # For this uniform family, halving the mesh size quarters the error.
+    np.testing.assert_allclose(np.array(errors[:-1]) / errors[1:], 4, rtol=1e-8)
+    assert errors[-1] < 0.004
+    assert np.all(np.diff(retention_errors) < 0)
+    assert retention_errors[-1] < 2e-6
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
 def test_three_direction_minres() -> None:
     grid = slit(6)
     reference = Pores(grid).permeability(grid.nodes, 1)

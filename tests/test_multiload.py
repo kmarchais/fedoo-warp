@@ -12,18 +12,49 @@ from examples.nonlinear_adjoint import YOUNG
 from examples.periodic_topology import initial
 
 
+def tetrahedra(bricks: np.ndarray) -> np.ndarray:
+    """Split each brick around its 0-6 diagonal with matching face triangles."""
+    ring = np.array([1, 2, 3, 7, 4, 5])
+    return bricks[
+        :, [[i, j, 0, 6] for i, j in zip(ring, np.roll(ring, -1), strict=True)]
+    ].reshape(-1, 4)
+
+
 def porous_cube(*, through: bool = False) -> Sheet:
     fd.ModelingSpace("3D")
     box = fd.mesh.box_mesh(nx=4, ny=4, nz=4, elm_type="hex8")
-    ring = np.array([1, 2, 3, 7, 4, 5])
     centers = box.nodes[box.elements].mean(axis=1)
     dimensions = 2 if through else 3
     pore = np.all(np.isclose(centers[:, :dimensions], 0.5), axis=1)
     kept = np.asarray(box.elements)[~pore]
-    cells = kept[
-        :, [[i, j, 0, 6] for i, j in zip(ring, np.roll(ring, -1), strict=True)]
-    ].reshape(-1, 4)
+    cells = tetrahedra(kept)
     return Sheet(initial(), fd.Mesh(box.nodes, cells, "tet4"), len(kept) / 27)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_constrained_j2_compression_against_closed_form() -> None:
+    """A homogeneous periodic cube admits zero fluctuation at every load."""
+    fd.ModelingSpace("3D")
+    box = fd.mesh.box_mesh(nx=4, ny=4, nz=4, elm_type="hex8")
+    mesh = fd.Mesh(box.nodes, tetrahedra(np.asarray(box.elements)), "tet4")
+    young, poisson, _, strength, hardening, _ = multiload.PROPERTIES
+    assert multiload.PROPERTIES[-1] == 1
+    bulk = young / (3 * (1 - 2 * poisson))
+    shear = young / (2 * (1 + poisson))
+    depth = multiload.DEPTHS
+    trial = 2 * shear * depth
+    assert trial[0] < strength < trial[-1]
+    plastic = np.maximum(trial - strength, 0) / (3 * shear + hardening)
+    mises = trial - 3 * shear * plastic
+    for axis in range(3):
+        expected = np.zeros((len(depth), 6))
+        expected[:, :3] = (-bulk * depth + mises / 3)[:, None]
+        expected[:, axis] -= mises
+        result = multiload.load_path(mesh, axis, record=True)
+        np.testing.assert_allclose(
+            result["macro_stress"], expected, rtol=1e-10, atol=1e-10
+        )
+        np.testing.assert_allclose(result["fluctuation_history"], 0, atol=1e-12)
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")

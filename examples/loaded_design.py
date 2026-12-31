@@ -210,17 +210,25 @@ def _lattice_euler(field: np.ndarray) -> int | None:
     return pt.euler(solid) if pt.wall_fits(solid, DIAMETER) else None
 
 
+def checked_euler(sheet: Sheet, expected_euler: int | None = None) -> int | None:
+    """Check wall thickness, connectivity and agreement with the spline lattice."""
+    if expected_euler is None:
+        expected_euler = _lattice_euler(sheet.design)
+    if expected_euler is None:
+        return None
+    cell = pt.PeriodicCell(sheet.mesh)
+    if not connected_surface(cell) or cell.euler() != expected_euler:
+        return None
+    return expected_euler
+
+
 def _screened_fields(
     sheet: Sheet, limits: Limits, *, retain: bool, expected_euler: int | None = None
 ) -> tuple[np.ndarray | None, ml.ElasticFields | None, int | None]:
     if sheet.volume > limits.volume:
         return None, None, None
+    expected_euler = checked_euler(sheet, expected_euler)
     if expected_euler is None:
-        expected_euler = _lattice_euler(sheet.design)
-    if expected_euler is None:
-        return None, None, None
-    cell = pt.PeriodicCell(sheet.mesh)
-    if not connected_surface(cell) or cell.euler() != expected_euler:
         return None, None, None
     elastic = ml.ElasticFields(sheet.mesh) if retain else None
     tensor = stiffness(sheet.mesh) if elastic is None else elastic.tensor
