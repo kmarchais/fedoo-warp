@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from examples.design import Limits, load_trials
+from examples.gyroid import pareto
 from examples.gyroid.compare import COUPLED, DATA, compare, measurements
 
 
@@ -93,3 +94,41 @@ def test_compare_rejects_empty_and_mixed_grids(tmp_path: Path) -> None:
         )
     with pytest.raises(ValueError, match="mesh resolutions"):
         compare([DATA / "start.npz", tmp_path / "step-1.npz"])
+
+
+def test_pareto_front_and_midpoint() -> None:
+    paths = [pareto.ARCHIVE / f"{name}.npz" for name in pareto.NAMES]
+    designs = pareto.finalists(paths)
+    assert set(designs) == set(pareto.NAMES) - {"retention-4"}
+    base = designs["baseline"]
+    midpoint = designs["blend-1"]
+    assert np.all(midpoint.flow.axial > base.flow.axial)
+    assert midpoint.flow.worst < base.flow.worst
+    np.testing.assert_allclose(
+        pareto.changes(midpoint, base), [0.766683, 0.337014, -0.0173334], atol=1e-6
+    )
+    with np.load(DATA / "reference.npz") as reference:
+        limits = Limits(
+            float(reference["volume"]), reference["tensor"], (0, 1, 3, 4, 5), 0.0005
+        )
+    for name in designs:
+        with np.load(pareto.ARCHIVE / f"{name}.npz") as data:
+            assert limits.accepts(float(data["volume"]), data["tensor"])
+            np.testing.assert_array_equal(data["weights"], [0.2, 0.2, 0.6])
+            np.testing.assert_array_equal(data["compression"], [0.002, 0.004, 0.006])
+
+
+def test_pareto_requires_both_checks_before_ranking(tmp_path: Path) -> None:
+    baseline = pareto.ARCHIVE / "baseline.npz"
+    with np.load(baseline) as saved:
+        fields = dict(saved)
+    stronger = tmp_path / "stronger.npz"
+    fields["stress"] *= 1.1
+    np.savez(stronger, **fields)
+    assert list(pareto.finalists([baseline, stronger])) == ["stronger"]
+    fields["q28"][4] = 1.00049
+    np.savez(stronger, **fields)
+    assert list(pareto.finalists([baseline, stronger])) == ["baseline"]
+    del fields["q28"]
+    np.savez(stronger, **fields)
+    assert not pareto.verified(stronger)
