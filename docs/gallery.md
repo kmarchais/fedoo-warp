@@ -49,6 +49,18 @@ Each scene keeps its measured arrays, editable Blender file, PNG frames, poster 
 uv run --no-project python -m videos.gallery.make plate --output build/second-run
 ```
 
+## Pareto video
+
+Follow the [gyroid setup](gyroid.md#install-the-example) and install [the video tools](#setup). The six designs ship with the example. Rendering them does not require running the optimizer.
+
+```sh
+uv run --no-sync python -m videos.gallery.make pareto --device OPTIX
+```
+
+The [recorder](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/coupled.py) remeshes each spline. It checks all nine stress values and the unloaded and loaded permeability tensors against the archive. Simcoon-Warp recovers the plastic strain under z compression. Blender rotates each deformed mesh at physical scale. The chart zooms in after the retention design.
+
+To change the labels, edit the `pareto` section of the [caption file](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/texts.toml) and repeat the command with `--stage compose`.
+
 ## Material plots
 
 Run the first command in the simcoon-warp checkout with the [material example dependencies](https://github.com/kmarchais/simcoon-warp#material-examples). Use a new archive name each time. The commands assume neighboring checkouts.
@@ -95,7 +107,7 @@ uv run --no-project python -m videos.gallery.make chaboche --stage compose
     --8<-- "videos/gallery/flow.py"
     ```
 
-??? example "Recompute plastic strain and flow for each design"
+??? example "Recompute the coupled and Pareto designs"
 
     ```{.python}
     --8<-- "videos/gallery/coupled.py"

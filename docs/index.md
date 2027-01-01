@@ -11,6 +11,7 @@ Use Fedoo to define a simulation in Python. Choose a Warp solver for a supported
 | Join two pore networks | [Automatic nucleation](examples.md#automatic-nucleation-with-connected-porosity) | Video playback |
 | Track flow under load | [Permeability under compression](examples.md#permeability-under-compression) | Video playback |
 | Optimize compression and flow | [Coupled gyroid optimization](examples.md#coupled-mechanical-and-hydraulic-optimization) | Video playback |
+| Compare six gyroids | [Pareto optimization](examples.md#pareto-optimization) | Video or NumPy |
 | Watch a stiffness gradient | [Fixed-mass gyroid](examples.md#differentiable-gyroid) | Video playback |
 | Make a video | [Rendering scripts](gallery.md) | FFmpeg, Blender for 3D |
 | Inspect four measured designs | [Compare results](gyroid.md#compare-saved-designs) | NumPy |

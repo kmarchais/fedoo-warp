@@ -14,6 +14,12 @@ Compare `start` with `reserve` on the same 28/24 grid. The original sheet (`refe
 
 [Watch the coupled optimization](https://kmarchais.github.io/fedoo-warp/examples.html#coupled-mechanical-and-hydraulic-optimization). Add `--coupled` to the comparison command to see the connected start and both accepted updates.
 
+[Watch the Pareto comparison](https://kmarchais.github.io/fedoo-warp/examples.html#pareto-optimization) or rank the six designs from iteration 8 and its branches. The [search instructions](../../docs/gyroid.md#pareto-search) cover remeshing and quadratic stiffness checks.
+
+```sh
+uv run --isolated --no-project --with numpy -m examples.gyroid.pareto
+```
+
 ## With CUDA
 
 Start from a fresh checkout. The requirements pin the Fedoo integration revision, simcoon-warp, Meshers and the numerical dependencies.

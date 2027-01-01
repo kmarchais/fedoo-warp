@@ -482,6 +482,34 @@ uv run --isolated --no-project --with numpy -m examples.gyroid.compare --coupled
 
     [Field recovery](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/coupled.py) · [Blender scene](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/scene.py) · [Plots and encoding](https://github.com/kmarchais/fedoo-warp/blob/main/videos/gallery/compose.py)
 
+## Pareto optimization
+
+The midpoint carries **0.77% more compressive stress** and improves permeability in **all 27 load and flow cases**. It retains 98.347% of its unloaded permeability in the worst case, down from 98.364%.
+
+<video controls muted playsinline preload="none" style="width:100%" aria-label="Plastic strain in six gyroids alongside their compression, permeability and retention trade-offs" poster="assets/gallery/pareto.jpg" src="assets/gallery/pareto.mp4"></video>
+
+Each point represents a separate design. Up means higher stress at the same compression. Right means higher minimum permeability. The colors show equivalent plastic strain under z compression on a fixed scale.
+
+The baseline is **iteration 8** of the connected gyroid search. None of the five verified alternatives beats it on all three objectives. The retention design keeps a larger fraction of its initial flow capacity, but its minimum permeability drops by 4.40%.
+
+```sh
+uv run --isolated --no-project --with numpy -m examples.gyroid.pareto
+```
+
+[Run the search](gyroid.md#pareto-search) · [Recreate the film](gallery.md#pareto-video) · [Download MP4](assets/gallery/pareto.mp4)
+
+??? example "Select the Pareto front with NumPy"
+
+    ```{.python}
+    --8<-- "examples/gyroid/pareto.py"
+    ```
+
+??? example "Optimize and verify the geometry"
+
+    ```{.python}
+    --8<-- "examples/gyroid/search_pareto.py"
+    ```
+
 ## Differentiable gyroid
 
 How much stiffness can the same mass provide? Moving material toward the thinner upper layer raises axial stiffness from **2,915 to 3,166 N/mm (+8.6%)**. The mesh stays fixed. The colors show relative density, with a volume-weighted mean of 65%.

@@ -10,6 +10,7 @@ import simcoon_warp as sw
 from examples.design import Limits
 from examples.flow_design import better
 from examples.gyroid.compare import COUPLED, DATA
+from examples.gyroid.pareto import ARCHIVE, BASELINE, NAMES, changes, finalists
 from examples.gyroid.refine import measure
 from examples.loaded_design import Measurement, checked_euler
 from examples.multiload import DEPTHS, WITH_SHEAR
@@ -92,6 +93,44 @@ def save_coupled(output: Path, palette: np.ndarray) -> None:
         metrics=scores,
         palette=palette,
         cap=max(arrays[f"paths_{i}"][:, :, 3].max() for i in range(len(scores))),
+        strain_cap=max(arrays[f"plastic_{i}"].max() for i in range(len(scores))),
+        allow_pickle=False,
+    )
+
+
+def save_pareto(output: Path, palette: np.ndarray) -> None:
+    """Remesh the verified designs and compare all load steps to the archive."""
+    fd.ModelingSpace("3D")
+    arrays = {}
+    scores = []
+    designs = finalists([ARCHIVE / f"{name}.npz" for name in NAMES])
+    for step, (name, trial) in enumerate(designs.items()):
+        LOGGER.info("Step %d: remeshing %s", step, name)
+        result = measure(trial.field, solid=28, fluid=24)
+        with np.load(ARCHIVE / f"{name}.npz") as saved:
+            np.testing.assert_allclose(result.stress, saved["stress"], rtol=1e-8)
+        np.testing.assert_allclose(
+            result.flow.loaded, trial.flow.loaded, rtol=1e-8, atol=1e-11
+        )
+        np.testing.assert_allclose(
+            result.flow.unloaded, trial.flow.unloaded, rtol=1e-8, atol=1e-11
+        )
+        scores.append(changes(trial, designs[BASELINE]))
+        nodes = result.motion.solid.nodes.copy()
+        nodes[:, Z] *= 1 - DEPTHS[-1]
+        arrays[f"nodes_{step}"] = nodes + result.fluctuation[Z, -1]
+        arrays[f"cells_{step}"] = result.motion.solid.cells
+        arrays[f"plastic_{step}"] = plastic_strain(result)
+    intervals = 40
+    np.savez(
+        output,
+        **arrays,
+        intervals=intervals,
+        frames=intervals * len(scores),
+        fps=12,
+        metrics=scores,
+        names=list(designs),
+        palette=palette,
         strain_cap=max(arrays[f"plastic_{i}"].max() for i in range(len(scores))),
         allow_pickle=False,
     )

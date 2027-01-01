@@ -19,7 +19,7 @@ uv run --isolated --no-project --with numpy -m examples.gyroid.compare
 
 All four rows use **28 solid and 24 fluid subdivisions per axis**. Compare each update with the connected start. The reference sets the volume and stiffness limits, but its two separate pore networks disqualify it from the search.
 
-The original search achieved the highest minimum permeability. Its Gyz fell below the reference in both [quadratic checks](independent.md#stiffness-floor). The [search with a reserve](validation.md#search-with-a-stiffness-reserve) gave up some of that gain to keep all five moduli above their floors.
+Among the connected designs in this table, the original search achieved the highest minimum permeability. Its Gyz fell below the reference in both [quadratic checks](independent.md#stiffness-floor). The [search with a reserve](validation.md#search-with-a-stiffness-reserve) gave up some of that gain to keep all five moduli above their floors.
 
 [Watch both accepted updates](examples.md#coupled-mechanical-and-hydraulic-optimization) or add `--coupled` to the comparison command to include the intermediate design and show only the stiffness-reserve search.
 
@@ -91,3 +91,52 @@ uv run --no-sync python -m examples.gyroid.refine
 ```
 
 Repeat `--grid SOLID FLUID` to choose other pairs. Compare designs within one grid at a time.
+
+## Pareto search
+
+[Watch the comparison](examples.md#pareto-optimization). From the repository root, rank the saved designs with NumPy alone.
+
+```sh
+uv run --isolated --no-project --with numpy -m examples.gyroid.pareto
+```
+
+The search starts from the eighth accepted update of the connected gyroid. The original two-network gyroid still sets the volume cap and stiffness floors. We maximize three quantities.
+
+| Objective | Measurement |
+| --- | --- |
+| Compression | Stress at 0.6% compression, weighted 20% x, 20% y and 60% z |
+| Minimum permeability | Lowest K/L² across three compression axes, three flow axes and three compression levels (0.2%, 0.4%, 0.6%) |
+| Worst retention | Smallest ratio of loaded to unloaded permeability in the same flow direction |
+
+In the command output, **Improved K** counts the cases with higher permeability than the matching load and flow direction at iteration 8. Retention changes use percentage points (pp). Fluid pressure does not act back on the solid.
+
+### Generate candidates
+
+Complete the [gyroid setup](#install-the-example). Use a new directory for each command.
+
+```sh
+uv run --no-sync python -m examples.gyroid.search_pareto --output gyroid-results/branches
+```
+
+Use `--steps 1` for a short run. By default, each of four branches tries up to four updates to the 4,096 periodic spline coefficients. Three optimize one objective each. The joint branch maximizes the smaller predicted relative gain in stress and minimum permeability. Both must increase after remeshing. The midpoint averages the compression and joint endpoint coefficients, refits the volume and solves the model again.
+
+### Verify and rank
+
+The command below checks two designs. To repeat the full comparison, include the compression, permeability and retention files listed here in the same command. If the search stops earlier, use the filenames it produced.
+
+| Search file | Stress change | Minimum K change | Retention change (pp) |
+| --- | ---: | ---: | ---: |
+| `compression-4.npz` | +0.770% | −0.414% | −0.0120 |
+| `blend-1.npz` | +0.767% | +0.337% | −0.0173 |
+| `joint-3.npz` | +0.422% | +0.926% | −0.0228 |
+| `permeability-3.npz` | −0.167% | +1.040% | −0.0304 |
+| `retention-3.npz` | −3.695% | −4.404% | +0.0540 |
+
+```sh
+uv pip install scikit-fem==13.1.0 pypardiso==0.4.7
+uv run --no-sync python -m examples.gyroid.search_pareto --output gyroid-results/checked --verify gyroid-results/branches/blend-1.npz gyroid-results/branches/joint-3.npz
+```
+
+The search uses 24 solid and 16 pore subdivisions per axis. Verification uses 28 and 24. Both retain the wall thickness and connectivity checks. Each of Ex, Ey, Gxy, Gxz and Gyz must exceed its original value by at least 0.05% on both solid grids in the [independent quadratic check](independent.md#quadratic-elasticity). The fourth retention move missed the Gxz floor at +0.0458%. The third passed.
+
+A design leaves the comparison if another matches or beats every score and improves at least one. The remaining designs form a local Pareto front among the verified candidates. This FP64 comparison measures differences on the same grids. It does not establish a global optimum or mesh independence.

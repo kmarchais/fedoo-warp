@@ -551,6 +551,96 @@ def coupled(frame: Image.Image, step: int, data: dict[str, np.ndarray]) -> Image
     return out
 
 
+def tradeoffs(
+    draw: ImageDraw.ImageDraw, data: dict[str, np.ndarray], state: int
+) -> None:
+    """Zoom after the retention extreme so nearby designs remain distinguishable."""
+    words = TEXT["pareto"]
+    detail = state > 1
+    x_axis = (-0.75, 1.25) if detail else (-5, 1.5)
+    y_axis = (-0.4, 1.0) if detail else (-4.2, 1.3)
+
+    def point(x: float, y: float) -> tuple[float, float]:
+        return float(np.interp(x, x_axis, [966, 1484])), float(
+            np.interp(y, y_axis, [546, 188])
+        )
+
+    draw.text((965, 152), words["vertical"], MUTED, font(24), anchor="lm")
+    if detail:
+        draw.text((1484, 152), words["detail"], COLORS[1], font(22), anchor="rm")
+    ticks = (-0.25, 0, 0.25, 0.5, 0.75, 1) if detail else range(-4, 2)
+    for tick in ticks:
+        _, y = point(0, tick)
+        color = GRID if tick else MUTED
+        draw.line((966, y, 1484, y), color, 2)
+        draw.text((948, y), f"{tick:g}", MUTED, font(21), anchor="rm")
+    for tick in (-0.5, *ticks) if detail else ticks:
+        x, _ = point(tick, 0)
+        draw.line((x, 188, x, 546), GRID if tick else MUTED, 2)
+        draw.text((x, 566), f"{tick:g}", MUTED, font(21), anchor="mm")
+    draw.text((1225, 608), words["horizontal"], MUTED, font(24), anchor="mm")
+    label_limit = 1300 if detail else 1150
+    for index, (stress, flow, _) in enumerate(data["metrics"]):
+        if not (x_axis[0] <= flow <= x_axis[1] and y_axis[0] <= stress <= y_axis[1]):
+            continue
+        x, y = point(flow, stress)
+        active = index == state
+        draw.circle((x, y), 10 if active else 7, COLORS[0] if active else INK)
+        if active:
+            draw.circle((x, y), 17, outline=COLORS[0], width=2)
+        if detail or active:
+            left = x > label_limit
+            label = words[str(data["names"][index])]
+            draw.text(
+                (x + (-24 if left else 24), y),
+                label,
+                COLORS[0] if active else MUTED,
+                font(22, bold=active),
+                anchor="rm" if left else "lm",
+                stroke_width=3,
+                stroke_fill=BACKGROUND,
+            )
+
+
+def pareto(frame: Image.Image, step: int, data: dict[str, np.ndarray]) -> Image.Image:
+    """Keep the color scale fixed and report all three measured objectives."""
+    out = Image.new("RGB", (1536, 864), BACKGROUND)
+    out.paste(frame, (0, 0))
+    draw = ImageDraw.Draw(out)
+    words = TEXT["pareto"]
+    state = step // int(data["intervals"])
+    name = words[str(data["names"][state])]
+    draw.text((40, 48), words["field"], INK, font(31, bold=True), anchor="lm")
+    draw.text((822, 48), words["load"], MUTED, font(25), anchor="rm")
+    draw.text((173, 810), "0", INK, font(25), anchor="rm")
+    bar(draw, 190, 801, data["palette"], 445)
+    draw.text(
+        (653, 810), f"{float(data['strain_cap']):.2%}", INK, font(25), anchor="lm"
+    )
+    draw.text((908, 48), words["title"], INK, font(33, bold=True), anchor="lm")
+    draw.text((1494, 48), name, COLORS[0], font(33, bold=True), anchor="rm")
+    draw.text((908, 94), words["comparison"], MUTED, font(25), anchor="lm")
+    tradeoffs(draw, data, state)
+    for i, key in enumerate(("stress", "flow", "retention")):
+        y = 686 + i * 60
+        value = data["metrics"][state, i]
+        number = (
+            f"{value:+.4f} {words['points']}"
+            if key == "retention"
+            else f"{value:+.3f}%"
+        )
+        draw.line((908, y - 31, 1494, y - 31), GRID, 1)
+        draw.text((908, y), words[key], INK, font(27), anchor="lm")
+        draw.text(
+            (1494, y),
+            number,
+            COLORS[0] if value >= 0 else COLORS[1],
+            font(28, bold=True),
+            anchor="rm",
+        )
+    return out
+
+
 def compose(
     case: str, folder: Path, step: int, data: dict[str, np.ndarray]
 ) -> Image.Image:
@@ -561,6 +651,7 @@ def compose(
         frame = raw.convert("RGB")
     panels = {
         "coupled": coupled,
+        "pareto": pareto,
         "chaboche": reversal,
         "pores": pores,
         "flow": flow,
@@ -598,6 +689,7 @@ def encode(case: str, folder: Path) -> None:
                 "history",
                 "intervals",
                 "metrics",
+                "names",
                 "slices",
                 "center",
                 "extension",
@@ -643,7 +735,7 @@ def encode(case: str, folder: Path) -> None:
             image = compose(case, folder, step, data)
             repeats = (
                 1
-                if case in {"topology", "remesh", "pores", "flow", "coupled"}
+                if case in {"topology", "remesh", "pores", "flow", "coupled", "pareto"}
                 else fps
                 if step == frames - 1
                 else fps // 3

@@ -386,6 +386,19 @@ def display_state(
         obj.keyframe_insert("rotation_euler", frame=frame)
 
 
+def pareto_scene(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
+    """Compare remeshed surfaces at a common strain scale."""
+    shade = strain_material(wire=False)
+    frames, intervals = int(data["frames"]), int(data["intervals"])
+    for step in range(frames // intervals):
+        faces, owners = surface(data[f"cells_{step}"])
+        nodes = data[f"nodes_{step}"] - 0.5
+        solid = mesh("Gyroid", nodes.tolist(), faces.tolist(), rig, shade)
+        strain = data[f"plastic_{step}"][owners] / float(data["strain_cap"])
+        paint(solid, strain, 3, data["palette"])
+        display_state(solid, step, intervals, frames)
+
+
 def remesh(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection, folder: Path) -> None:
     """Switch complete meshes at a shared viewing angle and cut through the bridge."""
     shade = material("Gyroid", (0.055, 0.47, 0.45), 0.42)
@@ -422,10 +435,8 @@ def compare(data: np.lib.npyio.NpzFile, rig: bpy.types.Collection) -> None:
             obj.keyframe_insert("rotation_euler", frame=frame)
 
 
-def build(case: str, folder: Path, device: str) -> None:
-    """Set up the studio and save the scene for later edits."""
-    scene = bpy.context.scene
-    rig = scene.collection
+def studio(scene: bpy.types.Scene, device: str) -> None:
+    """Apply the shared lighting and sampling settings."""
     scene.render.engine = "CYCLES"
     scene.render.resolution_percentage = 100
     scene.world = bpy.data.worlds.new("Studio")
@@ -445,6 +456,12 @@ def build(case: str, folder: Path, device: str) -> None:
         1,
     )
 
+
+def build(case: str, folder: Path, device: str) -> None:
+    """Set up the studio and save the scene for later edits."""
+    scene = bpy.context.scene
+    rig = scene.collection
+    studio(scene, device)
     with np.load(folder / "data.npz") as data:
         scene.frame_end = int(data["frames"])
         scene.render.fps = int(data["fps"])
@@ -453,6 +470,8 @@ def build(case: str, folder: Path, device: str) -> None:
         )
         if case == "topology":
             compare(data, rig)
+        elif case == "pareto":
+            pareto_scene(data, rig)
         elif case in {"flow", "coupled"}:
             flow_scene(data, rig, coupled=case == "coupled")
         elif case in {"remesh", "pores"}:
@@ -486,6 +505,7 @@ def build(case: str, folder: Path, device: str) -> None:
     cam.location, cam.data.ortho_scale = {
         "plate": ((0.45, -1.7, 7), 1.57),
         "flow": ((-3.8, -5.8, 2.4), 1.94),
+        "pareto": ((-4.0, -5.5, 3.2), 1.94),
         "pores": ((-4.0, -5.5, 3.2), 2.0),
         "remesh": ((-4.0, -5.5, 3.2), 2.0),
         "shape": ((-3.8, 3.8, 2.2), 2.0),

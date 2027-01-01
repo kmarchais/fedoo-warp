@@ -268,7 +268,11 @@ def save_pores(output: Path) -> None:
 
 def record(case: str, output: Path) -> None:
     """Run the same load path, quadrature and material as the example."""
-    if case == "coupled":
+    if case == "pareto":
+        from .coupled import save_pareto
+
+        save_pareto(output, np.array(PALETTE))
+    elif case == "coupled":
         from .coupled import save_coupled
 
         save_coupled(output, np.array(PALETTE))
